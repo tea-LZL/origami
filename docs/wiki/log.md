@@ -624,3 +624,10 @@ Bumped the four version surfaces to 0.7.0 (minor: native drag-drop attachments,
 pooled IMAP sessions, batched display FETCH, immediate Sent refresh, composer
 focus and send-close fixes, Outbox discard) and refreshed `Cargo.lock` and
 `ui/package-lock.json`.
+
+## [2026-12-03] release | v0.7.0 published
+GitHub published `v0.7.0` at 2026-12-02T22:49:55Z from tag run 46986928158 (`package_arch`,
+`package_windows`, `publish` green; `rust`/`ui`/`ui-e2e` skipped on the tag ref as usual).
+Assets: `origami-0.7.0-8-x86_64.pkg.tar.zst` (9.6 MB), `Origami_0.7.0_x64-setup.exe`
+(7.7 MB, unsigned), and both sha256 files. Carries native drag-drop attachments, pooled
+IMAP sessions, batched display FETCH, and the Sent refresh/race fix.
