@@ -2,7 +2,7 @@
 title: Release readiness
 type: status
 status: current
-updated: 2026-11-20
+updated: 2026-12-03
 sources:
   - docs/superpowers/specs/2026-09-26-hardening-caching-palette-design.md
   - MEMORY.md
