@@ -589,3 +589,38 @@ GitHub published `v0.6.3` at 2026-11-20T17:49:33Z from tag run 44785086593 (`pac
 Assets: `origami-0.6.3-8-x86_64.pkg.tar.zst` (9.5 MB), `Origami_0.6.3_x64-setup.exe`
 (7.7 MB, unsigned), and both sha256 files. Carries the batched bulk flag store
 ([[sync-engine]] § Bulk flag writes).
+
+## [2026-12-02] study | Thunderbird protocol and performance mechanisms
+Studied the Thunderbird checkout at `/home/tea/repos/thunderbird-desktop` with normal
+repository tools (REA is for shipped artifacts, not a source tree). Adopted two
+mechanisms in Origami: a Thunderbird-style cached IMAP connection pool for interactive
+commands (`BackendPool`: 3 sessions/account, 60 s NOOP probe, 10 min TTL, clear on
+account change) and chunked display FETCH (`fetch_display_messages`: one structure FETCH plus
+one shape-scoped section FETCH per 25-UID chunk, instead of a SELECT + two
+FETCHes per message; a failed chunk falls back to per-UID fetches). Pinned by
+`crates/origami-core/tests/display_batch_wire.rs` and the `backend_pool` test in
+`crates/origami-app/src/state.rs`. COMPRESS DEFLATE, pipelining,
+STATUS biff, and streaming body fetch remain unadopted with reasons recorded in
+[[thunderbird-protocol-lessons]].
+
+## [2026-12-02] fix | Composer autosave no longer steals Subject focus
+The "restored session focuses the pane" effect depended on `session.saveState`.
+Autosave flips `saving` → `saved` (and the 4 s draft-sync timer forces a save
+while the user types), so the effect refocused the compose pane and blurred the
+Subject input roughly every 4–5 s. It now focuses the pane once per composer id;
+`ComposePane.test.ts::autosave_state_changes_do_not_steal_subject_focus` pins it.
+
+## [2026-12-02] fix | Sent copies surface immediately; sent composer closes
+Two send-path fixes. The Sent APPEND now uses the server's APPENDUID to fetch
+exactly the appended message and emit `NewEnvelope`/`FolderSynced` instead of
+waiting for the 5-minute non-INBOX sweep or 25-minute full pass; without
+UIDPLUS it falls back to a normal Sent folder sync. Sending a composer no longer
+activates the next draft tab — the window closes. Regression tests:
+`sync_harness.rs::queued_sent_append_refreshes_the_sent_folder` (Docker) and
+`stores.composer.test.ts::send_closes_the_composer_without_activating_another_draft`.
+
+## [2026-12-03] release | Prepare v0.7.0
+Bumped the four version surfaces to 0.7.0 (minor: native drag-drop attachments,
+pooled IMAP sessions, batched display FETCH, immediate Sent refresh, composer
+focus and send-close fixes, Outbox discard) and refreshed `Cargo.lock` and
+`ui/package-lock.json`.
