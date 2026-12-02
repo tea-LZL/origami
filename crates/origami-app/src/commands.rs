@@ -438,6 +438,41 @@ pub fn get_cached_message(
     message_dto(&state, &folder_id, server_uid, parsed).map(Some)
 }
 
+async fn fetch_parsed_via_backend(
+    state: &AppState,
+    backend: &origami_core::imap::ImapBackend,
+    folder_id: &str,
+    mailbox: &str,
+    server_uid: u32,
+) -> CmdResult<ParsedMessage> {
+    let full_body = || async {
+        let hash = state
+            .engine
+            .ensure_body(backend, folder_id, mailbox, server_uid)
+            .await
+            .map_err(err)?;
+        let raw = state.engine.blobs().get(&hash).map_err(err)?;
+        state
+            .engine
+            .cache_parsed_message(folder_id, server_uid, &hash, &raw)
+            .map_err(err)
+    };
+    match origami_core::sync::with_network_timeout(
+        backend.fetch_display_message(mailbox, server_uid),
+    )
+    .await
+    {
+        Ok(display) => match state
+            .engine
+            .cache_display_message(folder_id, server_uid, &display)
+        {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => full_body().await,
+        },
+        Err(_) => full_body().await,
+    }
+}
+
 /// Fetch normalized display data (or fall back to a full body) for display.
 #[tauri::command]
 pub async fn get_message(
@@ -477,41 +512,27 @@ pub async fn get_message(
                     .map_err(err)
             }
             None => {
-                let backend = state.backend(&account_config_id).await.map_err(err)?;
-                match origami_core::sync::with_network_timeout(
-                    backend.fetch_display_message(&mailbox, server_uid),
-                )
-                .await
-                {
-                    Ok(display) => match state
-                        .engine
-                        .cache_display_message(&folder_id, server_uid, &display)
+                let mut attempt = 0;
+                loop {
+                    let backend = state.backend(&account_config_id).await.map_err(err)?;
+                    match fetch_parsed_via_backend(
+                        state.inner(),
+                        &backend,
+                        &folder_id,
+                        &mailbox,
+                        server_uid,
+                    )
+                    .await
                     {
-                        Ok(parsed) => Ok(parsed),
-                        Err(_) => {
-                            let hash = state
-                                .engine
-                                .ensure_body(&backend, &folder_id, &mailbox, server_uid)
-                                .await
-                                .map_err(err)?;
-                            let raw = state.engine.blobs().get(&hash).map_err(err)?;
-                            state
-                                .engine
-                                .cache_parsed_message(&folder_id, server_uid, &hash, &raw)
-                                .map_err(err)
+                        Ok(parsed) => break Ok(parsed),
+                        // A pooled session can be stale after idling; drop the
+                        // cache and retry once on a fresh connection.
+                        Err(error) if attempt == 0 => {
+                            tracing::debug!(account = %account_config_id, %error, "retrying message fetch on a fresh IMAP session");
+                            state.reset_backend(&account_config_id);
+                            attempt += 1;
                         }
-                    },
-                    Err(_) => {
-                        let hash = state
-                            .engine
-                            .ensure_body(&backend, &folder_id, &mailbox, server_uid)
-                            .await
-                            .map_err(err)?;
-                        let raw = state.engine.blobs().get(&hash).map_err(err)?;
-                        state
-                            .engine
-                            .cache_parsed_message(&folder_id, server_uid, &hash, &raw)
-                            .map_err(err)
+                        Err(error) => break Err(error),
                     }
                 }
             }
@@ -1394,6 +1415,101 @@ pub fn reopen_outbox_entry(state: State<'_, AppState>, id: i64) -> CmdResult<()>
     state.store.outbox_reopen(id).map_err(err)
 }
 
+/// Delete a terminal-failed outbox op (user action); pending ops are kept.
+#[tauri::command]
+pub fn discard_outbox_entry(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    state.store.outbox_discard_failed(id).map_err(err)
+}
+
+const ATTACHMENT_LIMIT: u64 = 25 * 1024 * 1024;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedFileDto {
+    name: String,
+    mime: String,
+    size: u64,
+    data_base64: String,
+}
+
+/// Read a file the user dropped onto the window. Only paths authorized by a
+/// native drag-drop event are accepted, and each path is readable once.
+#[tauri::command]
+pub async fn read_dropped_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<DroppedFileDto> {
+    let path = state
+        .dropped_paths
+        .take(&path)
+        .ok_or("file was not dropped by the user")?;
+    let metadata = tokio::fs::metadata(&path).await.map_err(err)?;
+    if !metadata.is_file() {
+        return Err("dropped item is not a file".into());
+    }
+    if metadata.len() > ATTACHMENT_LIMIT {
+        return Err("Attachments are limited to 25 MB per message".into());
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(err)?;
+    use base64::Engine;
+    Ok(DroppedFileDto {
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into()),
+        mime: dropped_file_mime(&path).to_string(),
+        size: bytes.len() as u64,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })
+}
+
+/// Browser file pickers supply `File.type`; native drops only give a path, so
+/// map the common document/image extensions the composer accepts.
+fn dropped_file_mime(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("txt" | "text" | "log") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("html" | "htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("odt") => "application/vnd.oasis.opendocument.text",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ods") => "application/vnd.oasis.opendocument.spreadsheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("odp") => "application/vnd.oasis.opendocument.presentation",
+        Some("zip") => "application/zip",
+        Some("7z") => "application/x-7z-compressed",
+        Some("rar") => "application/vnd.rar",
+        Some("gz" | "tgz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("eml") => "message/rfc822",
+        Some("ics") => "text/calendar",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        _ => "application/octet-stream",
+    }
+}
+
 #[tauri::command]
 pub async fn retry_outbox(state: State<'_, AppState>, account_id: String) -> CmdResult<()> {
     let (_, account) = state.account(Some(&account_id)).map_err(err)?;
@@ -2067,6 +2183,22 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_file_mime_maps_extensions_case_insensitively() {
+        assert_eq!(
+            dropped_file_mime(Path::new("/tmp/form.PDF")),
+            "application/pdf"
+        );
+        assert_eq!(
+            dropped_file_mime(Path::new("/tmp/guide.docx")),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            dropped_file_mime(Path::new("/tmp/unknown.bin")),
+            "application/octet-stream"
+        );
+    }
 
     #[test]
     fn gmail_app_password_failures_explain_the_required_setup() {

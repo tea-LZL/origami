@@ -14,6 +14,7 @@ vi.mock("./api", () => ({
 
 import { api, type AccountDto, type SavedComposerDraft } from "./api";
 import {
+  activateComposer,
   app,
   discardComposer,
   flushComposerSave,
@@ -289,6 +290,20 @@ describe("composer sessions", () => {
     expect(app.value.composerSessions).toEqual([]);
     expect(app.value.lastNotice).toBe("Sending message…");
     releaseDelete?.();
+  });
+
+  it("send_closes_the_composer_without_activating_another_draft", async () => {
+    seedAccount();
+    openComposer({ to: "a@example.org", subject: "sending" });
+    const sentId = app.value.composerSessions[0].id;
+    openComposer({ to: "b@example.org", subject: "keep me" });
+    const keptId = app.value.composerSessions[1].id;
+    activateComposer(sentId);
+
+    await sendComposer(sentId);
+
+    expect(app.value.composerSessions.map((session) => session.id)).toEqual([keptId]);
+    expect(app.value.activeComposerId).toBeNull();
   });
 
   it("send_holds_for_the_undo_window_then_delivers", async () => {

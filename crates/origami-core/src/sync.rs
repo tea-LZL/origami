@@ -9,7 +9,7 @@
 //! the server offers it, falling back to a 60 s INBOX poll otherwise (and
 //! when the watch stream itself errors, e.g. io-imap's fatal read timeout).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -97,6 +97,11 @@ type BodyLockMap = Mutex<HashMap<(String, u32), Arc<tokio::sync::Mutex<()>>>>;
 const PREFETCH_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PREFETCH_MAX_MESSAGES: u32 = 500;
 const PREFETCH_MAX_MESSAGE_SIZE: u32 = 8 * 1024 * 1024;
+/// UIDs per batched display FETCH. One BODYSTRUCTURE/HEADER FETCH covers the
+/// whole chunk, then one section FETCH per distinct display-path signature
+/// (usually one, so two commands for a homogeneous chunk). Thunderbird's
+/// chunked fetch model; replaces SELECT + two FETCHes per message.
+const PREFETCH_BATCH_SIZE: usize = 25;
 
 /// Fallback poll cadence for servers without QRESYNC (ADR-0003 §3).
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -474,45 +479,98 @@ impl SyncEngine {
             )?,
         );
 
-        let mut cached = 0u32;
+        let mut by_mailbox: BTreeMap<String, Vec<PrefetchCandidate>> = BTreeMap::new();
         for candidate in candidates {
-            if candidate.envelope.size > PREFETCH_MAX_MESSAGE_SIZE {
+            if candidate.envelope.size > PREFETCH_MAX_MESSAGE_SIZE
+                || candidate.envelope.server_uid.is_none()
+                || candidate.envelope.sources.is_empty()
+            {
                 continue;
             }
-            let Some(source) = candidate.envelope.sources.first() else {
-                continue;
-            };
-            let Some(server_uid) = candidate.envelope.server_uid else {
-                continue;
-            };
-            let display = match with_network_timeout(
-                backend.fetch_display_message(&candidate.mailbox, server_uid),
-            )
-            .await
-            {
-                Ok(display) => display,
-                Err(error) => {
-                    tracing::debug!(
-                        account = %account_config_id,
-                        mailbox = %candidate.mailbox,
-                        server_uid,
-                        %error,
-                        "display prefetch failed"
-                    );
+            by_mailbox
+                .entry(candidate.mailbox.clone())
+                .or_default()
+                .push(candidate);
+        }
+
+        let mut cached = 0u32;
+        for (mailbox, group) in by_mailbox {
+            for chunk in group.chunks(PREFETCH_BATCH_SIZE) {
+                let uids: Vec<u32> = chunk
+                    .iter()
+                    .filter_map(|candidate| candidate.envelope.server_uid)
+                    .collect();
+                if uids.is_empty() {
                     continue;
                 }
-            };
-            let fallback = format!("display:{}:{}", source.mailbox_id, source.server_uid);
-            if self
-                .cache_display_message_sources(&candidate.envelope.sources, &display, &fallback)
-                .is_ok()
-            {
-                cached += 1;
+                match with_network_timeout(backend.fetch_display_messages(&mailbox, &uids)).await {
+                    Ok(displays) => {
+                        for (server_uid, display) in displays {
+                            let Some(candidate) = chunk.iter().find(|candidate| {
+                                candidate.envelope.server_uid == Some(server_uid)
+                            }) else {
+                                continue;
+                            };
+                            if self.cache_prefetched_display(candidate, &display) {
+                                cached += 1;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        // One bad message must not poison the other 24 in the
+                        // chunk: fall back to per-UID fetches, cache the
+                        // successes, and retry the rest next pass.
+                        tracing::debug!(
+                            account = %account_config_id,
+                            mailbox = %mailbox,
+                            uids = ?uids,
+                            %error,
+                            "display prefetch batch failed; retrying per message"
+                        );
+                        for candidate in chunk {
+                            let Some(server_uid) = candidate.envelope.server_uid else {
+                                continue;
+                            };
+                            match with_network_timeout(
+                                backend.fetch_display_message(&mailbox, server_uid),
+                            )
+                            .await
+                            {
+                                Ok(display) => {
+                                    if self.cache_prefetched_display(candidate, &display) {
+                                        cached += 1;
+                                    }
+                                }
+                                Err(error) => tracing::debug!(
+                                    account = %account_config_id,
+                                    mailbox = %mailbox,
+                                    server_uid,
+                                    %error,
+                                    "display prefetch failed"
+                                ),
+                            }
+                        }
+                    }
+                }
             }
         }
         // Keep the display cache bounded after warming a batch.
         self.store.evict_display_cache(2000, 30)?;
         Ok(cached)
+    }
+
+    /// Cache one prefetched display payload for every retained physical source.
+    fn cache_prefetched_display(
+        &self,
+        candidate: &PrefetchCandidate,
+        display: &DisplayMessage,
+    ) -> bool {
+        let Some(source) = candidate.envelope.sources.first() else {
+            return false;
+        };
+        let fallback = format!("display:{}:{}", source.mailbox_id, source.server_uid);
+        self.cache_display_message_sources(&candidate.envelope.sources, display, &fallback)
+            .is_ok()
     }
 
     async fn sync_account_inner(
@@ -1226,10 +1284,34 @@ impl SyncEngine {
                 OutboxOp::AppendSent { raw_base64 } => {
                     match base64::engine::general_purpose::STANDARD.decode(raw_base64) {
                         Ok(raw) => {
-                            if self.append_to_sent(backend, account_db_id, &raw).await {
+                            // Serialize with the background Sent flush and
+                            // re-check after taking the lock: the row may have
+                            // been appended while this replay was queued.
+                            let lock = self.send_lock(account_db_id);
+                            let _guard = lock.lock().await;
+                            if !self.outbox_entry_pending(account_db_id, entry.id) {
                                 Ok(())
                             } else {
-                                Err(Error::Backend("Sent mailbox not found".into()))
+                                match self.append_to_sent(backend, account_db_id, &raw).await {
+                                    Some((sent_name, uid)) => {
+                                        // Remove before the Sent refresh so a
+                                        // concurrent flush cannot append the
+                                        // same raw copy again.
+                                        let _ = self.store.outbox_remove(entry.id);
+                                        let uids: Vec<u32> = uid.into_iter().collect();
+                                        drop(_guard);
+                                        self.refresh_sent_folder(
+                                            backend,
+                                            account_config_id,
+                                            account_db_id,
+                                            &sent_name,
+                                            &uids,
+                                        )
+                                        .await;
+                                        Ok(())
+                                    }
+                                    None => Err(Error::Backend("Sent mailbox not found".into())),
+                                }
                             }
                         }
                         Err(error) => Err(Error::Backend(format!("queued Sent copy: {error}"))),
@@ -1300,7 +1382,19 @@ impl SyncEngine {
         let _ = self.store.outbox_remove(entry_id);
         let mut appended = false;
         if let Some(backend) = backend {
-            appended = self.append_to_sent(backend, account_db_id, &raw).await;
+            if let Some((sent_name, uid)) = self.append_to_sent(backend, account_db_id, &raw).await
+            {
+                appended = true;
+                let uids: Vec<u32> = uid.into_iter().collect();
+                self.refresh_sent_folder(
+                    backend,
+                    account_config_id,
+                    account_db_id,
+                    &sent_name,
+                    &uids,
+                )
+                .await;
+            }
         }
         if !appended {
             self.queue_append_sent(account_db_id, &raw)?;
@@ -1314,8 +1408,15 @@ impl SyncEngine {
     }
 
     /// Append to Sent, preferring the folder name the store already knows so
-    /// the common path costs no extra LIST round trip.
-    async fn append_to_sent(&self, backend: &ImapBackend, account_db_id: &str, raw: &[u8]) -> bool {
+    /// the common path costs no extra LIST round trip. Returns the Sent
+    /// mailbox name and the APPENDUID UID (when the server advertises
+    /// UIDPLUS) so the caller can surface just that message.
+    async fn append_to_sent(
+        &self,
+        backend: &ImapBackend,
+        account_db_id: &str,
+        raw: &[u8],
+    ) -> Option<(String, Option<u32>)> {
         let local = self
             .store
             .list_folders(account_db_id)
@@ -1329,14 +1430,99 @@ impl SyncEngine {
                     .find(|mailbox| mailbox.role == MailboxRole::Sent)
                 {
                     Some(mailbox) => mailbox.name.clone(),
-                    None => return false,
+                    None => return None,
                 },
-                Err(_) => return false,
+                Err(_) => return None,
             },
         };
-        with_network_timeout(backend.append_message(&name, raw, &[Flag::Seen]))
+        match with_network_timeout(backend.append_message(&name, raw, &[Flag::Seen])).await {
+            Ok(uid) => Some((name, uid)),
+            Err(_) => None,
+        }
+    }
+
+    /// Pull the Sent delta right after APPEND so the just-sent message appears
+    /// in the local Sent view immediately instead of waiting for the next
+    /// full/non-INBOX pass (Thunderbird appends then refreshes the folder).
+    async fn refresh_sent_folder(
+        &self,
+        backend: &ImapBackend,
+        account_config_id: &str,
+        account_db_id: &str,
+        sent_name: &str,
+        appended_uids: &[u32],
+    ) {
+        let folder_id = match self
+            .store
+            .upsert_folder(account_db_id, sent_name, MailboxRole::Sent)
+        {
+            Ok(folder_id) => folder_id,
+            Err(error) => {
+                tracing::debug!(account = %account_config_id, %error, "Sent folder id after append failed");
+                return;
+            }
+        };
+
+        // APPENDUID lets us fetch exactly the new message instead of paging a
+        // possibly huge Sent folder. Fall back to a normal folder sync when
+        // the server did not assign a UID (no UIDPLUS).
+        if !appended_uids.is_empty() {
+            match with_network_timeout(backend.fetch_envelopes_by_uids(sent_name, appended_uids))
+                .await
+            {
+                Ok(envelopes) => {
+                    let mut stats = FolderSyncStats::default();
+                    for envelope in envelopes {
+                        let server_uid = envelope.server_uid;
+                        let inserted = match self.store.upsert_envelope(&folder_id, &envelope) {
+                            Ok((_, inserted)) => inserted,
+                            Err(error) => {
+                                tracing::debug!(account = %account_config_id, %error, "Sent envelope after append failed");
+                                continue;
+                            }
+                        };
+                        if !inserted {
+                            continue;
+                        }
+                        let Some(uid) = server_uid else { continue };
+                        let Some(pushed) = Self::pushed_envelope(&self.store, &folder_id, uid)
+                        else {
+                            continue;
+                        };
+                        self.emit(SyncEvent::NewEnvelope {
+                            account_id: account_config_id.to_string(),
+                            folder: folder_id.clone(),
+                            envelope: Box::new(pushed),
+                        });
+                        stats.added += 1;
+                    }
+                    self.emit(SyncEvent::FolderSynced {
+                        account_id: account_config_id.to_string(),
+                        folder: folder_id,
+                        stats,
+                    });
+                    return;
+                }
+                Err(error) => tracing::debug!(
+                    account = %account_config_id,
+                    folder = %sent_name,
+                    %error,
+                    "targeted Sent refresh failed; syncing the folder"
+                ),
+            }
+        }
+
+        if let Err(error) = self
+            .sync_folder(backend, account_config_id, &folder_id, sent_name)
             .await
-            .is_ok()
+        {
+            tracing::debug!(
+                account = %account_config_id,
+                folder = %sent_name,
+                %error,
+                "Sent refresh after append failed"
+            );
+        }
     }
 
     fn redacted_error(&self, error: &Error, config: &AccountConfig) -> String {
@@ -1427,25 +1613,48 @@ impl SyncEngine {
         else {
             return;
         };
-        for entry in self.store.outbox_list(account_db_id).unwrap_or_default() {
-            if entry.failed_at.is_some() {
-                continue;
-            }
-            let OutboxOp::AppendSent { raw_base64 } = &entry.op else {
-                continue;
-            };
-            let raw = match base64::engine::general_purpose::STANDARD.decode(raw_base64) {
-                Ok(raw) => raw,
-                Err(error) => {
-                    let _ = self
-                        .store
-                        .outbox_fail_permanent(entry.id, &format!("queued Sent copy: {error}"));
+        let mut sent_folders: HashMap<String, Vec<u32>> = HashMap::new();
+        {
+            // Hold the send lock while appending/removing rows so a
+            // concurrent sync replay cannot APPEND the same Sent copy.
+            let lock = self.send_lock(account_db_id);
+            let _guard = lock.lock().await;
+            for entry in self.store.outbox_list(account_db_id).unwrap_or_default() {
+                if entry.failed_at.is_some() {
                     continue;
                 }
-            };
-            if self.append_to_sent(&backend, account_db_id, &raw).await {
-                let _ = self.store.outbox_remove(entry.id);
+                let OutboxOp::AppendSent { raw_base64 } = &entry.op else {
+                    continue;
+                };
+                if !self.outbox_entry_pending(account_db_id, entry.id) {
+                    continue;
+                }
+                let raw = match base64::engine::general_purpose::STANDARD.decode(raw_base64) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        let _ = self
+                            .store
+                            .outbox_fail_permanent(entry.id, &format!("queued Sent copy: {error}"));
+                        continue;
+                    }
+                };
+                if let Some((sent_name, uid)) =
+                    self.append_to_sent(&backend, account_db_id, &raw).await
+                {
+                    let _ = self.store.outbox_remove(entry.id);
+                    sent_folders.entry(sent_name).or_default().extend(uid);
+                }
             }
+        }
+        for (sent_name, uids) in sent_folders {
+            self.refresh_sent_folder(
+                &backend,
+                account_config_id,
+                account_db_id,
+                &sent_name,
+                &uids,
+            )
+            .await;
         }
     }
 

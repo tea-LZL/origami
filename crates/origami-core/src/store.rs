@@ -2267,6 +2267,17 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Delete a terminal-failed op the user no longer wants retried. Pending
+    /// ops are never discarded.
+    pub fn outbox_discard_failed(&self, id: i64) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM outbox WHERE id = ?1 AND failed_at IS NOT NULL",
+            params![id],
+        )?;
+        Ok(())
+    }
 }
 
 const ENVELOPE_SCAN_CHUNK: usize = 512;

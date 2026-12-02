@@ -179,3 +179,38 @@ fn parse_mailbox(address: &str) -> Result<SmtpMailbox<'static>> {
         domain: SmtpEhloDomain::SmtpDomain(SmtpDomain(Cow::Owned(domain.to_string()))),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compose::{build_message, Draft};
+
+    #[test]
+    fn built_message_yields_one_forward_path_per_recipient() {
+        let draft = Draft {
+            from_name: None,
+            from_addr: "me@example.org".into(),
+            to: vec![
+                "IndividualCRS@fnb.co.za".into(),
+                "nightw227@gmail.com".into(),
+            ],
+            cc: vec!["cc@example.net".into()],
+            bcc: vec![],
+            subject: "verify".into(),
+            html: "<p>hi</p>".into(),
+            text: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let raw = build_message(&draft).unwrap();
+
+        let (_, forwards) = derive_envelope(&raw).unwrap();
+
+        let locals: Vec<_> = forwards
+            .iter()
+            .map(|forward| forward.0.local_part.0.as_ref())
+            .collect();
+        assert_eq!(locals, ["IndividualCRS", "nightw227", "cc"]);
+    }
+}

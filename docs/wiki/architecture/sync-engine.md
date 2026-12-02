@@ -2,7 +2,7 @@
 title: Sync engine
 type: architecture
 status: current
-updated: 2026-11-20
+updated: 2026-12-02
 sources:
   - docs/adr/0003-sync-algorithm.md
   - docs/PLAN.md
@@ -41,8 +41,11 @@ converged with the server. The algorithm is CONDSTORE-first and envelope-first
    reconnect backoff and `Error` events still apply. `watch_mailbox_blocking` returns `None`
    when the server lacks QRESYNC, so "unsupported" is distinct from "watch error".
 4. **Envelope-first, body-on-demand**: headers sync eagerly; bodies fetch on open, with
-   bounded background prefetch of the newest N messages for display cache. Raw RFC 822 goes
-   to the content-addressed blob store; FTS5 is indexed after body fetch.
+   bounded background prefetch of the newest N messages for display cache. Recent warming
+   batches display FETCHes in 25-UID chunks (one structure/header FETCH plus one section
+   FETCH per distinct shape) and falls back to per-UID fetches if a chunk fails
+   ([[thunderbird-protocol-lessons]]). Raw RFC 822 goes to the content-addressed blob
+   store; FTS5 is indexed after body fetch.
 5. **Offline ops** (flags, moves, deletes, sends) apply to SQLite immediately and queue in
    `outbox`; replay in order on reconnect ([[offline-outbox]]).
 6. **No CONDSTORE**: detected via `CAPABILITY`; fall back to `UID FETCH 1:* (FLAGS)` polls
@@ -118,7 +121,8 @@ the store; the second sync is a cheap delta (0 added, 0 changed); `ensure_body` 
 blobs, and FTS-indexes a message; outbox flag ops replay to the server; and the QRESYNC/IDLE
 watch stream observes an APPEND from a second session. `sync_plan.rs` and `sync_status.rs`
 cover planning and status; `prefetch_runtime.rs` guards the runtime-less prefetch path and
-the queued-display write path. Wake-scope decisions are unit-tested in `sync.rs`
+the queued-display write path. `display_batch_wire.rs` pins the batched display FETCH
+shape without Docker. Wake-scope decisions are unit-tested in `sync.rs`
 (`wake_action` for recent/window/none, `non_inbox_sync_due` for the 5-minute window,
 `sort_inbox_first`); startup staggering is unit-tested in `state.rs`, and
 `sync_non_inbox` skips INBOX against Dovecot in the harness. The end-to-end wake path against

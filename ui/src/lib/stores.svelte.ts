@@ -1699,7 +1699,7 @@ export function minimizeComposer() {
 }
 
 /** Remove a session and activate the nearest remaining tab. */
-function removeComposerSession(id: string, index: number) {
+function removeComposerSession(id: string, index: number, activateNext = true) {
   clearHeldSend(id);
   const saveTimer = composerSaveTimers.get(id);
   if (saveTimer !== undefined) {
@@ -1713,7 +1713,7 @@ function removeComposerSession(id: string, index: number) {
   }
   const sessions = app.value.composerSessions.filter((session) => session.id !== id);
   const active = app.value.activeComposerId === id
-    ? sessions[Math.min(index, sessions.length - 1)]?.id ?? null
+    ? (activateNext ? sessions[Math.min(index, sessions.length - 1)]?.id ?? null : null)
     : app.value.activeComposerId;
   patch({ composerSessions: sessions, activeComposerId: active, discardConfirmId: null });
 }
@@ -1973,7 +1973,9 @@ async function deliverComposer(id: string) {
     // Delivery now runs in the background; close the composer immediately and
     // let SendFinished report the outcome.
     const index = app.value.composerSessions.findIndex((item) => item.id === id);
-    removeComposerSession(id, Math.max(index, 0));
+    // A sent composer closes without activating another draft tab; the user
+    // sent this window and expects it gone, not replaced by the next draft.
+    removeComposerSession(id, Math.max(index, 0), false);
     patch({ lastError: null, lastNotice: "Sending message…" });
     api.deleteComposerDraft(id).catch(() => {
       patch({ lastNotice: "Draft removed locally; server copy may remain" });

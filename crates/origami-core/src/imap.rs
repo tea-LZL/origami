@@ -70,6 +70,17 @@ impl ImapBackend {
         })
     }
 
+    /// Whether an operation currently holds the shared session.
+    pub fn is_busy(&self) -> bool {
+        self.client.try_lock().is_err()
+    }
+
+    /// Cheap liveness probe for a cached session (Thunderbird's NOOP/keepalive
+    /// model). A failed probe means the server closed the idle connection.
+    pub async fn noop(&self) -> Result<()> {
+        self.run(|client| client.noop().map_err(backend_err)).await
+    }
+
     /// Whether the server advertised CONDSTORE/QRESYNC at connect time.
     pub fn supports_condstore(&self) -> bool {
         self.capabilities
@@ -566,18 +577,36 @@ impl ImapBackend {
         .await
     }
 
-    /// Fetch top-level headers and displayable MIME leaves without fetching
-    /// attachment bodies. All requests use BODY.PEEK so opening a message
-    /// never changes its read state.
-    pub async fn fetch_display_message(
+    /// Fetch top-level headers and displayable MIME leaves for several
+    /// messages without fetching attachment bodies. One BODYSTRUCTURE pass,
+    /// then one section pass for the union of display parts — instead of two
+    /// round trips per message. All requests use BODY.PEEK so opening a
+    /// message never changes its read state.
+    pub async fn fetch_display_messages(
         &self,
         mailbox: &str,
-        server_uid: u32,
-    ) -> Result<DisplayMessage> {
+        server_uids: &[u32],
+    ) -> Result<Vec<(u32, DisplayMessage)>> {
+        let requested: Vec<u32> = server_uids
+            .iter()
+            .copied()
+            .filter(|uid| *uid != 0)
+            .collect();
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
         let mailbox = mailbox.to_string();
+        let uids: Vec<NonZeroU32> = requested
+            .iter()
+            .filter_map(|uid| NonZeroU32::new(*uid))
+            .collect();
+        let set =
+            SequenceSet::try_from(uids).map_err(|_| Error::Backend("invalid UID set".into()))?;
         self.run(move |client| {
             select_blocking(client, &mailbox)?;
+
             let base_items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+                MessageDataItemName::Uid,
                 MessageDataItemName::BodyStructure,
                 MessageDataItemName::BodyExt {
                     section: Some(Section::Header(None)),
@@ -586,14 +615,22 @@ impl ImapBackend {
                 },
             ]);
             let rows = client
-                .fetch(uid_sequence(server_uid)?, base_items, peek_fetch_options())
+                .fetch(set.clone(), base_items, peek_fetch_options())
                 .map_err(backend_err)?;
-            let mut body_structure = None;
-            let mut headers = Vec::new();
-            for (_, items) in rows {
+
+            struct Head<'a> {
+                structure: Option<BodyStructure<'a>>,
+                headers: Vec<u8>,
+            }
+            let mut heads: HashMap<u32, Head<'_>> = HashMap::new();
+            for (_seq, items) in rows {
+                let mut uid = None;
+                let mut structure = None;
+                let mut headers = Vec::new();
                 for item in items {
                     match item {
-                        MessageDataItem::BodyStructure(value) => body_structure = Some(value),
+                        MessageDataItem::Uid(value) => uid = Some(value.get()),
+                        MessageDataItem::BodyStructure(value) => structure = Some(value),
                         MessageDataItem::BodyExt { data, .. } => {
                             headers = data
                                 .0
@@ -603,77 +640,131 @@ impl ImapBackend {
                         _ => {}
                     }
                 }
-            }
-            let body_structure = body_structure
-                .ok_or_else(|| Error::Backend("no BODYSTRUCTURE in FETCH response".into()))?;
-            let structure = display_structure(&body_structure);
-            if structure.display_paths.is_empty() {
-                return Ok(DisplayMessage {
-                    headers,
-                    parts: structure.parts,
-                    attachments: structure.attachments,
-                    sections: Vec::new(),
-                });
+                if let Some(uid) = uid {
+                    heads.insert(uid, Head { structure, headers });
+                }
             }
 
-            let mut requests = Vec::with_capacity(structure.display_paths.len() * 2);
-            for path in &structure.display_paths {
-                let part = imap_part(path)?;
-                requests.push(MessageDataItemName::BodyExt {
-                    section: Some(Section::Mime(part.clone())),
-                    partial: None,
-                    peek: true,
-                });
-                requests.push(MessageDataItemName::BodyExt {
-                    section: Some(Section::Part(part)),
-                    partial: None,
-                    peek: true,
-                });
-            }
-            let rows = client
-                .fetch(
-                    uid_sequence(server_uid)?,
-                    requests.into(),
-                    peek_fetch_options(),
-                )
-                .map_err(backend_err)?;
-            let mut fetched = HashMap::new();
-            for (_, items) in rows {
-                for item in items {
-                    if let MessageDataItem::BodyExt {
-                        section: Some(section),
-                        data,
-                        ..
-                    } = item
+            // Group by display-path signature rather than unioning every
+            // path across the chunk: part "1" means different things on a
+            // single-part message and on a multipart one, and asking the
+            // wrong shape could pull an attachment body. Identical shapes
+            // share one section FETCH.
+            let mut structures: HashMap<u32, DisplayStructure> = HashMap::new();
+            let mut groups: BTreeMap<Vec<String>, Vec<NonZeroU32>> = BTreeMap::new();
+            for (uid, head) in &heads {
+                if let Some(body) = &head.structure {
+                    let structure = display_structure(body);
+                    if let (false, Some(uid)) =
+                        (structure.display_paths.is_empty(), NonZeroU32::new(*uid))
                     {
-                        if let Some(key) = fetched_section_key(&section) {
-                            fetched.insert(
-                                key,
-                                data.0
-                                    .map(|bytes| bytes.as_ref().to_vec())
-                                    .unwrap_or_default(),
-                            );
+                        groups
+                            .entry(structure.display_paths.clone())
+                            .or_default()
+                            .push(uid);
+                    }
+                    structures.insert(*uid, structure);
+                }
+            }
+
+            let mut sections_by_uid: HashMap<u32, HashMap<(bool, String), Vec<u8>>> =
+                HashMap::new();
+            for (paths, group_uids) in groups {
+                let group_set = SequenceSet::try_from(group_uids)
+                    .map_err(|_| Error::Backend("invalid UID set".into()))?;
+                let mut requests = Vec::with_capacity(1 + paths.len() * 2);
+                requests.push(MessageDataItemName::Uid);
+                for path in &paths {
+                    let part = imap_part(path)?;
+                    requests.push(MessageDataItemName::BodyExt {
+                        section: Some(Section::Mime(part.clone())),
+                        partial: None,
+                        peek: true,
+                    });
+                    requests.push(MessageDataItemName::BodyExt {
+                        section: Some(Section::Part(part)),
+                        partial: None,
+                        peek: true,
+                    });
+                }
+                let rows = client
+                    .fetch(group_set, requests.into(), peek_fetch_options())
+                    .map_err(backend_err)?;
+                for (_seq, items) in rows {
+                    let mut uid = None;
+                    let mut sections = HashMap::new();
+                    for item in items {
+                        match item {
+                            MessageDataItem::Uid(value) => uid = Some(value.get()),
+                            MessageDataItem::BodyExt {
+                                section: Some(section),
+                                data,
+                                ..
+                            } => {
+                                if let Some(key) = fetched_section_key(&section) {
+                                    sections.insert(
+                                        key,
+                                        data.0
+                                            .map(|bytes| bytes.as_ref().to_vec())
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                            }
+                            _ => {}
                         }
+                    }
+                    if let Some(uid) = uid {
+                        sections_by_uid.insert(uid, sections);
                     }
                 }
             }
-            let sections = structure
-                .display_paths
-                .into_iter()
-                .map(|path| DisplaySection {
-                    mime_headers: fetched.remove(&(true, path.clone())).unwrap_or_default(),
-                    body: fetched.remove(&(false, path.clone())).unwrap_or_default(),
-                    path,
-                })
-                .collect();
-            Ok(DisplayMessage {
-                headers,
-                parts: structure.parts,
-                attachments: structure.attachments,
-                sections,
-            })
+
+            let mut out = Vec::with_capacity(requested.len());
+            for uid in requested {
+                let Some(head) = heads.remove(&uid) else {
+                    continue;
+                };
+                let Some(structure) = structures.remove(&uid) else {
+                    continue;
+                };
+                let mut fetched = sections_by_uid.remove(&uid).unwrap_or_default();
+                let sections = structure
+                    .display_paths
+                    .into_iter()
+                    .map(|path| DisplaySection {
+                        mime_headers: fetched.remove(&(true, path.clone())).unwrap_or_default(),
+                        body: fetched.remove(&(false, path.clone())).unwrap_or_default(),
+                        path,
+                    })
+                    .collect();
+                out.push((
+                    uid,
+                    DisplayMessage {
+                        headers: head.headers,
+                        parts: structure.parts,
+                        attachments: structure.attachments,
+                        sections,
+                    },
+                ));
+            }
+            Ok(out)
         })
         .await
+    }
+
+    /// Fetch one message's display data (single-UID wrapper).
+    pub async fn fetch_display_message(
+        &self,
+        mailbox: &str,
+        server_uid: u32,
+    ) -> Result<DisplayMessage> {
+        self.fetch_display_messages(mailbox, &[server_uid])
+            .await?
+            .pop()
+            .map(|(_, display)| display)
+            .ok_or_else(|| {
+                Error::Backend(format!("no display FETCH response for UID {server_uid}"))
+            })
     }
 
     /// Fetch and decode one attachment MIME section on demand.

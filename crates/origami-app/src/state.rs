@@ -6,14 +6,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use origami_core::config::{AccountConfig, AuthMechanism, Config, OAuthConfig, Secret};
+use origami_core::config::{AccountConfig, AuthMechanism, Config, ImapConfig, OAuthConfig, Secret};
 use origami_core::imap::ImapBackend;
 use origami_core::oauth::{refresh_token_blocking, OAuthProvider};
 use origami_core::store::Store;
 use origami_core::sync::SyncEngine;
 use origami_core::{Error, Result};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 /// Delay between account sync loops at startup so three TLS+AUTH+full-folder
@@ -33,7 +34,131 @@ pub struct AppState {
     pub(crate) account_errors: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) syncing_accounts: Arc<Mutex<HashSet<String>>>,
     pub(crate) display_fetch_gates: DisplayFetchGates,
+    pub(crate) dropped_paths: DroppedPaths,
+    pub(crate) backends: BackendPool,
     prefetch_started: std::sync::Once,
+}
+
+/// Thunderbird's cached-connection model: keep a few authenticated IMAP
+/// sessions per account instead of paying TCP+TLS+SASL on every UI command.
+/// A session idle longer than [`POOLED_SESSION_PROBE_AFTER`] is verified with
+/// NOOP before reuse; sessions older than [`POOLED_SESSION_TTL`] are closed.
+#[derive(Default)]
+pub(crate) struct BackendPool {
+    accounts: Mutex<HashMap<String, Arc<AsyncMutex<Vec<PooledSession>>>>>,
+}
+
+struct PooledSession {
+    backend: crate::state::ImapBackend,
+    last_used: Instant,
+}
+
+const POOLED_SESSIONS_PER_ACCOUNT: usize = 3;
+const POOLED_SESSION_PROBE_AFTER: Duration = Duration::from_secs(60);
+const POOLED_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
+
+impl BackendPool {
+    fn account(&self, account_id: &str) -> Arc<AsyncMutex<Vec<PooledSession>>> {
+        self.accounts
+            .lock()
+            .unwrap()
+            .entry(account_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    pub fn clear(&self, account_id: &str) {
+        self.accounts.lock().unwrap().remove(account_id);
+    }
+
+    pub async fn acquire(
+        &self,
+        account_id: &str,
+        imap: &ImapConfig,
+    ) -> Result<origami_core::imap::ImapBackend> {
+        let slot = self.account(account_id);
+        let mut sessions = slot.lock().await;
+        let now = Instant::now();
+        sessions.retain(|session| now.duration_since(session.last_used) < POOLED_SESSION_TTL);
+
+        let mut stale = false;
+        if let Some(session) = sessions
+            .iter_mut()
+            .find(|session| !session.backend.is_busy())
+        {
+            let idle = now.duration_since(session.last_used);
+            let backend = session.backend.clone();
+            if idle <= POOLED_SESSION_PROBE_AFTER {
+                session.last_used = now;
+                tracing::debug!(account = %account_id, idle_ms = idle.as_millis() as u64, "reusing pooled IMAP session");
+                return Ok(backend);
+            }
+            match origami_core::sync::with_network_timeout(backend.noop()).await {
+                Ok(()) => {
+                    session.last_used = now;
+                    tracing::debug!(account = %account_id, idle_ms = idle.as_millis() as u64, "reused pooled IMAP session after NOOP");
+                    return Ok(backend);
+                }
+                Err(error) => {
+                    tracing::debug!(account = %account_id, %error, "dropping dead pooled IMAP session");
+                    stale = true;
+                }
+            }
+        }
+        if stale {
+            sessions.clear();
+        }
+
+        if sessions.len() < POOLED_SESSIONS_PER_ACCOUNT {
+            let backend = origami_core::sync::with_network_timeout(
+                origami_core::imap::ImapBackend::connect(account_id, imap),
+            )
+            .await?;
+            sessions.push(PooledSession {
+                backend: backend.clone(),
+                last_used: now,
+            });
+            tracing::debug!(account = %account_id, sessions = sessions.len(), "opened pooled IMAP session");
+            return Ok(backend);
+        }
+
+        // All cached sessions are busy; share the least recently used one.
+        let session = sessions
+            .iter_mut()
+            .min_by_key(|session| session.last_used)
+            .expect("pool is non-empty");
+        session.last_used = now;
+        Ok(session.backend.clone())
+    }
+}
+
+/// Paths the OS handed us in a drag-drop event, valid for one read each.
+/// The webview may only read files the user actually dropped.
+#[derive(Default)]
+pub(crate) struct DroppedPaths {
+    paths: Mutex<HashMap<PathBuf, Instant>>,
+}
+
+const DROPPED_PATH_TTL: Duration = Duration::from_secs(60);
+
+impl DroppedPaths {
+    pub fn authorize(&self, paths: Vec<PathBuf>) {
+        let now = Instant::now();
+        let mut map = self.paths.lock().unwrap();
+        map.retain(|_, at| now.duration_since(*at) < DROPPED_PATH_TTL);
+        for path in paths {
+            map.insert(path, now);
+        }
+    }
+
+    /// Consume one authorization; a path can be read once.
+    pub fn take(&self, path: &str) -> Option<PathBuf> {
+        let now = Instant::now();
+        let mut map = self.paths.lock().unwrap();
+        map.retain(|_, at| now.duration_since(*at) < DROPPED_PATH_TTL);
+        let path = PathBuf::from(path);
+        map.remove(&path).map(|_| path)
+    }
 }
 
 /// One async gate per display key. An open click and a hover prefetch for the
@@ -78,6 +203,8 @@ impl AppState {
             account_errors: Arc::new(Mutex::new(HashMap::new())),
             syncing_accounts: Arc::new(Mutex::new(HashSet::new())),
             display_fetch_gates: DisplayFetchGates::default(),
+            dropped_paths: DroppedPaths::default(),
+            backends: BackendPool::default(),
             prefetch_started: std::sync::Once::new(),
         })
     }
@@ -220,6 +347,7 @@ impl AppState {
             token.cancel();
         }
         self.syncing_accounts.lock().unwrap().remove(account_id);
+        self.backends.clear(account_id);
     }
 
     /// Cancel every account worker before the process exits.
@@ -256,7 +384,9 @@ impl AppState {
         Ok((k.to_string(), v.clone()))
     }
 
-    /// Connect an IMAP backend for an account config id.
+    /// A pooled IMAP backend for an account config id. Reuses authenticated
+    /// sessions (Thunderbird's cached-connection model) instead of dialing
+    /// TCP/TLS/SASL for every UI command.
     pub async fn backend(&self, account_config_id: &str) -> Result<ImapBackend> {
         let config = self.read_config();
         let (_, account) = config
@@ -267,9 +397,14 @@ impl AppState {
         let imap = account
             .imap
             .as_ref()
-            .ok_or_else(|| Error::Config(format!("account `{account_config_id}` has no IMAP")))?;
-        origami_core::sync::with_network_timeout(ImapBackend::connect(account_config_id, imap))
-            .await
+            .ok_or_else(|| Error::Config(format!("account `{account_config_id}` has no IMAP")))?
+            .clone();
+        self.backends.acquire(account_config_id, &imap).await
+    }
+
+    /// Forget pooled sessions after a connection-level failure or config change.
+    pub fn reset_backend(&self, account_config_id: &str) {
+        self.backends.clear(account_config_id);
     }
 
     /// Resolve a folder UUID to (account_config_id, account_db_id, mailbox name).
@@ -493,6 +628,112 @@ mod tests {
         assert_eq!(stagger_delay(0), std::time::Duration::ZERO);
         assert_eq!(stagger_delay(1), SYNC_START_STAGGER);
         assert_eq!(stagger_delay(2), SYNC_START_STAGGER * 2);
+    }
+
+    #[test]
+    fn dropped_path_authorization_is_one_shot() {
+        let dropped = DroppedPaths::default();
+        dropped.authorize(vec![PathBuf::from("/tmp/dropped.pdf")]);
+
+        assert_eq!(
+            dropped.take("/tmp/dropped.pdf"),
+            Some(PathBuf::from("/tmp/dropped.pdf"))
+        );
+        assert_eq!(dropped.take("/tmp/dropped.pdf"), None);
+        assert_eq!(dropped.take("/tmp/other.pdf"), None);
+    }
+
+    #[tokio::test]
+    async fn backend_pool_reuses_sessions_until_cleared() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test IMAP");
+        let port = listener.local_addr().expect("local addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || serve_imap(stream));
+            }
+        });
+
+        let config = ImapConfig {
+            host: "127.0.0.1".to_string(),
+            port: Some(port),
+            tls: false,
+            starttls: false,
+            auth: AuthMechanism::Login,
+            username: "origami".to_string(),
+            secret: Some(Secret::Raw {
+                raw: "origami".to_string(),
+            }),
+        };
+        let pool = BackendPool::default();
+
+        let first = pool.acquire("acct", &config).await.expect("first connect");
+        let second = pool.acquire("acct", &config).await.expect("reuse");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "second acquire must reuse the authenticated session"
+        );
+
+        pool.clear("acct");
+        drop(first);
+        drop(second);
+        let _third = pool.acquire("acct", &config).await.expect("reconnect");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "cleared pool (account change) must dial again"
+        );
+    }
+
+    fn serve_imap(stream: std::net::TcpStream) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+        let mut reply = |line: &str| {
+            let _ = writer.write_all(line.as_bytes());
+            let _ = writer.write_all(b"\r\n");
+            let _ = writer.flush();
+        };
+
+        reply("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN] test ready");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+            let command = line.trim_end();
+            if command.is_empty() {
+                continue;
+            }
+            let mut tokens = command.split_whitespace();
+            let tag = tokens.next().unwrap_or("*").to_string();
+            let verb = tokens.next().unwrap_or("").to_ascii_uppercase();
+            match verb.as_str() {
+                "CAPABILITY" => {
+                    reply("* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN");
+                    reply(&format!("{tag} OK CAPABILITY completed"));
+                }
+                "LOGIN" | "AUTHENTICATE" => reply(&format!("{tag} OK LOGIN completed")),
+                "LOGOUT" => {
+                    reply("* BYE logging out");
+                    reply(&format!("{tag} OK LOGOUT completed"));
+                    return;
+                }
+                _ => reply(&format!("{tag} OK {verb} completed")),
+            }
+        }
     }
 
     #[test]

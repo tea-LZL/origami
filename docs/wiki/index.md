@@ -2,7 +2,7 @@
 title: Index
 type: index
 status: current
-updated: 2026-09-27
+updated: 2026-12-02
 ---
 
 # Wiki index
@@ -44,6 +44,7 @@ Status · Sources.
 - [[condstore-qresync]] — the delta-sync machinery and its fallbacks.
 - [[offline-outbox]] — queue offline mutations and replay on reconnect.
 - [[content-addressed-store]] — raw RFC 822 bodies stored by content hash.
+- [[thunderbird-protocol-lessons]] — Thunderbird mechanisms studied; adopted cached IMAP sessions and chunked display FETCH.
 
 ## Entities
 

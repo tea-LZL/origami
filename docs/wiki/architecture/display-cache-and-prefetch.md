@@ -2,7 +2,7 @@
 title: Display cache and prefetch
 type: architecture
 status: current
-updated: 2026-10-22
+updated: 2026-12-02
 sources:
   - docs/superpowers/specs/2026-09-26-hardening-caching-palette-design.md
   - crates/origami-app/src/display_lru.rs
@@ -11,6 +11,7 @@ sources:
   - crates/origami-core/src/prefetch_queue.rs
   - crates/origami-core/src/store.rs
   - crates/origami-core/src/sync.rs
+  - crates/origami-core/tests/display_batch_wire.rs
   - ui/src/lib/prefetch.ts
   - ui/src/lib/stores.svelte.ts
   - ui/src/lib/MessageView.svelte
@@ -35,9 +36,11 @@ order:
 2. **SQLite parse cache** — the `message_cache` table (`message_id`, `parsed_json`,
    `cached_at`), a **pure cache**: safe to delete wholesale, rebuilt from blobs or the
    server.
-3. **Network display fetch** — `ImapBackend::fetch_display_message` (display MIME only,
-   no attachment bytes), cached for **every retained physical source** via
-   `cache_display_message_sources` so a provider-label copy never refetches.
+3. **Network display fetch** — `ImapBackend::fetch_display_message` (single UID wrapper
+   over `fetch_display_messages`; display MIME only, no attachment bytes), cached for
+   **every retained physical source** via `cache_display_message_sources` so a
+   provider-label copy never refetches. The app command layer uses a pooled, already
+   authenticated session ([[thunderbird-protocol-lessons]]).
 4. **Full-body fallback** — `ensure_body` (blob + FTS) when display data is unavailable.
 
 Invalidation: message delete/move removes per-source entries; account removal clears the
@@ -78,6 +81,11 @@ started lazily from the first `prefetch_display` command (needs a Tokio runtime)
 - **Worker body** (`crates/origami-app/src/state.rs::prefetch_display_key`): resolve
   folder → skip if cached → connect → fetch display MIME → generation re-check → cache for
   all physical sources. **Prefetch never writes flags or `Seen`.**
+- **Recent warming** (`SyncEngine::prefetch_recent`): groups by mailbox and fetches
+  display data in UID chunks of 25 — one BODYSTRUCTURE/header FETCH plus one section
+  FETCH per distinct display-path shape (usually one), not `SELECT` + two FETCHes per
+  message. A failed chunk falls back to per-UID fetches so one bad message cannot block
+  the rest (`crates/origami-core/tests/display_batch_wire.rs`).
 
 ## UI scheduling
 

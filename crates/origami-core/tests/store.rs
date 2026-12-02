@@ -1326,6 +1326,31 @@ fn outbox_reopen_resets() {
 }
 
 #[test]
+fn outbox_discard_removes_only_terminal_rows() {
+    let (store, account, _folder) = setup();
+    let op = OutboxOp::StoreFlags {
+        mailbox: "INBOX".into(),
+        server_uid: 1,
+        flags: vec![Flag::Seen],
+        keywords: None,
+    };
+    let failed = store.outbox_add(&account, &op).unwrap();
+    store.outbox_fail_permanent(failed, "auth failed").unwrap();
+    let pending = store.outbox_add(&account, &op).unwrap();
+
+    store.outbox_discard_failed(failed).unwrap();
+    store.outbox_discard_failed(pending).unwrap();
+
+    let ids: Vec<i64> = store
+        .outbox_list(&account)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ids, [pending], "only the failed row is discarded");
+}
+
+#[test]
 fn outbox_failed_count_counts_terminal() {
     let (store, account, _folder) = setup();
     let id = store

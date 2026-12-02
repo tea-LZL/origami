@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { Editor } from "@tiptap/core";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import Image from "@tiptap/extension-image";
   import StarterKit from "@tiptap/starter-kit";
   import { fileToInlineImage } from "./inlineImage";
+  import { api } from "./api";
   import {
     app,
     type ComposerSession,
@@ -84,10 +87,16 @@
     return () => window.removeEventListener("beforeunload", flush);
   });
 
-  // New sessions focus To (RecipientInput); restored ones focus the pane.
+  // New sessions focus To (RecipientInput); restored ones focus the pane once
+  // when they become active. Never refocus on saveState changes: autosave
+  // flips saving/saved while the user types, and focusing the pane there
+  // steals focus from the Subject field.
+  let focusedComposerId: string | null = null;
   $effect(() => {
     const current = session;
-    if (!current || current.saveState === "idle") return;
+    if (!current || focusedComposerId === current.id) return;
+    focusedComposerId = current.id;
+    if (current.saveState === "idle") return;
     const frame = requestAnimationFrame(() => paneEl?.focus());
     return () => cancelAnimationFrame(frame);
   });
@@ -208,14 +217,44 @@
     input.value = "";
   }
 
-  function onDragOver(event: DragEvent) {
-    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  async function addDroppedPaths(paths: string[]) {
+    const current = session;
+    if (!current || paths.length === 0) return;
+    for (const path of paths) {
+      try {
+        const file = await api.readDroppedFile(path);
+        const totalSize = current.attachments.reduce((total, item) => total + item.size, 0);
+        if (totalSize + file.size > 25 * 1024 * 1024) {
+          app.value.lastError = "Attachments are limited to 25 MB per message";
+          continue;
+        }
+        current.attachments.push(file);
+      } catch (cause) {
+        app.value.lastError = String(cause);
+      }
+    }
   }
 
-  async function onDrop(event: DragEvent) {
-    event.preventDefault();
-    await addAttachmentFiles([...(event.dataTransfer?.files ?? [])]);
-  }
+  // Native drag-drop: Tauri's GTK handler consumes the drop before HTML5
+  // sees it, so attachments come from the webview event and a Rust read of
+  // the authorized path.
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "drop") void addDroppedPaths(event.payload.paths);
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
 
   function attachmentTotal(current: ComposerSession): number {
     return current.attachments.reduce((total, item) => total + item.size, 0);
@@ -285,8 +324,6 @@
     role="region"
     tabindex="-1"
     aria-label="Compose message"
-    ondragover={onDragOver}
-    ondrop={onDrop}
   >
     <header>
       <div class="compose-title">

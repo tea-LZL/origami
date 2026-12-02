@@ -559,3 +559,50 @@ async fn idle_watch_observes_append() {
         "unexpected watch event: {text}"
     );
 }
+
+/// A queued Sent copy must be appended and the Sent folder refreshed in the
+/// same replay, so the message is locally visible before the next full pass.
+#[tokio::test]
+async fn queued_sent_append_refreshes_the_sent_folder() {
+    if !enabled() {
+        return;
+    }
+    let (engine, _dir) = engine();
+    let config = test_account();
+    let account = engine
+        .store()
+        .upsert_account("harness", "Harness", "origami@localhost")
+        .unwrap();
+    let backend = ImapBackend::connect("harness", config.imap.as_ref().unwrap())
+        .await
+        .unwrap();
+    // The harness Dovecot starts with INBOX only.
+    let _ = backend.create_mailbox("Sent").await;
+    let sent = engine
+        .store()
+        .upsert_folder(&account, "Sent", MailboxRole::Sent)
+        .unwrap();
+    let raw = b"From: Origami <origami@localhost>\r\nTo: a@example.org\r\nSubject: sent-refresh\r\nMessage-ID: <sent-refresh@example.org>\r\n\r\nbody\r\n";
+    engine.queue_append_sent(&account, raw).unwrap();
+
+    engine
+        .replay_outbox(&backend, "harness", &account, &config)
+        .await;
+
+    assert!(
+        engine.store().outbox_list(&account).unwrap().is_empty(),
+        "the Sent copy left the outbox"
+    );
+    let envelopes = engine
+        .store()
+        .list_envelopes_in_folders(&[sent], 0, 10, false)
+        .unwrap();
+    assert!(
+        envelopes
+            .iter()
+            .any(|envelope| envelope.subject.contains("sent-refresh")),
+        "the appended message is already in the local Sent folder"
+    );
+
+    let _ = backend.delete_mailbox("Sent").await;
+}

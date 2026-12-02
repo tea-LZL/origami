@@ -7,6 +7,7 @@
   let entries = $state<OutboxSummary[]>([]);
   let loading = $state(false);
   let retrying = $state(false);
+  let confirmDiscard = $state<number | null>(null);
   let error = $state("");
   let generation = 0;
   let accountName = $derived(
@@ -58,6 +59,25 @@
     error = "";
     try {
       await api.reopenOutboxEntry(id);
+      await load(accountId);
+      await pollAccountErrors();
+    } catch (cause) {
+      error = String(cause);
+    }
+  }
+
+  async function discard(id: number) {
+    // Deleting a failed operation is irreversible; require a second click.
+    if (confirmDiscard !== id) {
+      confirmDiscard = id;
+      return;
+    }
+    const accountId = app.value.outboxAccountId;
+    if (!accountId) return;
+    error = "";
+    try {
+      await api.discardOutboxEntry(id);
+      confirmDiscard = null;
       await load(accountId);
       await pollAccountErrors();
     } catch (cause) {
@@ -122,11 +142,18 @@
                 <span class="chip pending-chip">Pending</span>
               {/if}
               {#if entry.failedAt !== null}
-                <button
-                  type="button"
-                  class="retry-entry"
-                  onclick={() => reopen(entry.id)}
-                >Retry</button>
+                <div class="entry-actions">
+                  <button
+                    type="button"
+                    class="entry-action"
+                    onclick={() => reopen(entry.id)}
+                  >Retry</button>
+                  <button
+                    type="button"
+                    class="entry-action discard"
+                    onclick={() => discard(entry.id)}
+                  >{confirmDiscard === entry.id ? "Confirm discard" : "Discard"}</button>
+                </div>
               {/if}
             </article>
           {/each}
@@ -168,8 +195,11 @@
   .chip { padding: 1px 8px; border-radius: 999px; font-size: var(--fs-9); font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; }
   .failed-chip { color: var(--danger-fg); background: var(--danger); }
   .pending-chip { color: var(--info-fg); background: var(--info); }
-  .retry-entry { justify-self: start; padding: 3px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--fs-11); cursor: pointer; }
-  .retry-entry:hover { background: var(--bg-sunken); }
+  .entry-actions { display: flex; gap: 6px; }
+  .entry-action { justify-self: start; padding: 3px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--fs-11); cursor: pointer; }
+  .entry-action:hover { background: var(--bg-sunken); }
+  .entry-action.discard { color: var(--danger); border-color: color-mix(in oklab, var(--danger) 40%, var(--border)); }
+  .entry-action.discard:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
   .operation { display: flex; justify-content: space-between; gap: 12px; }
   .operation strong { font-size: var(--fs-12); }
   time { color: var(--fg-subtle); font-size: var(--fs-9); }

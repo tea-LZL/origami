@@ -13,6 +13,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
 use tauri::tray::TrayIconBuilder;
 #[cfg(desktop)]
+use tauri::DragDropEvent;
+#[cfg(desktop)]
 use tauri::WindowEvent;
 
 fn is_navigation_allowed(url: &url::Url) -> bool {
@@ -127,13 +129,26 @@ pub fn run() {
                     .get_webview_window("main")
                     .ok_or_else(|| "main window was not created".to_string())?;
                 let hidden_window = window.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let state_handle = app.handle().clone();
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         if let Err(error) = hidden_window.hide() {
                             tracing::warn!("cannot hide Origami window: {error}");
                         }
                     }
+                    // Native drag-drop replaces HTML5 file drops, which the
+                    // GTK handler would swallow. Authorize the dropped paths
+                    // so the composer can read exactly these files.
+                    WindowEvent::DragDrop(DragDropEvent::Enter { paths, .. })
+                    | WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                        tracing::debug!(?paths, "native drag-drop paths");
+                        state_handle
+                            .state::<state::AppState>()
+                            .dropped_paths
+                            .authorize(paths.clone());
+                    }
+                    _ => {}
                 });
 
                 let open =
@@ -387,6 +402,8 @@ pub fn run() {
             commands::account_statuses,
             commands::list_outbox,
             commands::reopen_outbox_entry,
+            commands::discard_outbox_entry,
+            commands::read_dropped_file,
             commands::retry_outbox,
             commands::get_notification_settings,
             commands::update_notification_settings,

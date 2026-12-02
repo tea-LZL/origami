@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   listOutbox: vi.fn(),
   retryOutbox: vi.fn(),
   reopenOutboxEntry: vi.fn(),
+  discardOutboxEntry: vi.fn(),
   pollAccountErrors: vi.fn(),
   app: {
     value: {
@@ -20,6 +21,7 @@ vi.mock("./api", () => ({
     listOutbox: mocks.listOutbox,
     retryOutbox: mocks.retryOutbox,
     reopenOutboxEntry: mocks.reopenOutboxEntry,
+    discardOutboxEntry: mocks.discardOutboxEntry,
   },
 }));
 vi.mock("./stores.svelte", () => ({
@@ -44,6 +46,7 @@ describe("Outbox", () => {
       },
     ]);
     mocks.reopenOutboxEntry.mockReset().mockResolvedValue(undefined);
+    mocks.discardOutboxEntry.mockReset().mockResolvedValue(undefined);
   });
 
   it("failed_rows_show_retry", async () => {
@@ -54,6 +57,17 @@ describe("Outbox", () => {
     await fireEvent.click(retry);
     expect(mocks.reopenOutboxEntry).toHaveBeenCalledWith(7);
     await waitFor(() => expect(mocks.listOutbox).toHaveBeenCalledTimes(2));
+  });
+
+  it("discard_requires_confirmation", async () => {
+    render(Outbox);
+
+    const discard = await screen.findByRole("button", { name: "Discard" });
+    await fireEvent.click(discard);
+    expect(mocks.discardOutboxEntry).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Confirm discard" }));
+    expect(mocks.discardOutboxEntry).toHaveBeenCalledWith(7);
   });
 
   it("outbox_chips_have_labels", async () => {

@@ -19,6 +19,13 @@ export interface AccountStatusDto {
   failedOperations: number;
 }
 
+export interface DroppedFile {
+  name: string;
+  mime: string;
+  size: number;
+  dataBase64: string;
+}
+
 export interface OutboxSummary {
   id: number;
   kind: string;
@@ -214,6 +221,8 @@ export const api = {
   listOutbox: (accountId: string) => invoke<OutboxSummary[]>("list_outbox", { accountId }),
   retryOutbox: (accountId: string) => invoke<void>("retry_outbox", { accountId }),
   reopenOutboxEntry: (id: number) => invoke<void>("reopen_outbox_entry", { id }),
+  discardOutboxEntry: (id: number) => invoke<void>("discard_outbox_entry", { id }),
+  readDroppedFile: (path: string) => invoke<DroppedFile>("read_dropped_file", { path }),
   getNotificationSettings: () =>
     invoke<NotificationSettings>("get_notification_settings"),
   updateNotificationSettings: (settings: NotificationSettings) =>

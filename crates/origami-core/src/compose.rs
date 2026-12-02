@@ -4,6 +4,7 @@
 //! message with a derived plain-text part.
 
 use base64::Engine;
+use mail_builder::headers::address::Address;
 use serde::Deserialize;
 
 use crate::{Error, Result};
@@ -67,13 +68,13 @@ fn build_message_inner(draft: &Draft, require_recipients: bool) -> Result<Vec<u8
         None => builder.from(draft.from_addr.as_str()),
     };
     if !draft.to.is_empty() {
-        builder = builder.to(draft.to.join(", "));
+        builder = builder.to(address_list(&draft.to));
     }
     if !draft.cc.is_empty() {
-        builder = builder.cc(draft.cc.join(", "));
+        builder = builder.cc(address_list(&draft.cc));
     }
     if !draft.bcc.is_empty() {
-        builder = builder.bcc(draft.bcc.join(", "));
+        builder = builder.bcc(address_list(&draft.bcc));
     }
     if let Some(in_reply_to) = &draft.in_reply_to {
         if !in_reply_to.trim().is_empty() {
@@ -98,6 +99,18 @@ fn build_message_inner(draft: &Draft, require_recipients: bool) -> Result<Vec<u8
     builder
         .write_to_vec()
         .map_err(|e| Error::Backend(format!("cannot build message: {e}")))
+}
+
+/// Build an address list. Passing a joined string would serialize as one
+/// angle-addr (`<a@x, b@y>`), so the SMTP envelope would treat both as a
+/// single recipient.
+fn address_list(addresses: &[String]) -> Address<'_> {
+    Address::new_list(
+        addresses
+            .iter()
+            .map(|address| Address::from(address.as_str()))
+            .collect(),
+    )
 }
 
 /// Derive a plain-text alternative from composer HTML (naive tag strip;
@@ -172,6 +185,51 @@ mod tests {
         assert_eq!(parsed.attachments().count(), 1);
         let text = String::from_utf8(raw).unwrap();
         assert!(text.contains("multipart/alternative"));
+    }
+
+    #[test]
+    fn serializes_each_recipient_as_its_own_address() {
+        let draft = Draft {
+            from_name: None,
+            from_addr: "me@example.org".into(),
+            to: vec![
+                "IndividualCRS@fnb.co.za".into(),
+                "nightw227@gmail.com".into(),
+            ],
+            cc: vec!["cc@example.net".into()],
+            bcc: vec!["bcc@example.net".into()],
+            subject: "verify".into(),
+            html: "<p>hi</p>".into(),
+            text: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+
+        let raw = build_message(&draft).unwrap();
+        let raw_text = String::from_utf8_lossy(&raw);
+
+        // Joining with ", " would serialize one angle-addr containing both
+        // addresses and break the SMTP envelope.
+        assert!(raw_text.contains("To: <IndividualCRS@fnb.co.za>, <nightw227@gmail.com>"));
+        assert!(!raw_text.contains("<IndividualCRS@fnb.co.za, nightw227@gmail.com>"));
+
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let listed = |address: Option<&mail_parser::Address<'_>>| -> Vec<String> {
+            match address {
+                Some(mail_parser::Address::List(list)) => list
+                    .iter()
+                    .filter_map(|item| item.address.as_deref().map(str::to_owned))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        assert_eq!(
+            listed(parsed.to()),
+            ["IndividualCRS@fnb.co.za", "nightw227@gmail.com"]
+        );
+        assert_eq!(listed(parsed.cc()), ["cc@example.net"]);
+        assert_eq!(listed(parsed.bcc()), ["bcc@example.net"]);
     }
 
     #[test]
