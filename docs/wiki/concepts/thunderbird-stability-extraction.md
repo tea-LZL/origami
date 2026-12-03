@@ -27,8 +27,8 @@ Design: [[thunderbird-stability-extraction-design]] (spec).
 |---|---|---|
 | Global DB, app-owned keys | Panorama, ADR 0002 | already |
 | Corrupt-summary recovery | `nsMsgDatabase.cpp` removes/rebuilds | gated `quick_check` + quarantine + restored backup + pre-migration `VACUUM INTO`; recovery notice in UI |
-| Offline outbox/replay | `nsMsgOfflineManager`, `nsImapOfflineSync` | already; crash windows unaudited |
-| Send-later queue | `nsMsgSendLater` | already; duplicate window needs documenting |
+| Offline outbox/replay | `nsMsgOfflineManager`, `nsImapOfflineSync` | already; envelope/flag/outbox crash transactions roll back and converge (`crash_consistency.rs`) |
+| Send-later queue | `nsMsgSendLater` | already; Sent copy queued atomically with send-row removal, at-least-once window pinned by test |
 | Cached IMAP sessions | `nsImapIncomingServer` (5 default, 29 min timeout) | `BackendPool`, 3/account, NOOP probe, 10 min TTL |
 | CONDSTORE/QRESYNC/IDLE fallback | `nsImapProtocol` | already |
 | Remote content blocked | `nsMsgContentPolicy` | already |

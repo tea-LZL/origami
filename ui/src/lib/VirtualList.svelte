@@ -10,6 +10,7 @@
     itemHeight: number;
     render: Snippet<[T, number]>;
     onSelect?: (item: T, event: MouseEvent | KeyboardEvent) => void;
+    onOpen?: (item: T, event: MouseEvent) => void;
     onHover?: (item: T) => void;
     onVisibleRange?: (range: { start: number; end: number }) => void;
     selectedId?: (item: T) => string | null;
@@ -27,6 +28,7 @@
     itemHeight,
     render,
     onSelect,
+    onOpen,
     onHover,
     onVisibleRange,
     selectedId,
@@ -157,6 +159,7 @@
           aria-selected={isSelected?.(item) ?? false}
           tabindex={activeId != null && selectedId?.(item) === activeId ? 0 : -1}
           onclick={(event) => onSelect?.(item, event)}
+          ondblclick={(event) => onOpen?.(item, event)}
           onmouseenter={() => hoverGuard(item)}
           onkeydown={(event) => onRowKeydown(event, item)}
         >

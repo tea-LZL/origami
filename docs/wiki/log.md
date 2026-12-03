@@ -671,3 +671,9 @@ lose the Sent copy. A crash after SMTP 250 before completion still resends
 `smtp_crash_after_finish_keeps_the_sent_copy_queued`, and
 `sent_copy_queue_is_atomic_with_the_send_removal`. Part of
 [[thunderbird-stability-extraction]].
+
+## [2026-12-03] feat | Double-click opens a message in the full-app reader
+Double-clicking a row (anywhere but the selection checkbox or thread count)
+selects the message and switches to the `reading` layout, hiding the sidebar and
+list so the reading pane owns the window; single-click still opens the pane in
+place. "Back to messages" returns to the list.

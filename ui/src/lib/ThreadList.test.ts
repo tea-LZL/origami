@@ -238,6 +238,63 @@ describe("ThreadList", () => {
     expect(mocks.selectEnvelopeExclusive).not.toHaveBeenCalled();
   });
 
+  it("double click opens the message in the full-app reader", async () => {
+    mocks.setLayout.mockClear();
+    mocks.selectEnvelopeExclusive.mockClear();
+    mocks.toggleEnvelopeSelection.mockClear();
+    mocks.app.value.envelopes = [
+      {
+        id: "open-1",
+        mailboxId: "inbox",
+        subject: "Open me",
+        from: [{ name: "Alice", addr: "alice@example.org" }],
+        to: [],
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 1,
+        messageId: "open@example.org",
+        threadId: "thread-open",
+        keywords: [],
+        sources: [{ mailboxId: "inbox", serverUid: 1 }],
+      },
+    ];
+    mocks.app.value.selectedEnvelope = null;
+    render(ThreadList);
+    await fireEvent.dblClick(document.querySelector(".row")!);
+    expect(mocks.selectEnvelopeExclusive).toHaveBeenCalled();
+    expect(mocks.setLayout).toHaveBeenCalledWith("reading");
+  });
+
+  it("double click on the selection affordance does not open the reader", async () => {
+    mocks.setLayout.mockClear();
+    mocks.selectEnvelopeExclusive.mockClear();
+    mocks.toggleEnvelopeSelection.mockClear();
+    mocks.app.value.envelopes = [
+      {
+        id: "open-2",
+        mailboxId: "inbox",
+        subject: "Checkbox",
+        from: [],
+        to: [],
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 2,
+        messageId: "open2@example.org",
+        threadId: "thread-open2",
+        keywords: [],
+        sources: [{ mailboxId: "inbox", serverUid: 2 }],
+      },
+    ];
+    render(ThreadList);
+    await fireEvent.dblClick(document.querySelector(".select-control")!);
+    expect(mocks.selectEnvelopeExclusive).not.toHaveBeenCalled();
+    expect(mocks.setLayout).not.toHaveBeenCalled();
+  });
+
   it("t toggles the selected conversation from the keyboard", async () => {
     const shared = {
       mailboxId: "inbox",

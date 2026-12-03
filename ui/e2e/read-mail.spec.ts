@@ -25,3 +25,24 @@ test("opens a message from the list and renders the cached body", async ({ page 
     .poll(async () => (await lastCall(page, "store_flags"))?.args.flags)
     .toContain("Seen");
 });
+
+test("double click opens the message in the full-app reader", async ({ page }) => {
+  const target = envelope(1, "Full app target");
+  await installTauri(page, {
+    envelopes: [target],
+    messages: { "inbox:1": message(target, "Full app body.") },
+  });
+  await page.goto("/");
+
+  const row = page.getByRole("option", { name: /Full app target/ });
+  await expect(row).toBeVisible();
+  await row.dblclick();
+
+  await expect(page.getByRole("heading", { name: "Full app target" })).toBeVisible();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toHaveCount(0);
+  await expect(page.locator(".sidebar")).toHaveCount(0);
+  await expect(page.locator("[aria-label='Message body'] pre")).toHaveText("Full app body.");
+
+  await page.getByRole("button", { name: "Back to messages" }).click();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
+});

@@ -9,6 +9,7 @@
     selectAllMessages,
     selectEnvelope,
     selectEnvelopeExclusive,
+    setLayout,
     searchMessages,
     saveCurrentSearch,
     removeSavedSearch,
@@ -192,6 +193,20 @@
     }
   }
 
+  function onRowOpen(envelope: Envelope, event: MouseEvent) {
+    const target = event.target as Element | null;
+    if (target?.closest(".select-control, .thread-count")) return;
+    // The row's first click already opened it; only load when a dblclick
+    // arrives without a prior click (e.g. a synthesized event).
+    if (app.value.selectedEnvelope?.id !== envelope.id) {
+      selectEnvelopeExclusive(envelope);
+    }
+    // Full-app reader: drop both panes so the message owns the window.
+    if (!app.value.listCollapsed || !app.value.sidebarCollapsed) {
+      setLayout("reading");
+    }
+  }
+
   function toggleThread(envelope: Envelope) {
     const key = threadKey(envelope);
     expandedThreads = expandedThreads.includes(key)
@@ -349,6 +364,7 @@
         isSelected={(e) => selectedIds.has(e.id)}
         isUnread={isUnread}
         onSelect={onRowSelect}
+        onOpen={onRowOpen}
         onHover={(e) => prefetcher.hover(e)}
         onVisibleRange={(range) => prefetcher.viewport(visibleEnvelopes, range)}
         onEndReached={loadMoreEnvelopes}
