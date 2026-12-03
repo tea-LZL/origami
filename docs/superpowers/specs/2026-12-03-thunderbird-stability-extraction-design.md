@@ -1,6 +1,7 @@
 # Origami — Thunderbird stability extraction design
 
 Date: 2026-12-03
+Status: approved direction; P0.1 and the store crash harness implemented
 Scope: how to obtain Thunderbird-grade reliability while keeping Origami's own
 code, custom UI, and privacy posture.
 
@@ -83,14 +84,20 @@ Reliability is a set of invariants, not a feature list:
      `migration_creates_a_pre_upgrade_backup`,
      `locked_database_is_not_quarantined`, and the UI
      `surfaces_a_recovery_notice_from_startup`.
-2. **Crash-consistency fault injection.**
-   - Kill the process at: mid-folder sync, after envelope upsert before flags,
-     after SMTP 250 before outbox removal, after blob write before FTS, during
-     draft save.
-   - Restart, run convergence, assert: no orphaned messages/FTS rows, no
-     duplicated logical messages, outbox rows either terminal or pending, and the
-     account resyncs.
-   - This is the test that makes "Thunderbird stability" measurable.
+2. **Crash-consistency fault injection.** *Store transaction boundaries implemented 2026-12-03.*
+   - `origami_core::crash_point(name)` aborts a debug/test child at a named
+     hook (`ORIGAMI_CRASH_AT`), so SQLite is killed without unwinding.
+   - `crates/origami-core/tests/crash_consistency.rs` seeds a DB, aborts a
+     child inside each transaction, reopens in the parent, and asserts rollback
+     plus convergence:
+     - `envelope_batch_rolls_back_and_resumes` (no partial envelope rows)
+     - `flag_batch_rolls_back`
+     - `flags_and_outbox_are_atomic_across_a_crash` (never flags without their
+       replay row)
+     - `body_cache_rolls_back_with_fts` (blob hash/FTS/parse cache atomic; refetch works)
+   - Still owed: SMTP/Sent network boundaries (after SMTP 250 before outbox
+     removal, duplicate window) and draft save; these need a fake SMTP server
+     or app-level harness.
 3. **Send duplicate window made explicit and bounded.**
    - Current ordering is SMTP 250 → remove send row → APPEND Sent. A crash
      between 250 and removal resends. Choose at-least-once (never lose mail) and
@@ -147,6 +154,7 @@ Reliability is a set of invariants, not a feature list:
 
 ## Milestones
 
+1. **M1 (P0):** ~~DB backup + integrity/recovery tests~~ (done), ~~store crash-injection harness~~ (done),
    documented send duplicate window. No new features.
 2. **M2 (P1):** server-quirk matrix + hostile MIME corpus in CI.
 3. **M3 (P2):** offline retention, resource/diagnostics dashboard, signing.
