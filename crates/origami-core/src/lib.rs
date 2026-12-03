@@ -22,6 +22,20 @@ pub mod sync;
 pub mod threading;
 
 pub use backend::{MailBackend, SmtpSender};
+
+/// Abort the process when `ORIGAMI_CRASH_AT` names this point.
+///
+/// Debug/test builds only; release builds compile the check out. Used by the
+/// crash-consistency harness to stop inside a transaction without unwinding.
+#[doc(hidden)]
+#[inline]
+pub fn crash_point(name: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var("ORIGAMI_CRASH_AT").as_deref() == Ok(name) {
+        std::process::abort();
+    }
+    let _ = name;
+}
 pub use error::{Error, Result};
 
 /// Core crate version, surfaced to the UI for diagnostics.

@@ -39,9 +39,6 @@ Design: [[thunderbird-stability-extraction-design]] (spec).
 
 1. **P0:** ~~pre-migration DB backup + gated `PRAGMA quick_check` recovery~~
    (implemented; busy/locked/IO errors are not corruption, backup failure does
-   not block startup, recovery is surfaced at startup); crash fault-injection at
-   sync/send/draft boundaries; explicit at-least-once send window; blob/FTS
-   repair path.
 2. **P1:** server-quirk matrix, hostile MIME corpus, resource bounds, redacted
    error taxonomy.
 3. **P2:** offline retention, diagnostics, reproducible/signed releases.

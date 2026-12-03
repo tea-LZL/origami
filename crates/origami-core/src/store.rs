@@ -1040,6 +1040,7 @@ impl Store {
                 ])?;
             }
         }
+        crate::crash_point("envelopes-before-commit");
         tx.commit()?;
         Ok(envelopes.len() as u32)
     }
@@ -1073,6 +1074,7 @@ impl Store {
                 params![folder_id, *server_uid as i64, flags_json],
             )?;
         }
+        crate::crash_point("flags-before-commit");
         tx.commit()?;
         Ok(())
     }
@@ -1143,6 +1145,7 @@ impl Store {
             params![account_id, op_json],
         )?;
         let id = tx.last_insert_rowid();
+        crate::crash_point("flags-outbox-before-commit");
         tx.commit()?;
         Ok(id)
     }
@@ -1779,6 +1782,7 @@ impl Store {
                cached_at = excluded.cached_at",
             params![message_id, parsed_json],
         )?;
+        crate::crash_point("body-before-commit");
         tx.commit()?;
         Ok(())
     }

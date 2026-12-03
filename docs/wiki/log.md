@@ -651,3 +651,11 @@ refused. Tests: `corrupt_database_is_quarantined_and_recreated`,
 `migration_creates_a_pre_upgrade_backup`, `locked_database_is_not_quarantined`,
 `surfaces_a_recovery_notice_from_startup`. Part of the Thunderbird stability
 extraction ([[thunderbird-stability-extraction]]).
+
+## [2026-12-03] test | Crash-injection harness for store transactions
+Added `origami_core::crash_point` (debug/test builds abort when
+`ORIGAMI_CRASH_AT` names a hook) and `crates/origami-core/tests/
+crash_consistency.rs`. The child aborts inside the envelope, flag, flag+outbox,
+and body/FTS transactions; the parent reopens the DB and asserts rollback and
+convergence. SMTP/Sent and draft boundaries remain for a follow-up harness. See
+[[thunderbird-stability-extraction]].

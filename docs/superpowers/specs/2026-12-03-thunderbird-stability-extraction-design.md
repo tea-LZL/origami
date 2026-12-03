@@ -1,7 +1,6 @@
 # Origami — Thunderbird stability extraction design
 
 Date: 2026-12-03
-Status: approved direction; P0.1 implemented
 Scope: how to obtain Thunderbird-grade reliability while keeping Origami's own
 code, custom UI, and privacy posture.
 
@@ -148,7 +147,6 @@ Reliability is a set of invariants, not a feature list:
 
 ## Milestones
 
-1. **M1 (P0):** ~~DB backup + integrity/recovery tests~~ (done), crash-injection harness,
    documented send duplicate window. No new features.
 2. **M2 (P1):** server-quirk matrix + hostile MIME corpus in CI.
 3. **M3 (P2):** offline retention, resource/diagnostics dashboard, signing.
