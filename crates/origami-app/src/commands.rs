@@ -2137,6 +2137,12 @@ pub async fn delete_composer_draft(
     Ok(())
 }
 
+/// One-shot startup notice (for example, a recovered local database).
+#[tauri::command]
+pub fn startup_notice(state: State<'_, AppState>) -> Option<String> {
+    state.startup_notice.clone()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendResultDto {

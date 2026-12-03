@@ -36,6 +36,7 @@ pub struct AppState {
     pub(crate) display_fetch_gates: DisplayFetchGates,
     pub(crate) dropped_paths: DroppedPaths,
     pub(crate) backends: BackendPool,
+    pub startup_notice: Option<String>,
     prefetch_started: std::sync::Once,
 }
 
@@ -191,6 +192,7 @@ impl AppState {
     pub fn new() -> Result<Self> {
         let data_dir = data_dir();
         let store = Store::open(&data_dir.join("db.sqlite3"))?;
+        let startup_notice = store.recovery_notice().map(str::to_string);
         let blobs = origami_core::blob::BlobStore::open(&data_dir.join("blobs"))?;
         let engine = Arc::new(SyncEngine::new(store.clone(), blobs));
         let config = origami_core::config::load()?;
@@ -205,6 +207,7 @@ impl AppState {
             display_fetch_gates: DisplayFetchGates::default(),
             dropped_paths: DroppedPaths::default(),
             backends: BackendPool::default(),
+            startup_notice,
             prefetch_started: std::sync::Once::new(),
         })
     }

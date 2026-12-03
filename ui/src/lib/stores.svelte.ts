@@ -555,15 +555,17 @@ async function loadSecondaryData() {
 export async function bootstrap() {
   loadPreferences();
   try {
-    const [accounts, folders, accountStatuses] = await Promise.all([
+    const [accounts, folders, accountStatuses, recoveryNotice] = await Promise.all([
       api.listAccounts(),
       api.listFolders(),
       api.accountStatuses(),
+      api.startupNotice(),
     ]);
     patch({
       accounts,
       folders,
       accountStatuses,
+      lastError: recoveryNotice ?? app.value.lastError,
       accountErrors: Object.fromEntries(
         Object.entries(accountStatuses)
           .filter(([, status]) => status.error)

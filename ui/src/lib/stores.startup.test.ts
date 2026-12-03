@@ -8,6 +8,7 @@ vi.mock("./api", () => ({
     listCorrespondents: vi.fn().mockResolvedValue([]),
     listKeywords: vi.fn().mockResolvedValue([]),
     accountStatuses: vi.fn().mockResolvedValue({}),
+    startupNotice: vi.fn().mockResolvedValue(null),
     listComposerDrafts: vi.fn().mockResolvedValue([]),
     deleteComposerDraft: vi.fn().mockResolvedValue(undefined),
     listEnvelopes: vi.fn().mockResolvedValue([]),
@@ -71,6 +72,17 @@ describe("startup folder restoration", () => {
       mailbox("folder-2", "Other"),
     ]);
     listEnvelopes.mockReset().mockResolvedValue([]);
+  });
+
+  it("surfaces_a_recovery_notice_from_startup", async () => {
+    vi.mocked(api.startupNotice).mockResolvedValue(
+      "Local database was corrupt; a fresh database was created.",
+    );
+    const booting = bootstrap();
+    await vi.waitFor(() =>
+      expect(app.value.lastError).toContain("database was corrupt"),
+    );
+    await booting;
   });
 
   it("restores_the_last_viewed_folder", async () => {

@@ -2,7 +2,7 @@
 title: Index
 type: index
 status: current
-updated: 2026-12-02
+updated: 2026-12-03
 ---
 
 # Wiki index
@@ -45,6 +45,7 @@ Status · Sources.
 - [[offline-outbox]] — queue offline mutations and replay on reconnect.
 - [[content-addressed-store]] — raw RFC 822 bodies stored by content hash.
 - [[thunderbird-protocol-lessons]] — Thunderbird mechanisms studied; adopted cached IMAP sessions and chunked display FETCH.
+- [[thunderbird-stability-extraction]] — own-stack decision and stability gap plan from Thunderbird source.
 
 ## Entities
 

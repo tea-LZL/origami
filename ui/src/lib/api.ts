@@ -218,6 +218,7 @@ export const api = {
   sendMessage: (draft: Draft) => invoke<{ accepted: boolean }>("send_message", { draft }),
   removeAccount: (accountId: string) => invoke<AccountDto[]>("remove_account", { accountId }),
   accountStatuses: () => invoke<Record<string, AccountStatusDto>>("account_statuses"),
+  startupNotice: () => invoke<string | null>("startup_notice"),
   listOutbox: (accountId: string) => invoke<OutboxSummary[]>("list_outbox", { accountId }),
   retryOutbox: (accountId: string) => invoke<void>("retry_outbox", { accountId }),
   reopenOutboxEntry: (id: number) => invoke<void>("reopen_outbox_entry", { id }),

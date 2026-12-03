@@ -404,6 +404,7 @@ pub fn run() {
             commands::reopen_outbox_entry,
             commands::discard_outbox_entry,
             commands::read_dropped_file,
+            commands::startup_notice,
             commands::retry_outbox,
             commands::get_notification_settings,
             commands::update_notification_settings,

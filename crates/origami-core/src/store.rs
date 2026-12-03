@@ -106,6 +106,8 @@ fn delete_folder_rows(conn: &Connection, folder_id: &str) -> rusqlite::Result<()
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Set when a corrupt database was quarantined/restored at open.
+    recovery: Option<String>,
 }
 
 /// A locally known message that is eligible for background body prefetch.
@@ -115,15 +117,216 @@ pub struct PrefetchCandidate {
     pub mailbox: String,
 }
 
+/// Current `PRAGMA user_version` written by the last migration.
+const SCHEMA_VERSION: u32 = 13;
+
+/// Whether a previous process left committed WAL frames (unclean shutdown).
+fn wal_is_dirty(path: &Path) -> bool {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push("-wal");
+    std::fs::metadata(PathBuf::from(sidecar))
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+}
+
+fn is_corruption(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi_error, _)
+            if matches!(
+                ffi_error.code,
+                rusqlite::ffi::ErrorCode::DatabaseCorrupt
+                    | rusqlite::ffi::ErrorCode::NotADatabase
+            )
+    )
+}
+
+/// Open the database, running `PRAGMA quick_check` only when a previous run
+/// left WAL frames or a schema migration is pending. A corrupt database is
+/// quarantined (never silently deleted) and the newest pre-migration backup is
+/// restored when possible. Busy/locked/IO errors are propagated, not treated as
+/// corruption.
+fn open_integrity_checked(path: &Path) -> Result<(Connection, Option<String>)> {
+    let mut attempts = 0u8;
+    let mut force_check = false;
+    let mut recovery = None;
+    loop {
+        attempts += 1;
+        let conn = Connection::open(path)?;
+        // Must precede the integrity read; a concurrent writer may hold the DB.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
+        let version: u32 = match conn.pragma_query_value(None, "user_version", |row| row.get(0)) {
+            Ok(version) => version,
+            Err(error) if is_corruption(&error) => {
+                drop(conn);
+                recovery = Some(recover_database(path, &error.to_string(), attempts)?);
+                force_check = true;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let check = force_check || wal_is_dirty(path) || (version > 0 && version < SCHEMA_VERSION);
+        if !check {
+            return Ok((conn, recovery));
+        }
+
+        let problem = match conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+        {
+            Ok(result) if result.eq_ignore_ascii_case("ok") => return Ok((conn, recovery)),
+            Ok(result) => result,
+            Err(error) if is_corruption(&error) => error.to_string(),
+            Err(error) => return Err(error.into()),
+        };
+        drop(conn);
+
+        recovery = Some(recover_database(path, &problem, attempts)?);
+        force_check = true;
+        if attempts >= 3 {
+            return Err(Error::Backend(format!(
+                "database remains corrupt after recovery: {problem}"
+            )));
+        }
+    }
+}
+
+/// Quarantine the corrupt database and restore the newest backup if this is the
+/// first recovery attempt. Returns a user-facing notice.
+fn recover_database(path: &Path, problem: &str, attempt: u8) -> Result<String> {
+    quarantine_corrupt_db(path, problem)?;
+    if attempt == 1 && restore_newest_backup(path)? {
+        return Ok(format!(
+            "Local database was corrupt ({problem}); a pre-migration backup was restored. Server resync may be required."
+        ));
+    }
+    Ok(format!(
+        "Local database was corrupt ({problem}); it was quarantined and a fresh database created. Server resync may be required."
+    ))
+}
+
+fn quarantine_corrupt_db(path: &Path, reason: &str) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("db.sqlite3");
+    let target = path.with_file_name(format!("{name}.corrupt-{stamp}"));
+    if path.exists() {
+        std::fs::rename(path, &target)?;
+    }
+    for sidecar in ["-wal", "-shm"] {
+        let mut source = path.as_os_str().to_os_string();
+        source.push(sidecar);
+        let source = PathBuf::from(source);
+        if source.exists() {
+            let mut destination = target.as_os_str().to_os_string();
+            destination.push(sidecar);
+            std::fs::rename(&source, PathBuf::from(destination))?;
+        }
+    }
+    tracing::warn!(
+        ?path,
+        ?target,
+        reason,
+        "quarantined corrupt SQLite database"
+    );
+    Ok(())
+}
+
+fn restore_newest_backup(path: &Path) -> Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    let prefix = format!("{name}.bak-v");
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if newest
+            .as_ref()
+            .is_none_or(|(newest_modified, _)| modified > *newest_modified)
+        {
+            newest = Some((modified, entry.path()));
+        }
+    }
+    let Some((_, backup)) = newest else {
+        return Ok(false);
+    };
+    if let Err(error) = std::fs::copy(&backup, path) {
+        tracing::warn!(?backup, %error, "could not restore database backup; starting fresh");
+        return Ok(false);
+    }
+    private_fs::secure_existing_file(path)?;
+    tracing::warn!(?backup, "restored database backup after corruption");
+    Ok(true)
+}
+
+fn backup_before_migration(conn: &Connection, path: &Path, version: u32) -> Result<()> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let backup = path.with_file_name(format!("{name}.bak-v{version}"));
+    if backup.exists() {
+        return Ok(());
+    }
+    // VACUUM INTO produces a consistent copy (including committed WAL frames)
+    // even though the source connection is still open.
+    conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()])?;
+    private_fs::secure_existing_file(&backup)?;
+    tracing::info!(
+        ?backup,
+        from_version = version,
+        "database backup before migration"
+    );
+    Ok(())
+}
+
 impl Store {
     /// Open (and migrate) the database at `path`.
+    ///
+    /// A corrupt database is quarantined (never silently deleted), and the
+    /// newest pre-migration backup is restored when one exists. Before a
+    /// schema migration, `VACUUM INTO` writes a consistent backup so a failed
+    /// upgrade is recoverable.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             private_fs::create_private_dir(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let (conn, recovery) = open_integrity_checked(path)?;
         private_fs::secure_existing_file(path)?;
-        let store = Self::init(conn)?;
+        let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(Error::Backend(format!(
+                "database schema v{version} is newer than this build (v{SCHEMA_VERSION})"
+            )));
+        }
+        if version > 0 && version < SCHEMA_VERSION {
+            if let Err(error) = backup_before_migration(&conn, path, version) {
+                // Disk-full/locked backups must not block startup; the
+                // original database is still intact until the migration runs.
+                tracing::warn!(?path, %error, "pre-migration database backup failed; continuing");
+            }
+        }
+        let mut store = Self::init(conn)?;
+        store.recovery = recovery;
         // SQLite creates WAL sidecars with the process umask; tighten them too.
         for sidecar in ["-wal", "-shm", "-journal"] {
             let mut name = path.as_os_str().to_os_string();
@@ -144,9 +347,15 @@ impl Store {
         conn.pragma_update(None, "busy_timeout", 5000_i64)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            recovery: None,
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// User-facing notice when the database was quarantined/restored at open.
+    pub fn recovery_notice(&self) -> Option<&str> {
+        self.recovery.as_deref()
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -2908,5 +3117,98 @@ mod tests {
         let (store, _account, folder) = fixture();
         assert_store_invariants(&store.conn().unwrap()).unwrap();
         let _ = folder;
+    }
+    #[test]
+    fn corrupt_database_is_quarantined_and_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        std::fs::write(&path, b"definitely not a sqlite database").unwrap();
+
+        let store = Store::open(&path).expect("recover from a corrupt database");
+        assert!(
+            store.recovery_notice().is_some(),
+            "recovery is surfaced to the caller"
+        );
+        drop(store);
+
+        assert!(path.exists(), "a fresh database was created");
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("db.sqlite3.corrupt-")
+            });
+        assert!(quarantined, "the corrupt file was preserved, not deleted");
+    }
+
+    #[test]
+    fn migration_creates_a_pre_upgrade_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        {
+            let _store = Store::open(&path).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 12).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let version: u32 = store
+            .conn()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13, "migration ran");
+        assert!(
+            dir.path().join("db.sqlite3.bak-v12").exists(),
+            "pre-migration backup exists"
+        );
+    }
+    #[test]
+    fn locked_database_is_not_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        {
+            let _store = Store::open(&path).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 12).unwrap();
+        }
+
+        // A rollback-journal exclusive lock blocks readers, unlike WAL.
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        holder
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let open_path = path.clone();
+        let opener = std::thread::spawn(move || Store::open(&open_path));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        holder.execute_batch("COMMIT").unwrap();
+        drop(holder);
+
+        let opened = opener.join().unwrap();
+        if let Err(error) = opened {
+            panic!("a locked database must wait, not be quarantined: {error}");
+        }
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("db.sqlite3.corrupt-")
+            });
+        assert!(!quarantined, "SQLITE_BUSY is not corruption");
     }
 }

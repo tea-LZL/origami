@@ -631,3 +631,23 @@ GitHub published `v0.7.0` at 2026-12-02T22:49:55Z from tag run 46986928158 (`pac
 Assets: `origami-0.7.0-8-x86_64.pkg.tar.zst` (9.6 MB), `Origami_0.7.0_x64-setup.exe`
 (7.7 MB, unsigned), and both sha256 files. Carries native drag-drop attachments, pooled
 IMAP sessions, batched display FETCH, and the Sent refresh/race fix.
+
+## [2026-12-03] study | Thunderbird stability extraction design
+Wrote `docs/superpowers/specs/2026-12-03-thunderbird-stability-extraction-design.md`:
+do not fork Thunderbird; keep Origami's own MIT/Apache stack and reimplement its
+stability behaviours. Logged the P0 gaps — DB backup/`quick_check` recovery,
+crash fault injection, at-least-once send window, blob/FTS repair — with the
+Thunderbird evidence and acceptance tests. Summary: [[thunderbird-stability-extraction]].
+
+## [2026-12-03] fix | Recover from a corrupt database without losing the file
+`Store::open` runs `PRAGMA quick_check` only after an unclean shutdown (non-empty
+WAL) or when a migration is pending; busy/locked/IO errors are propagated, only
+`DatabaseCorrupt`/`NotADatabase` quarantine. A corrupt DB (and WAL sidecars) is
+renamed to `db.sqlite3.corrupt-<nanos>`, the newest `db.sqlite3.bak-v*` is
+restored if present, and a fresh DB is created otherwise; the notice reaches the
+UI through `startup_notice`. Migrations first write a consistent `VACUUM INTO`
+backup; backup failure logs and continues. A database newer than the build is
+refused. Tests: `corrupt_database_is_quarantined_and_recreated`,
+`migration_creates_a_pre_upgrade_backup`, `locked_database_is_not_quarantined`,
+`surfaces_a_recovery_notice_from_startup`. Part of the Thunderbird stability
+extraction ([[thunderbird-stability-extraction]]).
