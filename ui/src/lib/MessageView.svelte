@@ -3,6 +3,7 @@
   import {
     app,
     clearMessageView,
+    closeFullAppReader,
     forwardMessage,
     minimizeComposer,
     deleteEnvelopePermanently,
@@ -11,7 +12,6 @@
     selectEnvelopeExclusive,
     setEnvelopeFlag,
     setPreferences,
-    toggleList,
   } from "./stores.svelte";
   import { commandChordLabel, dispatchCommand } from "./commands";
   import { api } from "./api";
@@ -242,7 +242,7 @@
   function backToMessages() {
     if (app.value.activeComposerId !== null) minimizeComposer();
     clearMessageView();
-    if (app.value.listCollapsed) toggleList();
+    closeFullAppReader();
   }
 
   async function startForward() {

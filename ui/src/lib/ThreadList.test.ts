@@ -44,7 +44,7 @@ const mocks = vi.hoisted(() => ({
   searchMessages: vi.fn(),
   saveCurrentSearch: vi.fn(),
   removeSavedSearch: vi.fn(),
-  setLayout: vi.fn(),
+  openEnvelopeFullApp: vi.fn(),
   setSelectedFlag: vi.fn(),
   setSelectedKeyword: vi.fn(),
   toggleEnvelopeSelection: vi.fn(),
@@ -239,7 +239,7 @@ describe("ThreadList", () => {
   });
 
   it("double click opens the message in the full-app reader", async () => {
-    mocks.setLayout.mockClear();
+    mocks.openEnvelopeFullApp.mockClear();
     mocks.selectEnvelopeExclusive.mockClear();
     mocks.toggleEnvelopeSelection.mockClear();
     mocks.app.value.envelopes = [
@@ -263,12 +263,11 @@ describe("ThreadList", () => {
     mocks.app.value.selectedEnvelope = null;
     render(ThreadList);
     await fireEvent.dblClick(document.querySelector(".row")!);
-    expect(mocks.selectEnvelopeExclusive).toHaveBeenCalled();
-    expect(mocks.setLayout).toHaveBeenCalledWith("reading");
+    expect(mocks.openEnvelopeFullApp).toHaveBeenCalled();
   });
 
   it("double click on the selection affordance does not open the reader", async () => {
-    mocks.setLayout.mockClear();
+    mocks.openEnvelopeFullApp.mockClear();
     mocks.selectEnvelopeExclusive.mockClear();
     mocks.toggleEnvelopeSelection.mockClear();
     mocks.app.value.envelopes = [
@@ -291,8 +290,8 @@ describe("ThreadList", () => {
     ];
     render(ThreadList);
     await fireEvent.dblClick(document.querySelector(".select-control")!);
+    expect(mocks.openEnvelopeFullApp).not.toHaveBeenCalled();
     expect(mocks.selectEnvelopeExclusive).not.toHaveBeenCalled();
-    expect(mocks.setLayout).not.toHaveBeenCalled();
   });
 
   it("t toggles the selected conversation from the keyboard", async () => {

@@ -45,4 +45,5 @@ test("double click opens the message in the full-app reader", async ({ page }) =
 
   await page.getByRole("button", { name: "Back to messages" }).click();
   await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
+  await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
 });

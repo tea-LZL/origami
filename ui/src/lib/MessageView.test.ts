@@ -33,7 +33,7 @@ const mocks = vi.hoisted(() => ({
   openReplyComposer: vi.fn(),
   forwardMessage: vi.fn(),
   selectEnvelopeExclusive: vi.fn(),
-  toggleList: vi.fn(),
+  closeFullAppReader: vi.fn(),
   setEnvelopeFlag: vi.fn(),
   getAttachment: vi.fn(),
   openAttachment: vi.fn(),

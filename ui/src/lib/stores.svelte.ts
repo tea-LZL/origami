@@ -475,6 +475,25 @@ export function toggleList() {
   savePreferences();
 }
 
+/** Layout to return to when the full-app reader closes (null if not entered
+    from the list). Kept here so it survives the list unmounting. */
+let fullAppReturnLayout: WorkspaceLayout | null = null;
+
+/** Double-click entry: open the message with the sidebar and list hidden. */
+export function openEnvelopeFullApp(envelope: Envelope) {
+  if (app.value.selectedEnvelope?.id !== envelope.id) selectEnvelopeExclusive(envelope);
+  if (!app.value.listCollapsed) fullAppReturnLayout = app.value.layout;
+  if (!app.value.listCollapsed || !app.value.sidebarCollapsed) setLayout("reading");
+}
+
+/** Leave the full-app reader, restoring the layout it was opened from. */
+export function closeFullAppReader() {
+  const previous = fullAppReturnLayout;
+  fullAppReturnLayout = null;
+  if (previous) setLayout(previous);
+  else if (app.value.listCollapsed) toggleList();
+}
+
 export function updatePaneWidth(kind: "sidebar" | "threadList", width: number) {
   if (kind === "sidebar") {
     patch({ sidebarWidth: bounded(width, app.value.sidebarWidth, 200, 420) });

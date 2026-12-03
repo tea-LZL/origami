@@ -677,3 +677,9 @@ Double-clicking a row (anywhere but the selection checkbox or thread count)
 selects the message and switches to the `reading` layout, hiding the sidebar and
 list so the reading pane owns the window; single-click still opens the pane in
 place. "Back to messages" returns to the list.
+
+## [2026-12-03] fix | Back to messages restores the layout it replaced
+`openEnvelopeFullApp` remembers the layout before switching to `reading`, and
+`closeFullAppReader` restores it: opening from three-pane returns to three-pane
+(sidebar and list), not two-pane with a hidden sidebar. The state lives in the
+store so it survives the list unmounting.
