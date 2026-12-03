@@ -659,3 +659,15 @@ crash_consistency.rs`. The child aborts inside the envelope, flag, flag+outbox,
 and body/FTS transactions; the parent reopens the DB and asserts rollback and
 convergence. SMTP/Sent and draft boundaries remain for a follow-up harness. See
 [[thunderbird-stability-extraction]].
+
+## [2026-12-03] fix | Atomic SMTP/Sent completion and its crash harness
+`deliver_queued_send` gained `smtp-after-send-before-finish` and
+`smtp-after-finish` hooks; the background path now finishes through
+`Store::finish_send_with_append`, one transaction that queues `AppendSent` and
+removes the send row (`sent-copy-queued-before-commit`), so a crash can no longer
+lose the Sent copy. A crash after SMTP 250 before completion still resends
+(at-least-once, pinned by test). Fake-SMTP child tests:
+`smtp_crash_before_finish_keeps_the_send_queued`,
+`smtp_crash_after_finish_keeps_the_sent_copy_queued`, and
+`sent_copy_queue_is_atomic_with_the_send_removal`. Part of
+[[thunderbird-stability-extraction]].

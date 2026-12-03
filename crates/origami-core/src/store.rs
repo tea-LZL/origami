@@ -2376,6 +2376,37 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically remove a successfully-sent queue row and enqueue its Sent
+    /// copy. A crash before the commit leaves both (the message may resend,
+    /// never silently loses the Sent copy); a crash after leaves neither the
+    /// send row nor a missing copy.
+    pub fn finish_send_with_append(
+        &self,
+        account_id: &str,
+        entry_id: i64,
+        raw_base64: &str,
+    ) -> Result<()> {
+        let op = OutboxOp::AppendSent {
+            raw_base64: raw_base64.to_string(),
+        };
+        let op_json = serde_json::to_string(&op)
+            .map_err(|e| Error::Backend(format!("append-sent op json: {e}")))?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO outbox (account_id, op_json, created_at)
+             VALUES (?1, ?2, unixepoch())",
+            params![account_id, op_json],
+        )?;
+        tx.execute(
+            "DELETE FROM outbox WHERE id = ?1 AND account_id = ?2",
+            params![entry_id, account_id],
+        )?;
+        crate::crash_point("sent-copy-queued-before-commit");
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn outbox_add(&self, account_id: &str, op: &OutboxOp) -> Result<i64> {
         let conn = self.conn()?;
         let op_json = serde_json::to_string(op)

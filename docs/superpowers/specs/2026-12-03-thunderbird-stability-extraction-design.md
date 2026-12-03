@@ -95,14 +95,25 @@ Reliability is a set of invariants, not a feature list:
      - `flags_and_outbox_are_atomic_across_a_crash` (never flags without their
        replay row)
      - `body_cache_rolls_back_with_fts` (blob hash/FTS/parse cache atomic; refetch works)
-   - Still owed: SMTP/Sent network boundaries (after SMTP 250 before outbox
-     removal, duplicate window) and draft save; these need a fake SMTP server
-     or app-level harness.
-3. **Send duplicate window made explicit and bounded.**
-   - Current ordering is SMTP 250 → remove send row → APPEND Sent. A crash
-     between 250 and removal resends. Choose at-least-once (never lose mail) and
-     document it; optionally mark `attempted_at` so the UI can flag a possible
-     duplicate. Do not "fix" this by dropping the queue before SMTP.
+   - `crates/origami-core/src/sync.rs` (unit tests) drives a fake local SMTP
+     server and aborts the child at send boundaries:
+     - `smtp_crash_before_finish_keeps_the_send_queued` (after SMTP 250,
+       before completion: the send row survives and a retry resends, the
+       documented at-least-once window)
+     - `smtp_crash_after_finish_keeps_the_sent_copy_queued` (row gone,
+       `AppendSent` present)
+     - `sent_copy_queue_is_atomic_with_the_send_removal` (abort before commit:
+       the send row is still there and no half-queued Sent copy)
+   - Still owed: draft-save boundaries.
+3. **Send duplicate window made explicit and bounded.** *Implemented 2026-12-03.*
+   - Background flush ordering is now SMTP 250 → one transaction that inserts
+     the `AppendSent` op and removes the send row (`finish_send_with_append`).
+     A crash before that commit resends; a crash after it leaves the Sent copy
+     queued, never lost.
+   - The direct-IMAP path is still SMTP 250 → APPEND Sent → remove the row; a
+     crash after APPEND duplicates the Sent copy.
+   - A crash between SMTP 250 and completion resends (at-least-once, never
+     lose mail). Do not "fix" this by dropping the queue before SMTP.
 4. **Blob/FTS/cache recovery.**
    - A missing or truncated blob must degrade to refetch, not a stuck message.
      Missing FTS rows are rebuildable from blobs. Add a repair command/test.

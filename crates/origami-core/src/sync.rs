@@ -1379,12 +1379,15 @@ impl SyncEngine {
             return Err(error);
         }
 
-        let _ = self.store.outbox_remove(entry_id);
-        let mut appended = false;
+        // SMTP has accepted the message. From here the queue must move to
+        // "sent" without a window where the Sent copy can be lost. The SMTP
+        // send itself is at-least-once: a crash before this point resends.
+        crate::crash_point("smtp-after-send-before-finish");
+
         if let Some(backend) = backend {
             if let Some((sent_name, uid)) = self.append_to_sent(backend, account_db_id, &raw).await
             {
-                appended = true;
+                let _ = self.store.outbox_remove(entry_id);
                 let uids: Vec<u32> = uid.into_iter().collect();
                 self.refresh_sent_folder(
                     backend,
@@ -1394,11 +1397,15 @@ impl SyncEngine {
                     &uids,
                 )
                 .await;
+            } else {
+                self.store
+                    .finish_send_with_append(account_db_id, entry_id, raw_base64)?;
             }
+        } else {
+            self.store
+                .finish_send_with_append(account_db_id, entry_id, raw_base64)?;
         }
-        if !appended {
-            self.queue_append_sent(account_db_id, &raw)?;
-        }
+        crate::crash_point("smtp-after-finish");
         self.emit(SyncEvent::SendFinished {
             account_id: account_config_id.to_string(),
             delivered: true,
@@ -2422,5 +2429,260 @@ mod tests {
             local_sent_folder(&[mailbox("Drafts", MailboxRole::Drafts)]),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod smtp_crash_tests {
+    use super::*;
+    use crate::blob::BlobStore;
+    use crate::config::{AuthMechanism, Secret, SmtpConfig};
+    use crate::model::OutboxOp;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    const ACCOUNT: &str = "acct";
+    const RAW: &[u8] =
+        b"From: me@example.org\r\nTo: you@example.org\r\nSubject: crash send\r\n\r\nbody";
+
+    fn smtp_config(port: u16) -> AccountConfig {
+        AccountConfig {
+            name: "Acct".into(),
+            email: "me@example.org".into(),
+            default: false,
+            imap: None,
+            smtp: Some(SmtpConfig {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                tls: false,
+                starttls: false,
+                auth: AuthMechanism::Login,
+                username: "origami".into(),
+                secret: Some(Secret::Raw {
+                    raw: "origami".into(),
+                }),
+            }),
+            signature: None,
+        }
+    }
+
+    fn spawn_smtp() -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind SMTP");
+        let port = listener.local_addr().expect("SMTP addr").port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let server_count = Arc::clone(&count);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let count = Arc::clone(&server_count);
+                thread::spawn(move || serve_smtp(stream, count));
+            }
+        });
+        (port, count)
+    }
+
+    fn serve_smtp(stream: TcpStream, count: Arc<AtomicUsize>) {
+        let mut writer = stream.try_clone().expect("SMTP clone");
+        let mut reader = BufReader::new(stream);
+        macro_rules! reply {
+            ($line:expr) => {{
+                let _ = writer.write_all($line.as_bytes());
+                let _ = writer.write_all(b"\r\n");
+                let _ = writer.flush();
+            }};
+        }
+        reply!("220 localhost ESMTP ready");
+        let mut line = String::new();
+        let mut in_data = false;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let command = line.trim_end_matches(['\r', '\n']);
+            if in_data {
+                if command == "." {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    reply!("250 2.0.0 OK queued");
+                    in_data = false;
+                }
+                continue;
+            }
+            let upper = command.to_ascii_uppercase();
+            if upper.starts_with("EHLO") {
+                reply!("250-localhost");
+                reply!("250-AUTH LOGIN PLAIN");
+                reply!("250 8BITMIME");
+            } else if upper.starts_with("HELO") {
+                reply!("250 localhost");
+            } else if upper.starts_with("AUTH LOGIN") {
+                reply!("334 VXNlcm5hbWU6");
+                let mut credential = String::new();
+                let _ = reader.read_line(&mut credential);
+                reply!("334 UGFzc3dvcmQ6");
+                credential.clear();
+                let _ = reader.read_line(&mut credential);
+                reply!("235 2.7.0 Authentication successful");
+            } else if upper.starts_with("AUTH PLAIN") {
+                if command.split_whitespace().count() == 2 {
+                    reply!("334 ");
+                    let mut credential = String::new();
+                    let _ = reader.read_line(&mut credential);
+                }
+                reply!("235 2.7.0 Authentication successful");
+            } else if upper.starts_with("MAIL FROM")
+                || upper.starts_with("RCPT TO")
+                || upper.starts_with("RSET")
+                || upper.starts_with("NOOP")
+            {
+                reply!("250 2.0.0 OK");
+            } else if upper == "DATA" {
+                reply!("354 End data with <CR><LF>.<CR><LF>");
+                in_data = true;
+            } else if upper == "QUIT" {
+                reply!("221 2.0.0 Bye");
+                return;
+            } else {
+                reply!("250 2.0.0 OK");
+            }
+        }
+    }
+
+    fn seed_send(path: &Path) -> String {
+        let store = Store::open(path).expect("seed store");
+        let account = store
+            .upsert_account(ACCOUNT, "Acct", "me@example.org")
+            .expect("account");
+        store
+            .outbox_add(
+                &account,
+                &OutboxOp::SendMessage {
+                    raw_base64: base64::engine::general_purpose::STANDARD.encode(RAW),
+                },
+            )
+            .expect("queue send");
+        account
+    }
+
+    fn run_send_crash(path: &Path, port: u16, point: &str) {
+        let exe = std::env::current_exe().expect("test binary");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "sync::smtp_crash_tests::crash_send_child",
+                "--nocapture",
+            ])
+            .env("ORIGAMI_CRASH_SCENARIO", "send")
+            .env("ORIGAMI_CRASH_DB", path)
+            .env("ORIGAMI_CRASH_SMTP_PORT", port.to_string())
+            .env("ORIGAMI_CRASH_AT", point)
+            .output()
+            .expect("spawn send crash child");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                output.status.signal(),
+                Some(6),
+                "send child must abort (stdout: {}; stderr: {})",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(not(unix))]
+        assert!(!output.status.success(), "send child must fail");
+    }
+
+    fn engine_for(path: &Path) -> SyncEngine {
+        let store = Store::open(path).expect("reopen store");
+        let blobs = BlobStore::open(&path.parent().unwrap().join("blobs")).expect("blobs");
+        SyncEngine::new(store, blobs)
+    }
+
+    /// Child entry point: flushes the queue and aborts at the named hook.
+    #[tokio::test]
+    async fn crash_send_child() {
+        let Ok(_scenario) = std::env::var("ORIGAMI_CRASH_SCENARIO") else {
+            return;
+        };
+        let path = PathBuf::from(std::env::var("ORIGAMI_CRASH_DB").expect("db path"));
+        let port: u16 = std::env::var("ORIGAMI_CRASH_SMTP_PORT")
+            .expect("smtp port")
+            .parse()
+            .expect("port");
+        let engine = engine_for(&path);
+        engine.flush_send_outbox(ACCOUNT, &smtp_config(port)).await;
+        panic!("send crash point did not fire");
+    }
+
+    #[tokio::test]
+    async fn smtp_crash_before_finish_keeps_the_send_queued() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db.sqlite3");
+        let account = seed_send(&path);
+        let (port, count) = spawn_smtp();
+
+        run_send_crash(&path, port, "smtp-after-send-before-finish");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "SMTP accepted once");
+
+        let engine = engine_for(&path);
+        let entries = engine.store().outbox_list(&account).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry.op, OutboxOp::SendMessage { .. })),
+            "send row survived the crash"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry.op, OutboxOp::AppendSent { .. })),
+            "no Sent copy was queued before the completion point"
+        );
+
+        // Retry: the documented at-least-once window sends again and then
+        // atomically queues the Sent copy.
+        engine.flush_send_outbox(ACCOUNT, &smtp_config(port)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "at-least-once resend");
+        let entries = engine.store().outbox_list(&account).unwrap();
+        assert_eq!(entries.len(), 1, "only the Sent copy remains");
+        assert!(matches!(entries[0].op, OutboxOp::AppendSent { .. }));
+    }
+
+    #[tokio::test]
+    async fn smtp_crash_after_finish_keeps_the_sent_copy_queued() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db.sqlite3");
+        let account = seed_send(&path);
+        let (port, count) = spawn_smtp();
+
+        run_send_crash(&path, port, "smtp-after-finish");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "SMTP accepted once");
+
+        let engine = engine_for(&path);
+        let entries = engine.store().outbox_list(&account).unwrap();
+        assert_eq!(entries.len(), 1, "send row replaced by the Sent copy");
+        assert!(matches!(entries[0].op, OutboxOp::AppendSent { .. }));
+    }
+
+    #[tokio::test]
+    async fn sent_copy_queue_is_atomic_with_the_send_removal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db.sqlite3");
+        let account = seed_send(&path);
+        let (port, count) = spawn_smtp();
+
+        run_send_crash(&path, port, "sent-copy-queued-before-commit");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "SMTP accepted once");
+
+        let engine = engine_for(&path);
+        let entries = engine.store().outbox_list(&account).unwrap();
+        assert_eq!(entries.len(), 1, "transaction rolled back");
+        assert!(matches!(entries[0].op, OutboxOp::SendMessage { .. }));
     }
 }

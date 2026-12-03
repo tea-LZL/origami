@@ -41,9 +41,11 @@ Design: [[thunderbird-stability-extraction-design]] (spec).
    (implemented; busy/locked/IO errors are not corruption, backup failure does
    not block startup, recovery is surfaced at startup);
    ~~store crash-injection harness~~ (`crash_consistency.rs`: envelope/flag/
-   flag+outbox/body+FTS transactions roll back and converge); still owed:
-   SMTP/Sent and draft boundaries, explicit at-least-once send window, blob/FTS
-   repair command.
+   flag+outbox/body+FTS transactions roll back and converge);
+   ~~SMTP/Sent boundaries~~ (fake SMTP child aborts after 250, after finish, and
+   before the Sent-copy commit; at-least-once send window pinned by test; the
+   background path queues the Sent copy atomically with removing the send row);
+   still owed: draft-save boundaries, blob/FTS repair command.
 2. **P1:** server-quirk matrix, hostile MIME corpus, resource bounds, redacted
    error taxonomy.
 3. **P2:** offline retention, diagnostics, reproducible/signed releases.
