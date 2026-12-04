@@ -20,6 +20,30 @@
   ];
 
   const shortcuts = $derived(catalog.filter((command) => command.keys.length > 0));
+  let query = $state("");
+  const needle = $derived(query.trim().toLocaleLowerCase());
+  const filteredNavigation = $derived(
+    navigation.filter((row) =>
+      !needle
+      || row.action.toLocaleLowerCase().includes(needle)
+      || row.keys.toLocaleLowerCase().includes(needle),
+    ),
+  );
+  const filteredShortcuts = $derived(
+    shortcuts.filter((command) =>
+      !needle
+      || command.title.toLocaleLowerCase().includes(needle)
+      || command.group.toLocaleLowerCase().includes(needle)
+      || command.keys.some((chord) => formatChord(chord).toLocaleLowerCase().includes(needle)),
+    ),
+  );
+  const sections = $derived(
+    groups.flatMap(({ title, group }) => {
+      const rows = filteredShortcuts.filter((command) => command.group === group);
+      return rows.length > 0 ? [{ title, rows }] : [];
+    }),
+  );
+  const empty = $derived(filteredNavigation.length === 0 && sections.length === 0);
 
   function close() {
     app.value.shortcutsOpen = false;
@@ -44,35 +68,58 @@
         <button type="button" onclick={close} aria-label="Close keyboard shortcuts">×</button>
       </div>
 
-      <section aria-labelledby="shortcuts-navigation">
-        <h3 id="shortcuts-navigation">Navigation</h3>
-        <dl>
-          {#each navigation as row}
-            <dt>{row.action}</dt>
-            <dd><kbd>{row.keys}</kbd></dd>
-          {/each}
-        </dl>
-      </section>
-
-      {#each groups as group}
-        {@const rows = shortcuts.filter((command) => command.group === group.group)}
-        {#if rows.length > 0}
-          <section aria-labelledby={`shortcuts-${group.group}`}>
-            <h3 id={`shortcuts-${group.group}`}>{group.title}</h3>
-            <dl>
-              {#each rows as command (command.id)}
-                <dt>{command.title}</dt>
-                <dd>
-                  {#each command.keys as chord, index (index)}
-                    {#if index > 0}<span class="sep">or</span>{/if}
-                    <kbd>{formatChord(chord)}</kbd>
-                  {/each}
-                </dd>
-              {/each}
-            </dl>
-          </section>
+      <div class="filter">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="m10.5 10.5 3.5 3.5" />
+        </svg>
+        <input
+          bind:value={query}
+          placeholder="Filter shortcuts"
+          aria-label="Filter shortcuts"
+          data-autofocus
+        />
+        {#if query}
+          <button type="button" onclick={() => (query = "")} aria-label="Clear shortcut filter">×</button>
         {/if}
+      </div>
+
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -- scrollable region must be keyboard focusable (axe) -->
+      <div class="sheet-body" role="region" aria-label="Shortcut list" tabindex="0">
+      {#if empty}
+        <p class="empty">No shortcuts match “{query.trim()}”.</p>
+      {:else}
+      {#if filteredNavigation.length > 0}
+        <section aria-labelledby="shortcuts-navigation">
+          <h3 id="shortcuts-navigation">Navigation</h3>
+          <dl>
+            {#each filteredNavigation as row}
+              <dt>{row.action}</dt>
+              <dd><kbd>{row.keys}</kbd></dd>
+            {/each}
+          </dl>
+        </section>
+      {/if}
+
+      {#each sections as section}
+        {@const rows = section.rows}
+        <section aria-labelledby={`shortcuts-${section.title}`}>
+          <h3 id={`shortcuts-${section.title}`}>{section.title}</h3>
+          <dl>
+            {#each rows as command (command.id)}
+              <dt>{command.title}</dt>
+              <dd>
+                {#each command.keys as chord, index (index)}
+                  {#if index > 0}<span class="sep">or</span>{/if}
+                  <kbd>{formatChord(chord)}</kbd>
+                {/each}
+              </dd>
+            {/each}
+          </dl>
+        </section>
       {/each}
+      {/if}
+      </div>
     </div>
   </div>
 {/if}
@@ -90,15 +137,72 @@
   .sheet {
     width: min(720px, 100%);
     max-height: min(82vh, 760px);
-    overflow-y: auto;
+    overflow: hidden;
     padding: 22px 26px 26px;
     border: 1px solid var(--glass-border);
     border-radius: var(--radius-lg);
-    display: grid;
-    gap: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
     background: var(--glass-strong);
     box-shadow: var(--shadow-float);
     color: var(--fg);
+  }
+  .filter {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-sunken);
+    flex-shrink: 0;
+  }
+  .filter:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 12%, transparent);
+  }
+  .filter svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+    stroke-linecap: round;
+    color: var(--fg-subtle);
+  }
+  .filter input {
+    flex: 1;
+    min-height: 38px;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: var(--fs-13);
+  }
+  .filter button {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    color: var(--fg-subtle);
+    font-size: var(--fs-14);
+  }
+  .filter button:hover { background: var(--border); color: var(--fg); }
+  .sheet-body {
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+    display: grid;
+    gap: 18px;
+    align-content: start;
+  }
+  .empty {
+    margin: 0;
+    padding: 28px 0;
+    text-align: center;
+    color: var(--fg-muted);
   }
   .sheet-header {
     display: flex;

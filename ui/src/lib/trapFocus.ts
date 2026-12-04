@@ -24,7 +24,8 @@ export function trapFocus(node: HTMLElement, options?: { onEscape?: () => void }
   const previously = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const frame = requestAnimationFrame(() => {
     if (node.contains(document.activeElement)) return;
-    focusableIn(node)[0]?.focus();
+    const initial = node.querySelector<HTMLElement>("[data-autofocus]") ?? focusableIn(node)[0];
+    initial?.focus();
   });
 
   function onKeydown(event: KeyboardEvent) {

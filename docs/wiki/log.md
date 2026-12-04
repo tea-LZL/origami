@@ -760,3 +760,9 @@ Palette groups are now `role="group"` blocks labelled by their visible heading,
 and the no-results message sits outside the listbox; axe covers both the grouped
 and empty palette. Option labels include the visible chord so the accessible
 name still matches the rendered text.
+
+## [2026-12-04] feat | Filterable shortcuts dialog
+The keyboard-shortcuts sheet gains a focused filter field (autofocus via a
+`data-autofocus` trap target), hides empty sections, and shows a no-results
+state; the scrollable body is keyboard focusable for axe. Navigation and catalog
+chords all match the filter, including formatted chord text.

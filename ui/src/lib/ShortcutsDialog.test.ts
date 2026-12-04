@@ -26,6 +26,19 @@ describe("ShortcutsDialog", () => {
     expect(screen.getByText("Ctrl+K")).toBeInTheDocument();
   });
 
+  it("filters navigation and catalog shortcuts", async () => {
+    render(ShortcutsDialog);
+
+    const filter = screen.getByRole("textbox", { name: "Filter shortcuts" });
+    await fireEvent.input(filter, { target: { value: "palette" } });
+    expect(screen.getByText("Open command palette")).toBeInTheDocument();
+    expect(screen.queryByText("Archive")).not.toBeInTheDocument();
+    expect(screen.queryByText("Navigation")).not.toBeInTheDocument();
+
+    await fireEvent.input(filter, { target: { value: "no-such-shortcut" } });
+    expect(screen.getByText(/No shortcuts match/)).toBeInTheDocument();
+  });
+
   it("closes from the close button", async () => {
     render(ShortcutsDialog);
 
