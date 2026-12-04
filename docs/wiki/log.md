@@ -748,3 +748,9 @@ widths) and one scrollable panel at a time: Appearance, Reading, Sending,
 Remote content, Notifications. Tabs use roving tabindex, arrow/Home/End keys,
 and a responsive `aria-orientation`. The focus trap now ignores controls inside
 hidden panels so Tab cannot escape the dialog.
+
+## [2026-12-04] feat | Command palette polish
+The palette search is a bordered field with a magnifier and larger type;
+option titles highlight the typed match, the active row carries an accent bar
+and tint, and the selected option scrolls into view as you move. Options expose
+the plain title as their accessible name; the footer hints ↑↓/Enter/Esc.

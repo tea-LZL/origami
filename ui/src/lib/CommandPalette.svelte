@@ -1,5 +1,6 @@
 <script lang="ts">
   import { paletteItems, type PaletteItem } from "./commands";
+  import { highlightSearchText } from "./searchHighlight";
   import { app } from "./stores.svelte";
   import { trapFocus } from "./trapFocus";
 
@@ -32,6 +33,15 @@
   $effect(() => {
     const first = items.findIndex((item) => item.enabled);
     highlight = first >= 0 ? first : 0;
+  });
+
+  $effect(() => {
+    if (!app.value.commandPaletteOpen) return;
+    const id = activeId;
+    if (!id) return;
+    requestAnimationFrame(() => {
+      document.getElementById(id)?.scrollIntoView?.({ block: "nearest" });
+    });
   });
 
   function optionId(item: PaletteItem): string {
@@ -119,17 +129,23 @@
       aria-modal="true"
       aria-label="Command palette"
     >
-      <input
-        role="combobox"
-        aria-expanded="true"
-        aria-controls={listId}
-        aria-activedescendant={activeId}
-        aria-autocomplete="list"
-        aria-label="Command"
-        placeholder="Type a command or folder"
-        bind:value={query}
-        onkeydown={onSearchKey}
-      />
+      <div class="search">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="m10.5 10.5 3.5 3.5" />
+        </svg>
+        <input
+          role="combobox"
+          aria-expanded="true"
+          aria-controls={listId}
+          aria-activedescendant={activeId}
+          aria-autocomplete="list"
+          aria-label="Command"
+          placeholder="Type a command or folder"
+          bind:value={query}
+          onkeydown={onSearchKey}
+        />
+      </div>
       <div id={listId} class="list" role="listbox">
         {#if items.length === 0 && query.trim()}
           <p class="empty">No matching commands</p>
@@ -146,6 +162,7 @@
                 class:disabled={!item.enabled}
                 role="option"
                 tabindex="-1"
+                aria-label={item.title}
                 aria-selected={index === highlight}
                 aria-disabled={!item.enabled ? "true" : undefined}
                 onclick={() => runItem(item)}
@@ -156,14 +173,18 @@
                   }
                 }}
               >
-                <span>{item.title}</span>
+                <span class="title">
+                  {#each highlightSearchText(item.title, query) as part}
+                    <span class:match={part.match}>{part.text}</span>
+                  {/each}
+                </span>
                 {#if item.chord}<kbd>{item.chord}</kbd>{/if}
               </div>
             {/each}
           {/each}
         {/if}
       </div>
-      <p class="hint">Enter run · Esc close</p>
+      <p class="hint">↑↓ navigate · Enter run · Esc close</p>
     </div>
   </div>
 {/if}
@@ -194,14 +215,39 @@
     box-shadow: var(--shadow-float);
     color: var(--fg);
   }
-  input {
-    width: 100%;
-    min-height: 36px;
-    padding: 8px 10px;
+  .search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--bg-sunken);
+  }
+  .search:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 12%, transparent);
+  }
+  .search svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+    stroke-linecap: round;
+    color: var(--fg-subtle);
+  }
+  .search input {
+    width: 100%;
+    min-height: 40px;
+    padding: 9px 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
     color: var(--fg);
+    font: inherit;
+    font-size: var(--fs-14);
   }
   .list {
     overflow-y: auto;
@@ -227,10 +273,23 @@
     border-radius: var(--radius-sm);
     cursor: pointer;
   }
-  .option.active { background: var(--select-option-selected); }
+  .option.active {
+    background: color-mix(in oklab, var(--accent) 10%, var(--bg-raised));
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
   .option.disabled {
     cursor: default;
     opacity: 0.55;
+  }
+  .option .title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .option .match {
+    color: var(--accent);
+    font-weight: 750;
   }
   kbd {
     padding: 1px 6px;
