@@ -78,24 +78,14 @@ describe("prefetch cancellation on selection change", () => {
     expect(requested.every((r) => r.serverUid !== 1)).toBe(true);
   });
 
-  it("probes_every_physical_source_in_parallel", async () => {
+  it("probes_every_physical_source_until_a_cached_body_is_found", async () => {
     const row = envelope("multi", 1);
     row.sources = [
       { mailboxId: "folder-1", serverUid: 1 },
       { mailboxId: "folder-2", serverUid: 2 },
     ];
-    const resolvers: Array<(value: unknown) => void> = [];
-    cached.mockImplementation(() => new Promise((resolve) => {
-      resolvers.push(resolve);
-    }) as never);
-
-    const opening = selectEnvelope(row);
-    await Promise.resolve();
-
-    expect(cached).toHaveBeenCalledTimes(2);
-
-    const body = {
-      envelope: { ...row, mailboxId: "folder-1", serverUid: 1 },
+    cached.mockImplementation(async (folderId) => folderId === "folder-2" ? {
+      envelope: { ...row, mailboxId: "folder-2", serverUid: 2 },
       text: "body",
       html: null,
       headers: {
@@ -111,11 +101,42 @@ describe("prefetch cancellation on selection change", () => {
       attachments: [],
       parts: [],
       parseWarnings: [],
-    };
-    resolvers[0](null);
-    resolvers[1](body);
-    await opening;
+    } as never : null as never);
 
+    await selectEnvelope(row);
+
+    expect(cached).toHaveBeenCalledTimes(2);
     expect(app.value.message?.text).toBe("body");
+  });
+
+  it("stops_probing_once_the_primary_source_is_cached", async () => {
+    const row = envelope("multi", 1);
+    row.sources = [
+      { mailboxId: "folder-1", serverUid: 1 },
+      { mailboxId: "folder-2", serverUid: 2 },
+    ];
+    cached.mockResolvedValue({
+      envelope: { ...row, mailboxId: "folder-1", serverUid: 1 },
+      text: "cached",
+      html: null,
+      headers: {
+        cc: [],
+        replyTo: [],
+        sender: [],
+        messageId: null,
+        inReplyTo: [],
+        references: [],
+        listUnsubscribe: [],
+        authenticationResults: null,
+      },
+      attachments: [],
+      parts: [],
+      parseWarnings: [],
+    } as never);
+
+    await selectEnvelope(row);
+
+    expect(cached).toHaveBeenCalledTimes(1);
+    expect(app.value.message?.text).toBe("cached");
   });
 });

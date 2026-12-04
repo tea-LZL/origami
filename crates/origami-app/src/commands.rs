@@ -1294,8 +1294,9 @@ pub struct AccountStatusDto {
     failed_operations: u32,
 }
 
+// Async so the 5 s status poll runs on the runtime, not the main thread.
 #[tauri::command]
-pub fn account_statuses(
+pub async fn account_statuses(
     state: State<'_, AppState>,
 ) -> CmdResult<HashMap<String, AccountStatusDto>> {
     let config = state.read_config();
@@ -1303,10 +1304,14 @@ pub fn account_statuses(
     let syncing = state.syncing_accounts_snapshot();
     let mut statuses = HashMap::new();
     for (id, account) in &config.accounts {
-        let db_id = state
-            .store
-            .upsert_account(id, &account.name, &account.email)
-            .map_err(err)?;
+        // Read-only in the steady state; only a first sighting writes rows.
+        let db_id = match state.store.account_db_id(id).map_err(err)? {
+            Some(db_id) => db_id,
+            None => state
+                .store
+                .upsert_account(id, &account.name, &account.email)
+                .map_err(err)?,
+        };
         let error = errors.get(id).cloned();
         let phase = if error.is_some() {
             "error"
@@ -1513,14 +1518,15 @@ fn dropped_file_mime(path: &Path) -> &'static str {
 #[tauri::command]
 pub async fn retry_outbox(state: State<'_, AppState>, account_id: String) -> CmdResult<()> {
     let (_, account) = state.account(Some(&account_id)).map_err(err)?;
+    // "Retry now" only flushes the queue; a full convergence sync would rescan
+    // every folder before replaying the same ops. Per-op failures are persisted
+    // on the outbox rows, so the list reload reflects them.
+    let backend = state.backend(&account_id).await.map_err(err)?;
     state
         .engine
-        .sync_account(&account_id, &account)
+        .replay_outbox_now(&backend, &account_id, &account)
         .await
         .map_err(err)?;
-    state
-        .engine
-        .spawn_recent_prefetch(account_id.clone(), account, None);
     Ok(())
 }
 

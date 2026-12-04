@@ -882,14 +882,18 @@ export async function selectEnvelope(envelope: Envelope) {
     let loadedSource: EnvelopeSource | null = null;
     let lastError: unknown = null;
     const orderedSources = [primary, ...sources.filter((item) => item !== primary)];
-    const cacheResults = await Promise.allSettled(
-      orderedSources.map((source) => api.getCachedMessage(source.mailboxId, source.serverUid)),
-    );
-    for (const [index, result] of cacheResults.entries()) {
-      if (result.status === "fulfilled" && result.value) {
-        message = result.value;
-        loadedSource = orderedSources[index];
-        break;
+    // Stop at the first cached copy: waiting for every source in parallel makes
+    // a cache hit pay for the slowest sibling lookup.
+    for (const source of orderedSources) {
+      try {
+        const cached = await api.getCachedMessage(source.mailboxId, source.serverUid);
+        if (cached) {
+          message = cached;
+          loadedSource = source;
+          break;
+        }
+      } catch {
+        // A missing or unreadable cache row is normal; try the next source.
       }
     }
     if (!message) {
@@ -1601,8 +1605,49 @@ function composerSnapshot(session: ComposerSession): SavedComposerDraft {
   };
 }
 
+/**
+ * Equality digest for the payload a remote draft sync would upload. Hashing
+ * field by field avoids JSON-stringifying (and retaining) a second copy of
+ * every attachment's base64, which for a large attachment is a multi-megabyte
+ * transient allocation on every debounced sync check.
+ *
+ * Attachment bodies are sampled by length plus a prefix/suffix rather than
+ * walked end to end: they are immutable once added, and a multi-megabyte
+ * char-by-char JS loop would jank the UI thread at every sync check.
+ */
 function composerPayloadHash(session: ComposerSession): string {
-  return JSON.stringify(composerSnapshot(session));
+  const snapshot = composerSnapshot(session);
+  let low = 0x811c9dc5;
+  let high = 0xc2b2ae35;
+  const mix = (value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      low = Math.imul(low ^ code, 0x01000193);
+      high = Math.imul(high ^ code, 0x85ebca6b);
+    }
+    // Field separator, so concatenated fields cannot alias each other.
+    low = Math.imul(low ^ 0x1f, 0x01000193);
+    high = Math.imul(high ^ 0x1f, 0x85ebca6b);
+  };
+  mix(snapshot.accountId ?? "");
+  mix(snapshot.draft.to);
+  mix(snapshot.draft.cc);
+  mix(snapshot.draft.bcc);
+  mix(snapshot.draft.subject);
+  mix(snapshot.draft.html);
+  mix(snapshot.draft.composeMode ?? "rich");
+  mix(snapshot.threading?.inReplyTo ?? "");
+  for (const reference of snapshot.threading?.references ?? []) mix(reference);
+  for (const attachment of snapshot.attachments) {
+    mix(attachment.name);
+    mix(attachment.mime);
+    mix(String(attachment.size));
+    const data = attachment.dataBase64;
+    mix(String(data.length));
+    mix(data.slice(0, 64));
+    mix(data.slice(-64));
+  }
+  return `${low >>> 0}-${high >>> 0}`;
 }
 
 function findComposerSession(id: string): ComposerSession | null {
@@ -1916,12 +1961,17 @@ async function syncComposerSession(id: string) {
 }
 
 function scheduleComposerSync(id: string) {
-  if (!findComposerSession(id)) return;
+  const session = findComposerSession(id);
+  if (!session) return;
   const pending = composerSyncTimers.get(id);
-  if (pending !== undefined) clearTimeout(pending);
+  clearTimeout(pending);
+  // Every remote sync APPENDs the whole message and deletes the previous copy,
+  // so a draft carrying files re-uploads that base64 each time. Let text-only
+  // drafts sync quickly and coalesce attachment-heavy edits over a longer idle.
+  const delay = session.attachments.length > 0 ? 10_000 : 4_000;
   composerSyncTimers.set(id, setTimeout(() => {
     void syncComposerSession(id);
-  }, 4000));
+  }, delay));
 }
 
 export async function syncComposerNow(id: string) {

@@ -2,7 +2,7 @@
 title: Release readiness
 type: status
 status: current
-updated: 2026-12-02
+updated: 2026-12-05
 sources:
   - docs/superpowers/specs/2026-09-26-hardening-caching-palette-design.md
   - MEMORY.md
@@ -59,11 +59,14 @@ several proof and distribution gates are absent.
 ### 3. End-to-end confidence
 - The GreenMail SMTP round-trip tolerates a known `io-smtp` greeting-parser incompatibility
   ([[test-suite-md]]).
-- Playwright covers five UI flows — read, compose/send, search, keyboard list/dialog
-  interaction, and axe scans (list in light/dark/ember/cyberpunk/synthwave; Preferences
-  and Compose in light) —
-  against the built UI with a stubbed Tauri bridge (`ui/e2e`, CI job `ui-e2e`). There is
-  still no automated native-WebKit workflow.
+- Playwright covers ten spec files (31 checks) against the built UI with a stubbed Tauri
+  bridge (`ui/e2e`, CI job `ui-e2e`): read-mail (cached body, full-app reader, short HTML),
+  compose/send (send, undo send, wide-screen column), search, keyboard list navigation and
+  dialog focus, command palette, tabbed preferences, sidebar folders, pane toggles,
+  add-account wizard (provider detection, app-password autofocus, Enter-to-save, recorded
+  `add_account` arguments), and axe scans (message list in light/dark/ember/cyberpunk/
+  synthwave, threaded conversation, Preferences, Compose, palette, shortcuts, and both
+  add-account wizard steps). There is still no automated native-WebKit workflow.
 - **Budgets landed** (2026-09-28): cached-open (mean LRU hit < 50 ms,
   `open_latency.rs`, `--ignored`) and 10,000-row scale budgets
   (`crates/origami-core/tests/perf_budget.rs`: list/dedupe/search/count/thread/eviction).

@@ -57,8 +57,9 @@ window where it settles and never grows with scroll distance.
 `AppState.display_fetch_gates` gives each display key one async gate shared by
 `get_message` and the prefetch worker. A click that lands while hover prefetch is already
 fetching waits on the gate, re-checks the LRU/SQLite cache, and returns the cached body
-instead of opening a second IMAP connection. `selectEnvelope` probes all physical sources'
-local caches in parallel; only the network fallback stays sequential.
+instead of opening a second IMAP connection. `selectEnvelope` probes physical sources'
+local caches in order (primary first) and stops at the first hit; the network fallback is
+also sequential.
 
 ## Prefetch queue
 

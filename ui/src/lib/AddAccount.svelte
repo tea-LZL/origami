@@ -1,8 +1,9 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { app, pollAccountErrors, selectFolder } from "./stores.svelte";
+  import { app, pollAccountErrors, reconnectAccount, selectFolder } from "./stores.svelte";
   import { api } from "./api";
+  import OrigamiArtwork from "./OrigamiArtwork.svelte";
   import { trapFocus } from "./trapFocus";
 
   let open = $state(false);
@@ -46,6 +47,7 @@
   });
 
   async function detect() {
+    if (loading) return;
     if (!email.includes("@")) {
       error = "Enter a valid email address";
       return;
@@ -72,12 +74,25 @@
       name = email.split("@")[0] ?? "personal";
       username = email;
       showAdvanced = !imapHost;
+      error = "";
       step = 1;
     } catch (e) {
       error = String(e);
     } finally {
       loading = false;
     }
+  }
+
+  /** A step change replaces the focused control; move focus into the new step. */
+  function focusStep(node: HTMLElement) {
+    requestAnimationFrame(() => {
+      node.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    });
+  }
+
+  function backToEmail() {
+    error = "";
+    step = 0;
   }
 
   async function oauthSignIn() {
@@ -128,6 +143,7 @@
   }
 
   async function savePassword() {
+    if (loading) return;
     if (!password) {
       error = appPasswordKind === "gmail"
         ? "Enter a Gmail app password"
@@ -204,7 +220,10 @@
 {#if open}
   <div class="overlay" role="dialog" aria-modal="true" aria-labelledby="add-account-title" use:trapFocus={{ onEscape: close }}>
     <div class="wizard">
+      {#key step}
+        <div class="wizard-step" use:focusStep>
       {#if step === 0}
+        <OrigamiArtwork variant="setup" theme={app.value.theme} className="wizard-art" />
         <h2 id="add-account-title">Add an email account</h2>
         <p>Origami will look up the best configuration for your provider.</p>
         <form onsubmit={(e) => { e.preventDefault(); detect(); }}>
@@ -214,6 +233,10 @@
               type="email"
               bind:value={email}
               placeholder="you@example.com"
+              autocomplete="email"
+              autocapitalize="off"
+              spellcheck="false"
+              data-autofocus
             />
           </label>
           {#if error}<p class="err">{error}</p>{/if}
@@ -230,7 +253,7 @@
         </h2>
         {#if description}<p class="provider">{description}</p>{/if}
 
-        <form onsubmit={(e) => e.preventDefault()}>
+        <form onsubmit={(e) => { e.preventDefault(); void savePassword(); }}>
           <label>Display name <input type="text" bind:value={name} /></label>
 
           {#if isMicrosoft}
@@ -259,30 +282,30 @@
             </p>
             <label>
               App password
-              <input type="password" bind:value={password} autocomplete="off" />
+              <input type="password" bind:value={password} autocomplete="off" data-autofocus />
             </label>
           {:else if appPasswordKind === "icloud"}
             <p class="hint">iCloud requires an app-specific password from appleid.apple.com.</p>
             <label>
               App-specific password
-              <input type="password" bind:value={password} autocomplete="off" />
+              <input type="password" bind:value={password} autocomplete="off" data-autofocus />
             </label>
           {:else if appPasswordKind === "yahoo"}
             <p class="hint">Yahoo requires an app password generated in account security settings.</p>
             <label>
               App password
-              <input type="password" bind:value={password} autocomplete="off" />
+              <input type="password" bind:value={password} autocomplete="off" data-autofocus />
             </label>
           {:else if appPasswordKind === "fastmail"}
             <p class="hint">Fastmail requires an app password from Privacy &amp; Security settings.</p>
             <label>
               App password
-              <input type="password" bind:value={password} autocomplete="off" />
+              <input type="password" bind:value={password} autocomplete="off" data-autofocus />
             </label>
           {:else}
             <label>
               Password / app token
-              <input type="password" bind:value={password} />
+              <input type="password" bind:value={password} data-autofocus />
             </label>
             {#if isPurelymail}
               <p class="hint">
@@ -320,11 +343,10 @@
 
           {#if error}<p class="err">{error}</p>{/if}
           <div class="actions">
-            <button type="button" class="cancel" onclick={() => step = 0}>Back</button>
+            <button type="button" class="cancel" onclick={backToEmail}>Back</button>
             <button
-              type="button"
+              type="submit"
               class="next"
-              onclick={savePassword}
               disabled={loading}
             >
               {loading ? "Verifying…" : appPasswordKind ? "Save app password" : "Save password"}
@@ -337,13 +359,37 @@
           <p>Syncing Inbox…</p>
         {:else if addedStatus?.state === "online"}
           <p>{email} is connected.</p>
+        {:else if addedStatus?.state === "error"}
+          <p>{email} was saved, but Origami could not reach it.</p>
         {:else}
           <p>{email} is connected. Origami is syncing Inbox in the background.</p>
         {/if}
+        {#if addedStatus?.state === "error" && addedStatus.error}
+          <p class="hint">{addedStatus.error}</p>
+        {/if}
         <div class="actions">
-          <button type="button" class="next" onclick={close}>Done</button>
+          {#if addedStatus?.state === "error" && addedAccountId}
+            <button type="button" class="cancel" onclick={close}>Close</button>
+            <button
+              type="button"
+              class="next"
+              disabled={loading}
+              onclick={async () => {
+                loading = true;
+                try {
+                  await reconnectAccount(addedAccountId!);
+                } finally {
+                  loading = false;
+                }
+              }}
+            >{loading ? "Reconnecting…" : "Reconnect"}</button>
+          {:else}
+            <button type="button" class="next" onclick={close}>Done</button>
+          {/if}
         </div>
       {/if}
+        </div>
+      {/key}
     </div>
   </div>
 {/if}
@@ -363,6 +409,12 @@
     padding: 28px;
     box-shadow: var(--shadow-panel);
     animation: surface-in var(--transition-med) both;
+  }
+  .wizard-step { animation: step-in var(--transition-med) both; }
+  :global(.wizard-art) { width: 132px; margin: 0 auto 14px; display: block; }
+  @keyframes step-in {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: none; }
   }
   h2 { margin: 0 0 4px; font-size: var(--fs-18); }
   p { color: var(--fg-muted); font-size: var(--fs-13); margin: 0 0 16px; }

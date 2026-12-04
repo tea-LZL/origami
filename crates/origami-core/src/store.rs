@@ -562,6 +562,20 @@ impl Store {
         Ok(id)
     }
 
+    /// Read-only lookup of an existing account's app-owned id. Status polling
+    /// uses this so an idle client never rewrites the accounts table.
+    pub fn account_db_id(&self, config_id: &str) -> Result<Option<String>> {
+        let conn = self.conn()?;
+        let id = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE config_id = ?1",
+                params![config_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
     /// Upsert a folder by (account, name); returns the app-owned UUID.
     pub fn upsert_folder(&self, account_id: &str, name: &str, role: MailboxRole) -> Result<String> {
         let conn = self.conn()?;
@@ -2461,6 +2475,29 @@ impl Store {
             |row| row.get(0),
         )?;
         u32::try_from(count).map_err(|_| Error::Backend("outbox count exceeds u32".into()))
+    }
+
+    /// Cheap "does this account have anything to replay?" probe. The sync
+    /// wake path only needs existence, not the decrypted and parsed queue.
+    pub fn outbox_has_pending(&self, account_id: &str) -> Result<bool> {
+        let pending: bool = self.conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE account_id = ?1 AND failed_at IS NULL)",
+            params![account_id],
+            |row| row.get(0),
+        )?;
+        Ok(pending)
+    }
+
+    /// Whether one outbox row is still active (queued, not terminally failed).
+    /// A point lookup for the double-send race guard, which must not re-read
+    /// and re-parse the whole queue for every queued message.
+    pub fn outbox_entry_pending(&self, id: i64) -> Result<bool> {
+        let pending: bool = self.conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE id = ?1 AND failed_at IS NULL)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(pending)
     }
 
     /// Terminal-failed rows; the Outbox entry points surface these so a fully

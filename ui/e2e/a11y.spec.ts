@@ -110,3 +110,31 @@ test("keyboard shortcuts sheet passes axe", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
   await expectNoViolations(page, "keyboard shortcuts");
 });
+
+test("add-account wizard passes axe on both steps", async ({ page }) => {
+  await installTauri(page, {
+    accounts: [],
+    folders: [],
+    providerHints: {
+      description: "Google / Gmail",
+      imapHost: "imap.gmail.com",
+      imapPort: 993,
+      smtpHost: "smtp.gmail.com",
+      smtpPort: 465,
+      auth: "login",
+      oauthProvider: "google",
+    },
+  });
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "Add account" }).click();
+  await expect(page.getByRole("dialog", { name: "Add an email account" })).toBeVisible();
+  await expectNoViolations(page, "add account step 1");
+
+  await page.getByLabel("Email address").fill("me@gmail.com");
+  await page.getByRole("button", { name: "Next" }).click();
+  await expect(page.getByRole("heading", { name: "Connect Gmail" })).toBeVisible();
+  // Let the step fade finish: axe samples blended colors mid-transition.
+  await expect(page.locator(".wizard-step")).toHaveCSS("opacity", "1");
+  await expectNoViolations(page, "add account step 2");
+});

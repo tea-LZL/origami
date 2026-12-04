@@ -364,11 +364,8 @@ impl SyncEngine {
     /// Whether an outbox row is still queued (not yet delivered/permanently
     /// failed). Re-checked after taking the send lock to avoid a double send
     /// when the background flush and the sync replay race.
-    fn outbox_entry_pending(&self, account_db_id: &str, id: i64) -> bool {
-        self.store
-            .outbox_list(account_db_id)
-            .map(|entries| entries.iter().any(|entry| entry.id == id))
-            .unwrap_or(false)
+    fn outbox_entry_pending(&self, id: i64) -> bool {
+        self.store.outbox_entry_pending(id).unwrap_or(false)
     }
 
     /// Serialize whole-account passes for one account. The background
@@ -674,7 +671,7 @@ impl SyncEngine {
             .sync_folder(&backend, account_config_id, &folder_db_id, "INBOX")
             .await?;
         // Avoid an outbox event per wake when nothing is queued.
-        if !self.store.outbox_list(&account_db_id)?.is_empty() {
+        if self.store.outbox_has_pending(&account_db_id)? {
             self.replay_outbox(&backend, account_config_id, &account_db_id, config)
                 .await;
         }
@@ -1171,6 +1168,25 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Replay only the queued operations, serialized with the account's sync
+    /// passes. The Outbox "Retry now" action uses this instead of a full
+    /// convergence sync; it still cannot race a background replay.
+    pub async fn replay_outbox_now(
+        &self,
+        backend: &ImapBackend,
+        account_config_id: &str,
+        config: &AccountConfig,
+    ) -> Result<()> {
+        let lock = self.account_lock(account_config_id);
+        let _guard = lock.lock().await;
+        let account_db_id =
+            self.store
+                .upsert_account(account_config_id, &config.name, &config.email)?;
+        self.replay_outbox(backend, account_config_id, &account_db_id, config)
+            .await;
+        Ok(())
+    }
+
     /// Replay queued offline ops, oldest first; failures stay queued.
     pub async fn replay_outbox(
         &self,
@@ -1267,7 +1283,7 @@ impl SyncEngine {
                     // already; serialize on the send lock and re-check.
                     let lock = self.send_lock(account_db_id);
                     let _guard = lock.lock().await;
-                    if self.outbox_entry_pending(account_db_id, entry.id) {
+                    if self.outbox_entry_pending(entry.id) {
                         self.deliver_queued_send(
                             account_config_id,
                             entry.id,
@@ -1289,7 +1305,7 @@ impl SyncEngine {
                             // been appended while this replay was queued.
                             let lock = self.send_lock(account_db_id);
                             let _guard = lock.lock().await;
-                            if !self.outbox_entry_pending(account_db_id, entry.id) {
+                            if !self.outbox_entry_pending(entry.id) {
                                 Ok(())
                             } else {
                                 match self.append_to_sent(backend, account_db_id, &raw).await {
@@ -1577,7 +1593,7 @@ impl SyncEngine {
                 let OutboxOp::SendMessage { raw_base64 } = &entry.op else {
                     continue;
                 };
-                if !self.outbox_entry_pending(&account_db_id, entry.id) {
+                if !self.outbox_entry_pending(entry.id) {
                     continue;
                 }
                 if let Err(error) = self
@@ -1633,7 +1649,7 @@ impl SyncEngine {
                 let OutboxOp::AppendSent { raw_base64 } = &entry.op else {
                     continue;
                 };
-                if !self.outbox_entry_pending(account_db_id, entry.id) {
+                if !self.outbox_entry_pending(entry.id) {
                     continue;
                 }
                 let raw = match base64::engine::general_purpose::STANDARD.decode(raw_base64) {

@@ -2,8 +2,8 @@
 
 A fast, offline-first desktop email client for Arch Linux (Wayland/Hyprland-first).
 
-See [MEMORY.md](MEMORY.md) for the verified project snapshot and
-[docs/PLAN.md](docs/PLAN.md) for the long-term plan.
+See [docs/wiki/index.md](docs/wiki/index.md) for the verified project snapshot
+and [docs/PLAN.md](docs/PLAN.md) for the long-term plan.
 
 ## Develop
 

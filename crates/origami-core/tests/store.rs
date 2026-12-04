@@ -41,9 +41,15 @@ fn setup() -> (Store, String, String) {
 #[test]
 fn upsert_account_and_folder_are_idempotent() {
     let store = Store::open_in_memory().unwrap();
+    assert_eq!(store.account_db_id("test").unwrap(), None);
     let a1 = store.upsert_account("test", "Test", "t@x.org").unwrap();
     let a2 = store.upsert_account("test", "Test", "t@x.org").unwrap();
     assert_eq!(a1, a2);
+    assert_eq!(
+        store.account_db_id("test").unwrap().as_deref(),
+        Some(a1.as_str())
+    );
+    assert_eq!(store.account_db_id("missing").unwrap(), None);
     let f1 = store
         .upsert_folder(&a1, "INBOX", MailboxRole::Inbox)
         .unwrap();
@@ -560,6 +566,9 @@ fn outbox_lifecycle() {
     let id = store.outbox_add(&account, &op).unwrap();
     assert_eq!(store.outbox_count(&account).unwrap(), 1);
     assert_eq!(store.outbox_count(&other_account).unwrap(), 0);
+    assert!(store.outbox_has_pending(&account).unwrap());
+    assert!(!store.outbox_has_pending(&other_account).unwrap());
+    assert!(store.outbox_entry_pending(id).unwrap());
     let entries = store.outbox_list(&account).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].op, op);
@@ -570,10 +579,13 @@ fn outbox_lifecycle() {
     assert_eq!(entries[0].attempts, 1);
     assert_eq!(entries[0].last_error.as_deref(), Some("connection refused"));
     assert_eq!(store.outbox_count(&account).unwrap(), 1);
+    assert!(store.outbox_entry_pending(id).unwrap());
 
     store.outbox_remove(id).unwrap();
     assert!(store.outbox_list(&account).unwrap().is_empty());
     assert_eq!(store.outbox_count(&account).unwrap(), 0);
+    assert!(!store.outbox_entry_pending(id).unwrap());
+    assert!(!store.outbox_has_pending(&account).unwrap());
 }
 
 #[test]
@@ -1294,6 +1306,8 @@ fn outbox_poison_goes_terminal() {
         0,
         "failed rows are not pending"
     );
+    assert!(!store.outbox_entry_pending(id).unwrap());
+    assert!(!store.outbox_has_pending(&account).unwrap());
 }
 
 #[test]
@@ -1323,6 +1337,8 @@ fn outbox_reopen_resets() {
     assert!(entry.failed_at.is_none(), "reopened row is active again");
     assert_eq!(entry.attempts, 0);
     assert_eq!(store.outbox_count(&account).unwrap(), 1);
+    assert!(store.outbox_entry_pending(id).unwrap());
+    assert!(store.outbox_has_pending(&account).unwrap());
 }
 
 #[test]

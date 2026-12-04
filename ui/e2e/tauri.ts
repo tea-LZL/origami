@@ -12,6 +12,10 @@ export interface Scenario {
   searchResults?: Envelope[];
   /** Keyed by `${mailboxId}:${serverUid}`. */
   messages?: Record<string, MessageDto>;
+  /** Answer for `provider_hints` while the add-account wizard detects. */
+  providerHints?: Record<string, unknown>;
+  /** Answer for `add_account` when the wizard saves. */
+  addedAccount?: AccountDto;
 }
 
 export interface RecordedCall {
@@ -32,6 +36,16 @@ const defaults = (): Required<Scenario> => ({
   envelopes: [],
   searchResults: [],
   messages: {},
+  providerHints: {
+    description: "",
+    imapHost: null,
+    imapPort: null,
+    smtpHost: null,
+    smtpPort: null,
+    auth: "login",
+    oauthProvider: null,
+  },
+  addedAccount: account(),
 });
 
 /** Install the Tauri bridge before any page script runs and record every
@@ -53,6 +67,10 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
           return seed.folders;
         case "account_statuses":
           return {};
+        case "provider_hints":
+          return seed.providerHints;
+        case "add_account":
+          return seed.addedAccount;
         case "list_envelopes":
         case "list_unified_inbox":
           return seed.envelopes;

@@ -13,6 +13,9 @@
   let accountName = $derived(
     app.value.accounts.find((account) => account.id === app.value.outboxAccountId)?.name ?? "Account",
   );
+  // Terminal rows are only replayed by their per-row Retry; "Retry now" would
+  // otherwise run a sync that can only skip them.
+  const hasPending = $derived(entries.some((entry) => entry.failedAt === null));
 
   $effect(() => {
     const accountId = app.value.outboxAccountId;
@@ -102,7 +105,7 @@
 
 {#if app.value.outboxAccountId}
   <div class="overlay" role="presentation" use:trapFocus={{ onEscape: close }}>
-    <dialog open aria-labelledby="outbox-title">
+    <dialog open aria-modal="true" aria-labelledby="outbox-title">
       <header>
         <div>
           <span>{accountName}</span>
@@ -163,7 +166,13 @@
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       <footer>
         <button type="button" onclick={close}>Close</button>
-        <button type="button" class="primary" disabled={retrying || entries.length === 0} onclick={retry}>
+        <button
+          type="button"
+          class="primary"
+          disabled={retrying || !hasPending}
+          title={hasPending ? "Replay queued operations now" : "No queued operations to replay"}
+          onclick={retry}
+        >
           {retrying ? "Retrying…" : "Retry now"}
         </button>
       </footer>

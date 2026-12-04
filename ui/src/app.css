@@ -526,7 +526,9 @@ html {
     transition-duration: 0.01ms !important;
   }
   :root:not([data-motion="full"]) .skeleton,
-  :root:not([data-motion="full"]) .syncing i { animation: none !important; }
+  :root:not([data-motion="full"]) .syncing i,
+  :root:not([data-motion="full"]) .ink-dot.saving,
+  :root:not([data-motion="full"]) .dot.saving { animation: none !important; }
   html { scroll-behavior: auto; }
 }
 
@@ -540,10 +542,13 @@ html {
 :root[data-motion="reduced"] *::after {
   animation-duration: 0.01ms !important;
   transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 :root[data-motion="reduced"] .skeleton,
-:root[data-motion="reduced"] .syncing i { animation: none !important; }
+:root[data-motion="reduced"] .syncing i,
+:root[data-motion="reduced"] .ink-dot.saving,
+:root[data-motion="reduced"] .dot.saving { animation: none !important; }
 
 @media (forced-colors: active) {
   :focus-visible { outline: 2px solid Highlight; }

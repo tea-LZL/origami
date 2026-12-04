@@ -2,7 +2,7 @@
 title: Build and verification
 type: status
 status: current
-updated: 2026-10-30
+updated: 2026-12-05
 sources:
   - MEMORY.md
   - .github/workflows/ci.yml
@@ -61,6 +61,27 @@ As of the 2026-08-15 verification (and 2026-08-24 package check):
 
 > Treat the dates above as the freshness bound for any release claim. Re-run before relying
 > on them; the wiki does not replace CI or a native smoke.
+
+## 2026-12-05 performance/polish pass
+
+- `cargo fmt --check` clean; `cargo clippy -p origami-core -p origami-app --all-targets --
+  -D warnings` clean; `cargo test -p origami-core --test store --test crash_consistency
+  --test sync_harness` green (50 + 11 relevant tests, outbox lifecycle included).
+- `npm --prefix ui run check`: 275 files, 0 errors/0 warnings.
+- `npm --prefix ui test`: 37 files, 272 tests passed.
+- `npm --prefix ui run test:e2e`: 31 checks passed, including the new
+  `e2e/add-account.spec.ts` (real Chromium: email autofocus, provider detection,
+  app-password autofocus, Enter submit, `add_account` arguments) and wizard axe scans for
+  both steps.
+- Changed: outbox wake checks and the send double-delivery guard are SQL point lookups
+  instead of full queue reads; "Retry now" replays the outbox under the account lock
+  instead of running a whole convergence sync; composer remote-draft sync hashes the
+  payload without stringifying attachment base64, samples attachment bodies by
+  length/prefix/suffix, and waits 10 s for attachment-heavy drafts; the 5 s account-status
+  poll is read-only in the steady state and runs on the async runtime; cached-body probing
+  stops at the first hit; the add-account wizard gained step focus, artwork, Enter
+  submission, and reconnect-on-failure; reduced-motion now stops every pulsing dot and
+  smooth scrolling.
 
 ## What this does **not** cover
 
