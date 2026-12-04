@@ -683,3 +683,11 @@ place. "Back to messages" returns to the list.
 `closeFullAppReader` restores it: opening from three-pane returns to three-pane
 (sidebar and list), not two-pane with a hidden sidebar. The state lives in the
 store so it survives the list unmounting.
+
+## [2026-12-04] feat | Full-app reader polish
+Enter on a focused row now opens the full-app reader (same as double-click), and
+Escape returns to the messages list. Entry focuses the message body so keyboard
+scrolling works immediately; the reader fades in with the motion preference
+respected. Opening is transient: it no longer rewrites the saved workspace
+layout, so relaunching from the reader keeps the user's three-pane preference.
+Manual layout toggles clear the remembered return layout.

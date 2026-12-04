@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
       selectedEnvelope: null as unknown,
       lastError: null as string | null,
       selectedFolderId: "folder-1" as string | null,
+      activeComposerId: null as string | null,
       searchQuery: "",
       folders: [] as Array<{
         id: string;
@@ -120,6 +121,7 @@ describe("MessageView", () => {
       selectedEnvelope: message.envelope,
       lastError: null,
       selectedFolderId: "folder-1",
+      activeComposerId: null,
       searchQuery: "",
       folders: [{
         id: "folder-1",
@@ -486,5 +488,16 @@ describe("MessageView", () => {
 
     expect(screen.queryByRole("button", { name: "View photo.png" })).toBeNull();
     expect(screen.getByRole("button", { name: "Open photo.png" })).toBeInTheDocument();
+  });
+});
+
+describe("MessageView full-app reader", () => {
+  it("Escape returns to the message list", async () => {
+    mocks.clearMessageView.mockClear();
+    mocks.closeFullAppReader.mockClear();
+    render(MessageView);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(mocks.clearMessageView).toHaveBeenCalled();
+    expect(mocks.closeFullAppReader).toHaveBeenCalled();
   });
 });

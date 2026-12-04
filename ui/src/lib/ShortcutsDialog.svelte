@@ -12,7 +12,7 @@
 
   const navigation = [
     { action: "Move through the message list", keys: "j / k, ↓ / ↑" },
-    { action: "Open the focused message", keys: "Enter" },
+    { action: "Open a message in the full-app reader", keys: "Double-click, Enter" },
     { action: "Select or deselect the current message", keys: "Space" },
     { action: "Expand or collapse a conversation", keys: "t" },
     { action: "Focus the sidebar, list, or message", keys: "Alt+1 / 2 / 3" },

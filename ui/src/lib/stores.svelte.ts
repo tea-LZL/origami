@@ -448,6 +448,7 @@ export function setPreferences(
 }
 
 export function setLayout(layout: WorkspaceLayout) {
+  fullAppReturnLayout = null;
   patch({
     layout,
     sidebarCollapsed: layout !== "three-pane",
@@ -464,12 +465,14 @@ function syncLayoutPreset() {
 }
 
 export function toggleSidebar() {
+  fullAppReturnLayout = null;
   patch({ sidebarCollapsed: !app.value.sidebarCollapsed });
   syncLayoutPreset();
   savePreferences();
 }
 
 export function toggleList() {
+  fullAppReturnLayout = null;
   patch({ listCollapsed: !app.value.listCollapsed });
   syncLayoutPreset();
   savePreferences();
@@ -483,7 +486,9 @@ let fullAppReturnLayout: WorkspaceLayout | null = null;
 export function openEnvelopeFullApp(envelope: Envelope) {
   if (app.value.selectedEnvelope?.id !== envelope.id) selectEnvelopeExclusive(envelope);
   if (!app.value.listCollapsed) fullAppReturnLayout = app.value.layout;
-  if (!app.value.listCollapsed || !app.value.sidebarCollapsed) setLayout("reading");
+  // Transient: double-click opening a message must not rewrite the saved
+  // workspace layout, so quitting from the reader still starts in it.
+  patch({ layout: "reading", sidebarCollapsed: true, listCollapsed: true });
 }
 
 /** Leave the full-app reader, restoring the layout it was opened from. */

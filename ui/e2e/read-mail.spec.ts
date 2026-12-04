@@ -42,8 +42,22 @@ test("double click opens the message in the full-app reader", async ({ page }) =
   await expect(page.getByRole("listbox", { name: "Messages" })).toHaveCount(0);
   await expect(page.locator(".sidebar")).toHaveCount(0);
   await expect(page.locator("[aria-label='Message body'] pre")).toHaveText("Full app body.");
+  // The full-app reader is transient: it must not rewrite the saved layout.
+  const storedLayout = await page.evaluate(() => {
+    const raw = localStorage.getItem("origami-preferences");
+    return raw ? (JSON.parse(raw) as { layout?: string }).layout : null;
+  });
+  expect(storedLayout).not.toBe("reading");
 
   await page.getByRole("button", { name: "Back to messages" }).click();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
+  await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
+
+  const again = page.getByRole("option", { name: /Full app target/ });
+  await again.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("listbox", { name: "Messages" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
   await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
 });

@@ -10,7 +10,7 @@
     itemHeight: number;
     render: Snippet<[T, number]>;
     onSelect?: (item: T, event: MouseEvent | KeyboardEvent) => void;
-    onOpen?: (item: T, event: MouseEvent) => void;
+    onOpen?: (item: T, event: MouseEvent | KeyboardEvent) => void;
     onHover?: (item: T) => void;
     onVisibleRange?: (range: { start: number; end: number }) => void;
     selectedId?: (item: T) => string | null;
@@ -130,7 +130,8 @@
   function onRowKeydown(event: KeyboardEvent, item: T) {
     if (event.key !== "Enter") return;
     event.preventDefault();
-    onSelect?.(item, event);
+    if (onOpen) onOpen(item, event);
+    else onSelect?.(item, event);
   }
 </script>
 

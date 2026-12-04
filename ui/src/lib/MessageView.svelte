@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     app,
@@ -54,14 +55,33 @@
   }
 
   $effect(() => {
-    if (!preview || typeof window === "undefined") return;
+    if (typeof window === "undefined") return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (preview) {
+        event.preventDefault();
+        preview = null;
+        return;
+      }
+      if (app.value.activeComposerId !== null || !app.value.selectedEnvelope) return;
       event.preventDefault();
-      preview = null;
+      backToMessages();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  });
+
+  let sectionEl = $state<HTMLElement | null>(null);
+  let wasFullApp = false;
+  $effect(() => {
+    const fullApp = app.value.listCollapsed && app.value.selectedEnvelope !== null;
+    if (fullApp && !wasFullApp) {
+      void tick().then(() => {
+        const body = sectionEl?.querySelector<HTMLElement>('[data-navigation="message-body"]');
+        (body ?? sectionEl)?.focus();
+      });
+    }
+    wasFullApp = fullApp;
   });
 
   function applyFrameZoom() {
@@ -337,7 +357,7 @@
   }
 </script>
 
-<section class="message" onwheel={onPaneWheel}>
+<section class="message" bind:this={sectionEl} tabindex="-1" onwheel={onPaneWheel}>
   {#if !app.value.message && !app.value.selectedEnvelope}
     <div class="empty">
       <OrigamiArtwork variant="empty" theme={app.value.theme} className="message-empty-art" />
@@ -789,6 +809,9 @@
   .conversation button:hover { background: var(--bg-sunken); }
   .conversation button.current { background: var(--accent); color: var(--accent-fg); }
   .body { min-width: 0; }
+  /* Programmatic focus on entry enables keyboard scrolling; the whole-body
+     focus ring is noise, so suppress the outline for this scroll region. */
+  .message:focus, .message > .body:focus { outline: none; }
   .frame-wrap {
     position: relative;
     flex: 1 1 auto;

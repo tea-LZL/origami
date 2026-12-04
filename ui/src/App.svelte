@@ -216,6 +216,11 @@
   .content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   .pane-row { flex: 1; display: flex; min-height: 0; animation: surface-in var(--transition-med) both; }
   .read-column { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .pane-row.reading :global(.message) { animation: reader-in var(--transition-med) both; }
+  @keyframes reader-in {
+    from { opacity: 0; transform: translateY(6px) scale(0.995); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
   .read-surface { flex: 1; min-height: 0; display: flex; }
   .read-hidden { display: none; }
    .loading, .empty {

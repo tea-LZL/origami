@@ -193,7 +193,7 @@
     }
   }
 
-  function onRowOpen(envelope: Envelope, event: MouseEvent) {
+  function onRowOpen(envelope: Envelope, event: MouseEvent | KeyboardEvent) {
     const target = event.target as Element | null;
     if (target?.closest(".select-control, .thread-count")) return;
     // Full-app reader: drop both panes so the message owns the window.

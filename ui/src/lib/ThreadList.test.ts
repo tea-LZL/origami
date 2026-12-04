@@ -266,6 +266,32 @@ describe("ThreadList", () => {
     expect(mocks.openEnvelopeFullApp).toHaveBeenCalled();
   });
 
+  it("Enter opens the focused message in the full-app reader", async () => {
+    mocks.openEnvelopeFullApp.mockClear();
+    mocks.selectEnvelopeExclusive.mockClear();
+    mocks.app.value.envelopes = [
+      {
+        id: "open-enter",
+        mailboxId: "inbox",
+        subject: "Enter me",
+        from: [],
+        to: [],
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 3,
+        messageId: "enter@example.org",
+        threadId: "thread-enter",
+        keywords: [],
+        sources: [{ mailboxId: "inbox", serverUid: 3 }],
+      },
+    ];
+    render(ThreadList);
+    await fireEvent.keyDown(document.querySelector(".row")!, { key: "Enter" });
+    expect(mocks.openEnvelopeFullApp).toHaveBeenCalled();
+  });
+
   it("double click on the selection affordance does not open the reader", async () => {
     mocks.openEnvelopeFullApp.mockClear();
     mocks.selectEnvelopeExclusive.mockClear();
