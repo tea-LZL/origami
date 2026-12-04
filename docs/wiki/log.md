@@ -2,7 +2,7 @@
 title: Log
 type: log
 status: current
-updated: 2026-10-26
+updated: 2026-12-05
 ---
 
 # Log
@@ -766,3 +766,51 @@ The keyboard-shortcuts sheet gains a focused filter field (autofocus via a
 `data-autofocus` trap target), hides empty sections, and shows a no-results
 state; the scrollable body is keyboard focusable for axe. Navigation and catalog
 chords all match the filter, including formatted chord text.
+
+## [2026-12-05] perf | Outbox point lookups and scoped retry
+The IDLE wake probe and the send/replay double-delivery guard now use
+`SELECT EXISTS` point lookups (`outbox_has_pending`, `outbox_entry_pending`)
+instead of listing and JSON-parsing the whole queue each wake and each queued
+send; terminal rows no longer count as pending. `account_statuses` now reads the
+account id with `Store::account_db_id` and only upserts on a first sighting, so
+the 5 s poll no longer rewrites `name`/`email` every tick; the command is async,
+moving it off the main thread. `retry_outbox` now calls a new
+`SyncEngine::replay_outbox_now`, which takes the per-account lock but skips the
+full convergence sync, so the Outbox "Retry now" action flushes the queue
+without rescanning every folder. Store tests assert the pending predicates
+across add, retryable failure, terminal poison, reopen, and removal.
+
+## [2026-12-05] perf | Composer draft digest and attachment debounce
+`composerPayloadHash` hashes the saved payload field by field (two 32-bit FNV
+accumulators) instead of `JSON.stringify`-ing it, so attachment base64 is never
+duplicated into a second string retained as `lastSyncedHash`. Attachment bodies
+are sampled by length/prefix/suffix rather than walked end to end, since they are
+immutable once added and a multi-megabyte JS loop would jank the UI thread.
+Remote draft sync coalesces over a 10 s idle when the draft carries attachments
+(4 s otherwise), because each sync APPENDs the whole message and deletes the
+previous copy.
+
+## [2026-12-05] feat | Setup wizard polish and end-to-end coverage
+The add-account wizard now shows setup artwork, restores focus on every step
+(`data-autofocus` + keyed step transition), submits the configuration step from
+the keyboard via the form's submit button, and offers Reconnect when the new
+account lands in an error state. The email field carries browser autocomplete
+hints and the outbox dialog is `aria-modal`. `e2e/add-account.spec.ts` drives the
+whole flow in real Chromium against the stubbed bridge and asserts the recorded
+`add_account` arguments; axe now scans both wizard steps (waiting out the step
+fade, which otherwise makes axe sample blended text colors).
+
+## [2026-12-05] fix | Cached-body probing and reduced-motion pulses
+Opening a message now probes cached physical copies in order and stops at the
+first hit instead of waiting for every source; the prefetch tests pin both the
+continue-on-miss and stop-on-hit contracts. Explicit `data-motion="reduced"` now
+also disables smooth scrolling and stops the composer/tab saving dots, which the
+0.01 ms duration override previously left pulsing at frame rate.
+
+## [2026-12-05] release | Prepare v0.8.0
+Bumped `Cargo.toml`, `crates/origami-app/tauri.conf.json`, `ui/package.json`, and
+`packaging/arch/PKGBUILD` to 0.8.0 and refreshed `Cargo.lock` and
+`ui/package-lock.json`. The release carries the outbox point-lookup and scoped-retry
+work, the composer draft digest/attachment debounce, cached-body probe, the read-only
+account-status poll, setup-wizard polish, reduced-motion fixes, and the add-account
+e2e/axe coverage recorded above.
