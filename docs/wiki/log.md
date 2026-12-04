@@ -734,3 +734,10 @@ title, Cc/Bcc, and minimize. The sender select hugs its account label, the
 editor focus frame is softer, the plain-text editor has a placeholder, the
 Rich/Plain switch exposes `aria-pressed` inside a labelled group, and Send
 documents Ctrl/Cmd+Enter.
+
+## [2026-12-04] fix | Cap compose width and mirror draft status in the dot
+Compose content lives in a centered 1040px sheet, so fields, subject, toolbar,
+paper editor, and footer stay readable on fullscreen widths while the pane
+background remains full-width. The footer status dot now pulses in the accent
+while saving/syncing and turns danger red on a save failure instead of always
+showing success green.

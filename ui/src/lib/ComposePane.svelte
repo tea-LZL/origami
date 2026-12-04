@@ -325,6 +325,7 @@
     tabindex="-1"
     aria-label="Compose message"
   >
+    <div class="compose-sheet">
     <header>
       <div class="compose-title">
         <span class="eyebrow">Compose</span>
@@ -527,7 +528,14 @@
           onclick={() => void syncComposerNow(session!.id)}
         >Sync failed · Retry</button>
       {:else}
-        <span class="draft-state"><span class="ink-dot" aria-hidden="true"></span>{statusLabel(session)}</span>
+        <span class="draft-state">
+          <span
+            class="ink-dot"
+            class:saving={session.saveState === "saving" || session.syncState === "syncing"}
+            class:error={session.saveState === "error"}
+            aria-hidden="true"
+          ></span>{statusLabel(session)}
+        </span>
       {/if}
       <button
         type="button"
@@ -554,6 +562,7 @@
         </button>
       {/if}
     </footer>
+    </div>
   </div>
 {/if}
 
@@ -571,6 +580,15 @@
     border-left: 1px solid var(--border);
   }
   .compose-pane:focus { outline: none; }
+  .compose-sheet {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    max-width: 1040px;
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+  }
   header {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -883,6 +901,22 @@
     border-radius: 50%;
     background: var(--success);
     box-shadow: 0 0 0 2px color-mix(in oklab, var(--success) 18%, transparent);
+  }
+  .ink-dot.saving {
+    background: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 18%, transparent);
+    animation: dot-pulse 1.2s ease-in-out infinite;
+  }
+  .ink-dot.error {
+    background: var(--danger);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--danger) 18%, transparent);
+  }
+  @keyframes dot-pulse {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ink-dot.saving { animation: none; }
   }
   .sync-retry {
     margin-right: auto;

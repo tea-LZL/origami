@@ -60,3 +60,19 @@ test("undo send holds the message before delivery", async ({ page }) => {
   const calls = await tauriCalls(page);
   expect(calls.some((call) => call.cmd === "send_message")).toBe(false);
 });
+
+test("compose content stays in a readable column on wide screens", async ({ page }) => {
+  await page.setViewportSize({ width: 2400, height: 1200 });
+  await installTauri(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+
+  const pane = page.getByRole("region", { name: "Compose message" });
+  const sheet = pane.locator(".compose-sheet");
+  await expect(sheet).toBeVisible();
+  const sheetBox = (await sheet.boundingBox())!;
+  const paneBox = (await pane.boundingBox())!;
+  expect(sheetBox.width).toBeLessThanOrEqual(1040);
+  expect(paneBox.width).toBeGreaterThan(sheetBox.width + 200);
+  expect(sheetBox.x - paneBox.x).toBeGreaterThan(100);
+});
