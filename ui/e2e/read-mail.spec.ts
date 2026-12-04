@@ -72,3 +72,24 @@ test("double click opens the message in the full-app reader", async ({ page }) =
   await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Full app target" })).toBeVisible();
 });
+
+test("short HTML messages end the sheet after their content", async ({ page }) => {
+  const target = envelope(1, "Short HTML");
+  const short = message(target, "Short body.");
+  await installTauri(page, {
+    envelopes: [target],
+    messages: { "inbox:1": { ...short, html: "<p>Short body.</p>" } },
+  });
+  await page.goto("/");
+  await page.getByRole("option", { name: /Short HTML/ }).click();
+
+  const frame = page.locator(".frame-wrap.measured");
+  await expect(frame).toBeVisible();
+  const frameBox = (await frame.boundingBox())!;
+  expect(frameBox.height).toBeGreaterThanOrEqual(180);
+  expect(frameBox.height).toBeLessThan(300);
+
+  const bodyBox = (await page.locator("[aria-label='Message body']").boundingBox())!;
+  const messageBox = (await page.locator(".message").boundingBox())!;
+  expect(bodyBox.height).toBeLessThan(messageBox.height - 80);
+});

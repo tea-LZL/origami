@@ -705,3 +705,10 @@ full header width and balances its lines. Meta gained hierarchy: sender in the
 foreground, address muted, dot separators, quieter local-storage status. Toolbar
 controls share one 30px height, the HTML/Text switch fills the active side with
 the accent, and thread chips expose `aria-current`.
+
+## [2026-12-04] feat | Reader body polish
+Short HTML messages now end the white sheet after their content (180px
+minimum) instead of painting a full-height blank page; long messages still fill
+the pane and scroll inside the frame, and the sheet follows content, zoom, and
+window changes. Plain text is capped at 78ch with a roomier line height. The
+no-displayable-body state is centered and muted.

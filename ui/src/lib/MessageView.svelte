@@ -40,6 +40,10 @@
   let forwarding = $state(false);
   let emailFrame: HTMLIFrameElement | null = null;
   let bodyEl: HTMLDivElement | null = $state(null);
+  let frameHeight = $state<number | null>(null);
+  let measuredMessageId: string | null = null;
+  let emailObserver: ResizeObserver | null = null;
+  let bodyObserver: ResizeObserver | null = null;
   let preview = $state<{
     index: number;
     name: string;
@@ -118,6 +122,17 @@
   $effect(() => {
     void app.value.messageZoom;
     applyFrameZoom();
+  });
+
+  $effect(() => {
+    // A new message must not inherit the previous sheet height.
+    const id = app.value.message?.envelope.id ?? null;
+    if (id !== measuredMessageId) frameHeight = null;
+  });
+
+  $effect(() => () => {
+    emailObserver?.disconnect();
+    bodyObserver?.disconnect();
   });
 
   $effect(() => {
@@ -205,6 +220,19 @@
     }
   }
 
+  /** Size the white email sheet to its content when the message is short;
+      long messages keep the full pane height and scroll inside the frame. */
+  function measureEmailFrame() {
+    const document = emailFrame?.contentDocument;
+    if (!document || !bodyEl) return;
+    // documentElement.scrollHeight is clamped to the iframe viewport, so use
+    // the body's own content height to detect short messages.
+    const content = document.body?.scrollHeight ?? 0;
+    if (content <= 0) return;
+    if (frameHeight === null || Math.abs(frameHeight - content) > 1) frameHeight = content;
+    measuredMessageId = app.value.message?.envelope.id ?? null;
+  }
+
   function bindEmailFrame(event: Event) {
     const frame = event.currentTarget;
     if (!(frame instanceof HTMLIFrameElement)) return;
@@ -219,6 +247,18 @@
       onBodyKeydown(keyEvent);
       if (bodyEl) handleMessageBodyKeydown(keyEvent, bodyEl);
     });
+
+    measureEmailFrame();
+    emailObserver?.disconnect();
+    if (typeof ResizeObserver !== "undefined" && document.documentElement) {
+      emailObserver = new ResizeObserver(() => measureEmailFrame());
+      emailObserver.observe(document.documentElement);
+    }
+    bodyObserver?.disconnect();
+    if (typeof ResizeObserver !== "undefined" && bodyEl) {
+      bodyObserver = new ResizeObserver(() => measureEmailFrame());
+      bodyObserver.observe(bodyEl);
+    }
   }
 
   function titled(id: string, name: string): string {
@@ -538,6 +578,7 @@
       <div
         class="body"
         class:scrollable={!showsFrame}
+        class:sheet-fit={showsFrame && frameHeight !== null}
         data-navigation="message-body"
         tabindex="-1"
         aria-label="Message body"
@@ -546,7 +587,11 @@
         use:messageBodyKeyboard
       >
         {#if showsFrame}
-          <div class="frame-wrap">
+          <div
+            class="frame-wrap"
+            class:measured={frameHeight !== null}
+            style:height={frameHeight !== null ? `${frameHeight}px` : undefined}
+          >
             <iframe
               class="email-frame"
               title="Email HTML body"
@@ -866,13 +911,16 @@
   .conversation button:hover { background: var(--bg-sunken); }
   .conversation button.current { background: var(--accent); color: var(--accent-fg); }
   .body { min-width: 0; }
+  /* Short HTML mail ends the sheet after its content instead of painting an
+     empty full-height page; long mail still fills and scrolls inside. */
+  .body.sheet-fit { flex: 0 1 auto; min-height: 0; }
   /* Programmatic focus on entry enables keyboard scrolling; the whole-body
      focus ring is noise, so suppress the outline for this scroll region. */
   .message:focus, .message > .body:focus { outline: none; }
   .frame-wrap {
     position: relative;
     flex: 1 1 auto;
-    min-height: 0;
+    min-height: 180px;
     width: 100%;
     border-radius: var(--radius-md);
     overflow: hidden;
@@ -880,6 +928,7 @@
     background: #ffffff;
     box-shadow: var(--shadow-sheet);
   }
+  .frame-wrap.measured { flex: 0 0 auto; max-height: 100%; }
   .email-frame {
     position: absolute;
     inset: 0;
@@ -890,13 +939,20 @@
   }
   .text {
     margin: 0 auto;
-    max-width: min(100%, var(--message-measure));
+    max-width: min(100%, 78ch);
     font-family: var(--font-mono);
     font-size: var(--fs-14);
-    line-height: 1.55;
+    line-height: 1.6;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     padding-bottom: 18px;
+  }
+  .body > p.empty {
+    display: block;
+    margin: auto 0;
+    padding: 40px 0;
+    text-align: center;
+    color: var(--fg-subtle);
   }
   footer {
     margin-top: 32px;
