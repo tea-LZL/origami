@@ -727,3 +727,10 @@ the full timestamp in the tooltip. The search box uses an SVG magnifier, the
 count badge has tabular numerals plus a descriptive title, the bulk-select
 checkbox stays quiet until the row is hovered or selected, and rows fade their
 hover background.
+
+## [2026-12-04] feat | Compose window polish
+Moved From into the fields block as a normal sender row, leaving the header to
+title, Cc/Bcc, and minimize. The sender select hugs its account label, the
+editor focus frame is softer, the plain-text editor has a placeholder, the
+Rich/Plain switch exposes `aria-pressed` inside a labelled group, and Send
+documents Ctrl/Cmd+Enter.

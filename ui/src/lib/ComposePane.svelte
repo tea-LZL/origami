@@ -330,16 +330,6 @@
         <span class="eyebrow">Compose</span>
         <h2>{composeTitle(session)}</h2>
       </div>
-      <label class="from">From
-        <Select
-          bind:value={session.accountId}
-          ariaLabel="Sender account"
-          options={app.value.accounts.map((account) => ({
-            value: account.id,
-            label: `${account.name} <${account.email}>`,
-          }))}
-        />
-      </label>
       <div class="pane-actions">
         <button
           type="button"
@@ -358,6 +348,19 @@
     </header>
 
     <div class="fields">
+      <div class="field-row from-row">
+        <span class="field-label">From</span>
+        <div class="from-select">
+          <Select
+            bind:value={session.accountId}
+            ariaLabel="Sender account"
+            options={app.value.accounts.map((account) => ({
+              value: account.id,
+              label: `${account.name} <${account.email}>`,
+            }))}
+          />
+        </div>
+      </div>
       <RecipientInput
         label="To"
         value={session.draft.to}
@@ -386,11 +389,12 @@
     </div>
 
     <div class="toolbar" role="toolbar" aria-label="Formatting">
-      <div class="mode-group">
+      <div class="mode-group" role="group" aria-label="Compose format">
         <button
           type="button"
           class="mode-toggle"
           class:active={session.draft.composeMode === "rich"}
+          aria-pressed={session.draft.composeMode === "rich"}
           title="Rich text"
           onclick={() => (session!.draft.composeMode = "rich")}
         >Rich</button>
@@ -398,6 +402,7 @@
           type="button"
           class="mode-toggle"
           class:active={session.draft.composeMode === "plain"}
+          aria-pressed={session.draft.composeMode === "plain"}
           title="Plain text"
           onclick={() => (session!.draft.composeMode = "plain")}
         >Plain</button>
@@ -466,6 +471,7 @@
       <textarea
         class="plain-editor"
         aria-label="Plain text body"
+        placeholder="Write your message…"
         bind:value={session.draft.html}
       ></textarea>
     {:else}
@@ -539,6 +545,7 @@
         <button
           type="button"
           class="send"
+          title="Send (Ctrl/Cmd+Enter)"
           onclick={() => void sendComposer(session!.id)}
           disabled={sending}
         >
@@ -566,7 +573,7 @@
   .compose-pane:focus { outline: none; }
   header {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 12px 16px;
     padding: 12px 18px;
@@ -586,20 +593,6 @@
     color: var(--fg);
     font: 500 19px/1.15 var(--font-display);
     letter-spacing: -0.015em;
-  }
-  .from {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    padding: 3px 4px 3px 10px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: color-mix(in oklab, var(--bg-sunken) 62%, var(--bg-raised));
-    color: var(--fg-muted);
-    font-size: var(--fs-11);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
   }
   .pane-actions { display: flex; align-items: center; gap: 6px; }
   .cc-toggle {
@@ -664,6 +657,9 @@
   .fields input:focus-visible {
     box-shadow: inset 0 -2px var(--accent);
   }
+  .from-row .field-label { align-self: center; }
+  .from-select { width: fit-content; max-width: min(100%, 360px); }
+  .from-select :global(.select-trigger) { width: auto; min-width: 220px; min-height: 34px; }
   .fields label.subject {
     grid-template-columns: 58px minmax(0, 1fr);
     border-bottom-color: var(--border-strong);
@@ -750,7 +746,7 @@
       var(--bg-raised);
   }
   .editor:focus-within {
-    border-color: color-mix(in oklab, var(--accent) 62%, var(--border));
+    border-color: color-mix(in oklab, var(--accent) 32%, var(--border));
     box-shadow: var(--shadow-sheet), inset 3px 0 0 var(--accent);
   }
   .editor :global(.prose) { min-height: 100%; outline: none; }
@@ -866,6 +862,7 @@
     white-space: pre-wrap;
     outline: none;
   }
+  .plain-editor::placeholder { color: var(--fg-subtle); }
   .plain-editor:focus-visible {
     border-color: color-mix(in oklab, var(--accent) 62%, var(--border));
     box-shadow: var(--shadow-sheet), inset 3px 0 0 var(--accent);
