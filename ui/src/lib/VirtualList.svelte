@@ -202,6 +202,7 @@
     padding: 8px 12px;
     color: var(--fg);
     cursor: pointer;
+    transition: background-color var(--transition-fast);
   }
   .row:hover {
     background: color-mix(in oklab, var(--bg-sunken) 84%, var(--accent));

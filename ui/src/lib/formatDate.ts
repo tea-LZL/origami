@@ -46,3 +46,27 @@ export function formatMessageDate(value: string | null | undefined): string {
     timeStyle: "short",
   }).format(date);
 }
+
+/**
+ * Compact date for the message list: time for today, month/day this year,
+ * and month/day/year before that. The reader keeps the full timestamp.
+ */
+export function formatListDate(
+  value: string | null | undefined,
+  now: Date = new Date(),
+): string {
+  if (!value) return "";
+  const date = parseMailDate(value);
+  if (!date) return value;
+  if (date.toDateString() === now.toDateString()) {
+    return new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(date);
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  }).format(date);
+}

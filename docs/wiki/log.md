@@ -720,3 +720,10 @@ glyph. Unified Inbox gains an inbox icon and the same accent unread pill as
 folders. Account headers drop the always-on Online/Syncing text and show only a
 pulsing dot while syncing. Nested folders use a CSS chevron and counts use
 tabular numerals.
+
+## [2026-12-04] feat | Message list polish
+Row dates are compact (time today, month/day this year, year when older) with
+the full timestamp in the tooltip. The search box uses an SVG magnifier, the
+count badge has tabular numerals plus a descriptive title, the bulk-select
+checkbox stays quiet until the row is hovered or selected, and rows fade their
+hover background.

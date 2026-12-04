@@ -28,6 +28,8 @@
     display: grid;
     place-items: center;
     cursor: pointer;
+    opacity: 0.55;
+    transition: opacity var(--transition-fast);
   }
   .select-paper {
     position: relative;

@@ -364,8 +364,8 @@ describe("ThreadList", () => {
     ];
     render(ThreadList);
     const expected = new Intl.DateTimeFormat(undefined, {
-      dateStyle: "medium",
-      timeStyle: "short",
+      month: "short",
+      day: "numeric",
     }).format(new Date("2026-09-18T09:52:41.000Z"));
     expect(document.querySelector(".date")).toHaveTextContent(expected);
     expect(document.querySelector(".date")?.textContent).not.toMatch(/UTC|\+0000/);

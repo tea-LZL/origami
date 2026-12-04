@@ -30,7 +30,7 @@
   import MessageSelectCheckbox from "./MessageSelectCheckbox.svelte";
   import OrigamiArtwork from "./OrigamiArtwork.svelte";
   import { tagColor } from "./tags";
-  import { formatMessageDate } from "./formatDate";
+  import { formatListDate, formatMessageDate } from "./formatDate";
 
   const baseRowHeight = $derived(app.value.density === "compact" ? 52 : 60);
   const rowHeight = $derived(Math.round(baseRowHeight * (app.value.fontScale / 100)));
@@ -244,11 +244,17 @@
       >
         Unread
       </button>
-      <span class="message-count">{headerCount}</span>
+      <span
+        class="message-count"
+        title={`${headerCount} ${app.value.unreadOnly ? "unread" : "messages"}`}
+      >{headerCount}</span>
     </div>
   </header>
   <div class="search-box">
-    <span aria-hidden="true">⌕</span>
+    <svg class="search-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <circle cx="7" cy="7" r="4.5" />
+      <path d="m10.5 10.5 3.5 3.5" />
+    </svg>
     <input
       type="search"
       value={app.value.searchQuery}
@@ -381,7 +387,7 @@
                   <span class:search-match={part.match}>{part.text}</span>
                 {/each}
               </span>
-              <span class="date">{formatMessageDate(item.date)}</span>
+              <span class="date" title={formatMessageDate(item.date)}>{formatListDate(item.date)}</span>
             </div>
             <div
               class="subject"
@@ -469,6 +475,8 @@
     background: var(--bg-sunken);
     color: var(--fg-muted);
     font-size: var(--fs-11);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     text-align: center;
   }
   .search-box {
@@ -483,6 +491,15 @@
     color: var(--fg-subtle);
   }
   .search-box:focus-within { border-color: var(--accent); box-shadow: inset 0 1px var(--paper-highlight), 0 0 0 2px color-mix(in oklab, var(--accent) 12%, transparent); }
+  .search-icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+    stroke-linecap: round;
+  }
   .search-box input {
     min-width: 0;
     width: 100%;
@@ -624,6 +641,10 @@
   .date { font-size: var(--fs-11); color: var(--fg-subtle); white-space: nowrap; }
   .subject { font-size: var(--fs-12); line-height: 1.35; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .unread .from, .unread .subject { font-weight: 700; color: var(--fg); }
+  /* The bulk-select affordance stays quiet until the row is touched. */
+  :global(.row:hover) :global(.select-control),
+  :global(.row.active) :global(.select-control),
+  :global(.row.checked) :global(.select-control) { opacity: 1; }
   .unread-pip {
     position: absolute;
     left: 26px;

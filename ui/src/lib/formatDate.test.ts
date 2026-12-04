@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatMessageDate, parseMailDate } from "./formatDate";
+import { formatListDate, formatMessageDate, parseMailDate } from "./formatDate";
 
 const local = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -29,5 +29,32 @@ describe("formatMessageDate", () => {
   it("keeps an unparseable header instead of blanking it", () => {
     expect(formatMessageDate(null)).toBe("");
     expect(formatMessageDate("not a date")).toBe("not a date");
+  });
+});
+
+describe("formatListDate", () => {
+  const now = new Date("2026-12-04T12:00:00Z");
+  const time = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+  const monthDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  const full = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
+
+  it("shows time for today", () => {
+    const raw = now.toUTCString().replace("GMT", "+0000");
+    expect(formatListDate(raw, now)).toBe(time.format(parseMailDate(raw)!));
+  });
+
+  it("shows month and day within the year", () => {
+    const raw = "Tue, 06 Oct 2026 10:53:00 +0200";
+    expect(formatListDate(raw, now)).toBe(monthDay.format(parseMailDate(raw)!));
+  });
+
+  it("adds the year for older mail", () => {
+    const raw = "Mon, 06 Oct 2025 10:53:00 +0200";
+    expect(formatListDate(raw, now)).toBe(full.format(parseMailDate(raw)!));
+  });
+
+  it("keeps unparseable values", () => {
+    expect(formatListDate("nope", now)).toBe("nope");
+    expect(formatListDate(null, now)).toBe("");
   });
 });
