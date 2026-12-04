@@ -691,3 +691,9 @@ scrolling works immediately; the reader fades in with the motion preference
 respected. Opening is transient: it no longer rewrites the saved workspace
 layout, so relaunching from the reader keeps the user's three-pane preference.
 Manual layout toggles clear the remembered return layout.
+
+## [2026-12-04] fix | Reader exit restores focus and the saved layout
+Escape/Back hand focus to the message list after the body unmounts, so j/k and
+Enter keep working without a click. The titlebar "Show message list" control
+now restores the layout the reader replaced (sidebar and list) and keeps the
+open message, instead of leaving a two-pane view with a stale return layout.

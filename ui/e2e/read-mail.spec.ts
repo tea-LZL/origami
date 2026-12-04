@@ -51,6 +51,7 @@ test("double click opens the message in the full-app reader", async ({ page }) =
 
   await page.getByRole("button", { name: "Back to messages" }).click();
   await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toBeFocused();
   await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
 
   const again = page.getByRole("option", { name: /Full app target/ });
@@ -59,5 +60,15 @@ test("double click opens the message in the full-app reader", async ({ page }) =
   await expect(page.getByRole("listbox", { name: "Messages" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toBeFocused();
   await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
+
+  // The titlebar "Show message list" control restores the saved layout and
+  // keeps the open message, without a trip through Back.
+  await page.getByRole("option", { name: /Full app target/ }).dblclick();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Show message list" }).click();
+  await expect(page.getByRole("listbox", { name: "Messages" })).toBeVisible();
+  await expect(page.locator(".sidebar .folder-name").filter({ hasText: "Inbox" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Full app target" })).toBeVisible();
 });

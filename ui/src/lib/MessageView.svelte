@@ -260,9 +260,17 @@
   }
 
   function backToMessages() {
+    const leavingFullApp = app.value.listCollapsed;
     if (app.value.activeComposerId !== null) minimizeComposer();
     clearMessageView();
     closeFullAppReader();
+    if (leavingFullApp) {
+      // The focused body unmounts with the reader; hand focus to the list so
+      // j/k and Enter keep working without a click.
+      void tick().then(() => {
+        document.querySelector<HTMLElement>('[data-navigation="message-list"]')?.focus();
+      });
+    }
   }
 
   async function startForward() {

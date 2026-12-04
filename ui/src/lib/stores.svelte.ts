@@ -472,6 +472,12 @@ export function toggleSidebar() {
 }
 
 export function toggleList() {
+  // Showing the list from the full-app reader restores the layout the reader
+  // replaced (sidebar and list), keeping the open message.
+  if (app.value.listCollapsed && fullAppReturnLayout) {
+    setLayout(fullAppReturnLayout);
+    return;
+  }
   fullAppReturnLayout = null;
   patch({ listCollapsed: !app.value.listCollapsed });
   syncLayoutPreset();

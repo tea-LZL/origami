@@ -25,6 +25,7 @@ import {
   app,
   moveEnvelopeToRole,
   moveSelectedToRole,
+  openEnvelopeFullApp,
   selectEnvelopeExclusive,
   setEnvelopeFlag,
   toggleList,
@@ -266,6 +267,26 @@ describe("auto-advance after destructive actions", () => {
     await setEnvelopeFlag(app.value.selectedEnvelope, "Flagged", true);
     expect(app.value.envelopes.find((e) => e.id === "a")?.flags).toEqual([]);
     expect(app.value.envelopes.find((e) => e.id === "b")?.flags).toContain("Flagged");
+  });
+
+  it("showing_the_list_from_the_full_app_reader_restores_the_saved_layout", () => {
+    const saved = env("full-app");
+    app.value.layout = "three-pane";
+    app.value.sidebarCollapsed = false;
+    app.value.listCollapsed = false;
+    app.value.selectedEnvelope = saved;
+    openEnvelopeFullApp(saved);
+    expect(app.value.layout).toBe("reading");
+    expect(app.value.sidebarCollapsed).toBe(true);
+    expect(app.value.listCollapsed).toBe(true);
+    const stored = JSON.parse(localStorage.getItem("origami-preferences") ?? "{}");
+    expect(stored.layout).not.toBe("reading");
+
+    toggleList();
+    expect(app.value.layout).toBe("three-pane");
+    expect(app.value.sidebarCollapsed).toBe(false);
+    expect(app.value.listCollapsed).toBe(false);
+    expect(app.value.selectedEnvelope?.id).toBe("full-app");
   });
 
   it("sidebar_and_list_collapse_independently", () => {
