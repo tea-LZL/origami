@@ -376,11 +376,10 @@
     {@const message = app.value.message}
     {@const headers = message?.headers ?? null}
     <header>
-      {#if app.value.layout !== "three-pane" || app.value.selectedEnvelope}
-        <button type="button" class="back-to-messages" onclick={backToMessages}>Back to messages</button>
-      {/if}
-      <div class="subject-row">
-        <h1>{env.subject || "(no subject)"}</h1>
+      <div class="header-top">
+        {#if app.value.layout !== "three-pane" || app.value.selectedEnvelope}
+          <button type="button" class="back-to-messages" onclick={backToMessages}>Back to messages</button>
+        {/if}
         <div class="message-actions" role="toolbar" aria-label="Message actions">
           {#if message && message.html && message.text}
             <div class="content-mode" role="group" aria-label="Message format">
@@ -452,6 +451,9 @@
           </button>
         </div>
       </div>
+      <div class="subject-row">
+        <h1>{env.subject || "(no subject)"}</h1>
+      </div>
       <div class="meta">
         <span class="from">{fromText()}</span>
         {#if fromAddressText()}<span class="address" title="From address">{fromAddressText()}</span>{/if}
@@ -481,6 +483,7 @@
             <button
               type="button"
               class:current={member.id === env.id}
+              aria-current={member.id === env.id ? "true" : undefined}
               onclick={() => selectEnvelopeExclusive(member)}
               title={member.subject}
             >
@@ -636,7 +639,7 @@
   }
   .message > header {
     position: relative;
-    padding: 26px 30px 14px;
+    padding: 24px 30px 16px;
     border: 1px solid var(--glass-border);
     border-bottom-color: var(--glass-border);
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
@@ -685,26 +688,54 @@
   .skeleton-copy.short { width: min(52%, 380px); }
   .back-to-messages {
     display: none;
-    margin-bottom: 10px;
-    padding: 5px 8px;
-    border: 1px solid var(--border);
+    margin-bottom: 8px;
+    padding: 4px 8px;
+    border: 1px solid transparent;
     border-radius: var(--radius-sm);
     color: var(--fg-muted);
     font-size: var(--fs-11);
     font-weight: 650;
   }
-  .back-to-messages:hover { border-color: var(--accent); color: var(--accent); }
+  .back-to-messages::before { content: "←"; margin-right: 6px; color: var(--fg-subtle); }
+  .back-to-messages:hover {
+    border-color: var(--border);
+    background: var(--bg-sunken);
+    color: var(--fg);
+  }
   :global(.reading) .back-to-messages { display: inline-flex; }
   .empty { color: var(--fg-muted); padding: 40px; text-align: center; display: grid; place-content: center; gap: 12px; }
   :global(.message-empty-art) { width: min(148px, 38vw); opacity: 0.64; }
-  header h1 { min-width: 0; overflow-wrap: anywhere; font: 400 clamp(25px, 3vw, 34px)/1.08 var(--font-display); letter-spacing: -0.025em; margin: 0; }
-  /* Subject and its action bar each get a full-width row: sharing one row squeezed
-     the subject into a narrow column and wrapped the title. */
-  .subject-row { display: flex; flex-direction: column; gap: 10px; margin-bottom: 9px; }
-  .message-actions { display: flex; max-width: 100%; gap: 4px; flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+  header h1 {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+    font: 400 clamp(25px, 3vw, 34px)/1.08 var(--font-display);
+    letter-spacing: -0.025em;
+    margin: 0;
+  }
+  /* Toolbar row above the subject: Back on the left, actions on the right,
+     leaving the subject the full header width. */
+  .header-top {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+  .header-top .back-to-messages { margin-bottom: 0; }
+  .subject-row { margin-bottom: 9px; }
+  .message-actions {
+    display: flex;
+    max-width: 100%;
+    gap: 6px;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    margin-left: auto;
+  }
   .message-actions button {
-    min-height: 34px;
-    padding: 6px 9px;
+    min-height: 30px;
+    padding: 4px 9px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: color-mix(in oklab, var(--bg-sunken) 82%, var(--bg-raised));
@@ -720,7 +751,7 @@
     align-items: center;
     justify-content: center;
   }
-  .message-actions .sep { width: 1px; align-self: stretch; min-height: 18px; background: var(--border); margin: 0 2px; }
+  .message-actions .sep { width: 1px; align-self: stretch; min-height: 16px; background: var(--border); margin: 0 1px; }
   .message-actions button:hover { border-color: var(--accent); color: var(--accent); background: color-mix(in oklab, var(--accent) 7%, var(--bg-raised)); }
   .message-actions button.active { border-color: var(--accent); color: var(--accent); background: color-mix(in oklab, var(--accent) 12%, var(--bg-raised)); }
   .content-mode {
@@ -728,10 +759,28 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     overflow: hidden;
+    background: var(--bg-sunken);
   }
-  .content-mode button { border: 0; border-radius: 0; }
-  .meta { color: var(--fg-muted); display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: var(--fs-12); margin-bottom: 18px; }
-  .meta .address { color: var(--fg); overflow-wrap: anywhere; user-select: text; }
+  .content-mode button { border: 0; border-radius: 0; min-height: 28px; padding: 4px 10px; }
+  .content-mode button.active { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+  .content-mode button.active:hover { background: var(--accent-hover); color: var(--accent-fg); }
+  .meta {
+    color: var(--fg-muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 3px 0;
+    font-size: var(--fs-12);
+    margin-bottom: 14px;
+  }
+  .meta > span + span::before {
+    content: "·";
+    margin: 0 10px;
+    color: var(--fg-subtle);
+  }
+  .meta .from { color: var(--fg); font-weight: 600; }
+  .meta .address { color: var(--fg-subtle); overflow-wrap: anywhere; user-select: text; }
+  .meta [role="status"] { color: var(--fg-subtle); }
   .details {
     display: grid;
     gap: 5px;
@@ -796,7 +845,7 @@
     border-bottom-color: color-mix(in oklab, var(--danger) 38%, var(--glass-border));
   }
   .conversation {
-    margin: -8px 0 18px;
+    margin: 0 0 14px;
     padding: 7px;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);

@@ -697,3 +697,11 @@ Escape/Back hand focus to the message list after the body unmounts, so j/k and
 Enter keep working without a click. The titlebar "Show message list" control
 now restores the layout the reader replaced (sidebar and list) and keeps the
 open message, instead of leaving a two-pane view with a stale return layout.
+
+## [2026-12-04] feat | Reader header polish
+The action toolbar (format switch, Details, reply/forward, filing, star) moved to
+a compact row above the subject, with Back on the left; the subject keeps the
+full header width and balances its lines. Meta gained hierarchy: sender in the
+foreground, address muted, dot separators, quieter local-storage status. Toolbar
+controls share one 30px height, the HTML/Text switch fills the active side with
+the accent, and thread chips expose `aria-current`.
