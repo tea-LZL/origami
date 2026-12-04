@@ -1,0 +1,162 @@
+<style>
+  .og {
+    --accent: #1d65c1;
+    --overlay: rgba(26, 31, 43, 0.46);
+    --bg: #e8e3d8;
+    --bg-raised: #fbf8f0;
+    --bg-sunken: #f1ece0;
+    --fg: #252b38;
+    --fg-muted: #5c6272;
+    --fg-subtle: #7b7d83;
+    --border: #d8d0c2;
+    --shadow: 0 1px 0 rgba(255,255,255,0.74), 0 20px 48px rgba(31,30,27,0.22);
+    --radius: 14px;
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  }
+  .og-app {
+    position: relative;
+    height: 280px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: 72px 110px 1fr;
+  }
+  .og-app > div { border-right: 1px solid var(--border); padding: 10px 8px; }
+  .og-app > div:last-child { border-right: 0; }
+  .og-ghost {
+    height: 8px; border-radius: 4px; background: #d7cfbf; margin-bottom: 6px;
+  }
+  .og-ghost.wide { width: 80%; }
+  .og-ghost.mid { width: 55%; }
+  .og-overlay {
+    position: absolute; inset: 0;
+    background: var(--overlay);
+    display: flex; justify-content: center;
+  }
+  .og-palette {
+    background: linear-gradient(145deg, var(--bg-raised), #f4efe4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    color: var(--fg);
+    overflow: hidden;
+  }
+  .og-search {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid #d7cfbf;
+    font-family: system-ui, sans-serif;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+  .og-search .caret {
+    width: 7px; height: 14px; background: var(--accent); border-radius: 1px;
+  }
+  .og-group {
+    font-family: system-ui, sans-serif;
+    font-size: 9px; font-weight: 800; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--fg-subtle);
+    padding: 8px 12px 4px;
+  }
+  .og-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 12px;
+    font-family: system-ui, sans-serif;
+    font-size: 13px;
+  }
+  .og-row.active { background: #dfeafa; }
+  .og-kbd {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    color: var(--fg-muted);
+    background: var(--bg-sunken);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+  }
+  .og-hint {
+    font-family: system-ui, sans-serif;
+    font-size: 11px; color: var(--fg-subtle);
+    padding: 8px 12px; border-top: 1px solid #d7cfbf;
+  }
+</style>
+
+<h2>Palette shape</h2>
+<p class="subtitle">Ctrl+K / ? opens this over the three-pane shell. Click the layout that feels like Origami. Recommended: A.</p>
+
+<div class="cards">
+  <div class="card" data-choice="a-compact" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="og">
+        <div class="og-app">
+          <div>
+            <div class="og-ghost"></div>
+            <div class="og-ghost mid"></div>
+            <div class="og-ghost"></div>
+          </div>
+          <div>
+            <div class="og-ghost wide"></div>
+            <div class="og-ghost"></div>
+            <div class="og-ghost mid"></div>
+            <div class="og-ghost"></div>
+          </div>
+          <div>
+            <div class="og-ghost wide"></div>
+            <div class="og-ghost"></div>
+            <div class="og-ghost mid"></div>
+          </div>
+          <div class="og-overlay" style="align-items: flex-start; padding-top: 36px;">
+            <div class="og-palette" style="width: 72%;">
+              <div class="og-search"><span class="caret"></span> Type a command or folder</div>
+              <div class="og-group">Triage</div>
+              <div class="og-row active"><span>Archive</span><span class="og-kbd">E</span></div>
+              <div class="og-row"><span>Trash</span><span class="og-kbd">⌫</span></div>
+              <div class="og-row"><span>Star</span><span class="og-kbd">S</span></div>
+              <div class="og-group">Go to</div>
+              <div class="og-row"><span>Work / Inbox</span></div>
+              <div class="og-hint">Enter run · Esc close · ↑↓ move</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>A — Compact sheet (recommended)</h3>
+      <p>520px paper card, upper-center, same overlay as Preferences. Search on top, grouped rows, chords on the right. Empty query is the cheat sheet. Matches Origami dialogs.</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="b-spotlight" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="og">
+        <div class="og-app">
+          <div>
+            <div class="og-ghost"></div>
+            <div class="og-ghost mid"></div>
+          </div>
+          <div>
+            <div class="og-ghost wide"></div>
+            <div class="og-ghost"></div>
+          </div>
+          <div>
+            <div class="og-ghost wide"></div>
+          </div>
+          <div class="og-overlay" style="align-items: center;">
+            <div class="og-palette" style="width: 88%;">
+              <div class="og-search" style="padding: 16px 18px; font-size: 16px;"><span class="caret"></span> Archive, go to, move to…</div>
+              <div class="og-row active" style="padding: 12px 18px;"><span>Archive selected</span><span class="og-kbd">E</span></div>
+              <div class="og-row" style="padding: 12px 18px;"><span>Go to Work / Inbox</span></div>
+              <div class="og-row" style="padding: 12px 18px;"><span>Move to Archive</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>B — Spotlight</h3>
+      <p>Wider, vertically centered, taller rows. Feels like Superhuman. Covers more of the mail underneath and fights the stationery density of the rest of the app.</p>
+    </div>
+  </div>
+</div>
