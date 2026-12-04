@@ -20,7 +20,11 @@
     | "redo"
     | "image"
     | "paperclip"
-    | "minimize";
+    | "minimize"
+    | "inbox"
+    | "sent"
+    | "drafts"
+    | "folder";
 
   let { name, filled = false }: { name: ActionIconName; filled?: boolean } = $props();
 </script>
@@ -100,6 +104,17 @@
     <rect x="2.5" y="3" width="11" height="10" rx="1.2" />
     <circle cx="6" cy="6.2" r="1" />
     <path d="m3.2 11.5 3.1-3 2.1 2 1.7-1.5 2.7 2.5" />
+  {:else if name === "inbox"}
+    <path d="M2.5 9.5 4 3.5h8l1.5 6" />
+    <path d="M2.5 9.5h3l.8 1.6h3.4l.8-1.6h3v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z" />
+  {:else if name === "sent"}
+    <path d="M13.5 2.5 7.2 13.2l-1.5-4.4-4.4-1.5Z" />
+    <path d="M13.5 2.5 5.7 8.8" />
+  {:else if name === "drafts"}
+    <path d="M10.6 2.9 13.1 5.4 5.2 13.3l-3 .5.5-3Z" />
+    <path d="m9.4 4.1 2.5 2.5" />
+  {:else if name === "folder"}
+    <path d="M2.5 4.5a1 1 0 0 1 1-1h3L8 5h4.5a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z" />
   {:else if name === "paperclip"}
     <path d="m10.7 7.3-3.4 3.4a2.2 2.2 0 0 1-3.1-3.1l4.2-4.2a1.6 1.6 0 0 1 2.3 2.3L6.5 9.9a.9.9 0 0 1-1.3-1.3l3.3-3.3" />
   {:else if name === "minimize"}

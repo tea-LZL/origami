@@ -712,3 +712,11 @@ minimum) instead of painting a full-height blank page; long messages still fill
 the pane and scroll inside the frame, and the sheet follows content, zoom, and
 window changes. Plain text is capped at 78ch with a roomier line height. The
 no-displayable-body state is centered and muted.
+
+## [2026-12-04] feat | Sidebar polish
+Folder rows now use role icons (inbox, sent, drafts, archive, junk, trash,
+folder) in the role hue instead of coloured dots; custom folders get a folder
+glyph. Unified Inbox gains an inbox icon and the same accent unread pill as
+folders. Account headers drop the always-on Online/Syncing text and show only a
+pulsing dot while syncing. Nested folders use a CSS chevron and counts use
+tabular numerals.

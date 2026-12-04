@@ -11,6 +11,7 @@
   import { api } from "./api";
   import type { Mailbox } from "./types";
   import AccountSettings from "./AccountSettings.svelte";
+  import ActionIcon from "./ActionIcon.svelte";
   import { sidebarKeyboard } from "./navigation";
   import { flattenFolderTree, folderRoleHue, sidebarTree, type FolderRow } from "./folderNav";
   import { tagColor } from "./tags";
@@ -46,6 +47,12 @@
     localStorage.setItem("origami-sidebar-expanded", JSON.stringify(expandedByAccount));
   });
 
+  const unifiedUnread = $derived(
+    app.value.folders
+      .filter((folder) => folder.role === "Inbox")
+      .reduce((sum, folder) => sum + folder.unread, 0),
+  );
+
   function rowsFor(accountDbId: string): FolderRow[] {
     const tree = sidebarTree(app.value.folders.filter((folder) => folder.accountId === accountDbId));
     return flattenFolderTree(tree, new Set(expandedByAccount[accountDbId] ?? []));
@@ -79,6 +86,18 @@
   function closeContext() {
     contextMenu = null;
     folderMenu = null;
+  }
+
+  function folderIcon(role: string) {
+    switch (role) {
+      case "Inbox": return "inbox" as const;
+      case "Sent": return "sent" as const;
+      case "Drafts": return "drafts" as const;
+      case "Archive": return "archive" as const;
+      case "Junk": return "junk" as const;
+      case "Trash": return "trash" as const;
+      default: return "folder" as const;
+    }
   }
 
   function roleLabel(role: string): string {
@@ -204,8 +223,8 @@
       class:selected={app.value.unifiedInbox}
       onclick={selectUnifiedInbox}
     >
-      <span>Unified Inbox</span>
-      <span>{app.value.folders.filter((folder) => folder.role === "Inbox").reduce((sum, folder) => sum + folder.unread, 0)}</span>
+      <span class="unified-label"><ActionIcon name="inbox" /><span>Unified Inbox</span></span>
+      <span class="unified-count" class:unread={unifiedUnread > 0}>{unifiedUnread}</span>
     </button>
     {#each app.value.accounts as account (account.id)}
       {@const folders = rowsFor(account.dbId)}
@@ -228,10 +247,8 @@
                 expandedError = expandedError === account.id ? null : account.id;
               }}
             >Attention</button>
-          {:else if accountStatus}
-            <span class:syncing={accountStatus.state === "syncing"} class="runtime-status">
-              <i></i>{accountStatus.state === "syncing" ? "Syncing" : "Online"}
-            </span>
+          {:else if accountStatus?.state === "syncing"}
+            <span class="runtime-status syncing" title="Syncing" aria-label="Syncing"><i></i></span>
           {/if}
           <button
             type="button"
@@ -279,9 +296,10 @@
                 <button
                   type="button"
                   class="twist"
+                  class:open={row.expanded}
                   aria-label={row.expanded ? `Collapse ${row.label}` : `Expand ${row.label}`}
                   onclick={(event) => toggleExpanded(account.dbId, row.path, event)}
-                >{row.expanded ? "▾" : "▸"}</button>
+                ></button>
               {:else}
                 <span class="twist-spacer"></span>
               {/if}
@@ -295,9 +313,9 @@
                 <span class="folder-name">
                   {#if row.folder}
                     <span
-                      class="role-hue-dot role-hue-{folderRoleHue(row.folder.role)}"
+                      class="folder-glyph role-hue-{folderRoleHue(row.folder.role)}"
                       aria-hidden="true"
-                    ></span>
+                    ><ActionIcon name={folderIcon(row.folder.role)} /></span>
                   {/if}
                   {row.folder && roleLabel(row.folder.role) !== "Other" ? roleLabel(row.folder.role) : row.label}
                 </span>
@@ -457,6 +475,9 @@
     background: color-mix(in oklab, var(--accent) 10%, var(--bg-raised));
     color: var(--accent);
   }
+  .unified-label { display: inline-flex; align-items: center; gap: 8px; }
+  .unified-label :global(svg) { width: 15px; height: 15px; color: var(--accent); }
+  .unified-count { font-variant-numeric: tabular-nums; }
 
   .account-group { border-bottom: 1px solid color-mix(in oklab, var(--paper-rule) 68%, transparent); }
 
@@ -484,7 +505,7 @@
     display: inline-flex; align-items: center; gap: 4px;
     color: var(--fg-subtle); font-size: var(--fs-9); font-weight: 700; text-transform: uppercase;
   }
-  .runtime-status i { width: 5px; height: 5px; border-radius: 50%; background: var(--success); }
+  .runtime-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
   .runtime-status.syncing i { background: var(--accent); animation: status-pulse 1.2s ease-in-out infinite; }
   .outbox-status {
     width: calc(100% - 20px); display: flex; align-items: baseline; gap: 6px; margin: 0 10px 5px; padding: 5px 8px;
@@ -564,16 +585,27 @@
   .twist, .twist-spacer {
     width: 14px;
     flex: 0 0 14px;
-    font-size: var(--fs-10);
     color: var(--fg-subtle);
   }
   .twist {
     padding: 0;
     border: 0;
     background: transparent;
-    min-height: 20px;
+    min-height: 22px;
+    display: grid;
+    place-items: center;
     color: var(--fg-subtle);
   }
+  .twist::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform var(--transition-fast);
+  }
+  .twist.open::before { transform: rotate(45deg); }
   .folder:hover { background: color-mix(in oklab, var(--bg-sunken) 88%, var(--accent)); }
   .folder-select {
     flex: 1;
@@ -612,14 +644,23 @@
   }
   .folder.unsubscribed .folder-name { opacity: 0.55; }
   .folder-name { text-align: left; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; display: inline-flex; align-items: center; gap: 8px; }
-  .role-hue-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--fg-subtle); }
-  .role-hue-inbox { background: var(--accent); }
-  .role-hue-drafts { background: var(--warning); }
-  .role-hue-sent { background: var(--tag-teal); }
-  .role-hue-junk { background: var(--tag-rose); }
-  .role-hue-trash { background: var(--fg-subtle); }
-  .role-hue-archive { background: var(--tag-violet); }
-  .counts { display: flex; gap: 6px; align-items: center; }
+  .folder-glyph {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-subtle);
+  }
+  .folder-glyph :global(svg) { width: 14px; height: 14px; }
+  .role-hue-inbox { color: var(--accent); }
+  .role-hue-drafts { color: var(--warning); }
+  .role-hue-sent { color: var(--tag-teal); }
+  .role-hue-junk { color: var(--tag-rose); }
+  .role-hue-trash { color: var(--fg-subtle); }
+  .role-hue-archive { color: var(--tag-violet); }
+  .counts { display: flex; gap: 6px; align-items: center; font-variant-numeric: tabular-nums; }
   .unread {
     background: var(--accent);
     color: var(--accent-fg);
@@ -678,7 +719,7 @@
     color: var(--accent);
   }
   .tag-name { flex: 1; text-align: left; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .tag-count { color: var(--fg-subtle); font-size: var(--fs-10); font-weight: 600; }
+  .tag-count { color: var(--fg-subtle); font-size: var(--fs-10); font-weight: 600; font-variant-numeric: tabular-nums; }
 
   .add-account {
     margin: 8px;
