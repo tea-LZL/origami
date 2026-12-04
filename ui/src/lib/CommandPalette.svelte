@@ -48,6 +48,10 @@
     return `${listId}-${item.id.replaceAll(/[^a-zA-Z0-9_-]/g, "-")}`;
   }
 
+  function groupId(group: string): string {
+    return `${listId}-group-${group.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-")}`;
+  }
+
   function close() {
     app.value.commandPaletteOpen = false;
     query = "";
@@ -116,6 +120,34 @@
   }
 </script>
 
+{#snippet optionRow(item: PaletteItem, index: number)}
+  <div
+    id={optionId(item)}
+    class="option"
+    class:active={index === highlight}
+    class:disabled={!item.enabled}
+    role="option"
+    tabindex="-1"
+    aria-label={item.chord ? `${item.title} ${item.chord}` : item.title}
+    aria-selected={index === highlight}
+    aria-disabled={!item.enabled ? "true" : undefined}
+    onclick={() => runItem(item)}
+    onkeydown={(event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        runItem(item);
+      }
+    }}
+  >
+    <span class="title">
+      {#each highlightSearchText(item.title, query) as part}
+        <span class:match={part.match}>{part.text}</span>
+      {/each}
+    </span>
+    {#if item.chord}<kbd>{item.chord}</kbd>{/if}
+  </div>
+{/snippet}
+
 {#if app.value.commandPaletteOpen}
   <div
     class="overlay"
@@ -146,42 +178,25 @@
           onkeydown={onSearchKey}
         />
       </div>
-      <div id={listId} class="list" role="listbox">
-        {#if items.length === 0 && query.trim()}
-          <p class="empty">No matching commands</p>
-        {:else}
+      <div class="results">
+        <div id={listId} class="list" role="listbox" aria-label="Commands">
           {#each grouped as section}
             {#if section.group}
-              <p class="group">{section.group}</p>
-            {/if}
-            {#each section.rows as { item, index } (item.id)}
-              <div
-                id={optionId(item)}
-                class="option"
-                class:active={index === highlight}
-                class:disabled={!item.enabled}
-                role="option"
-                tabindex="-1"
-                aria-label={item.title}
-                aria-selected={index === highlight}
-                aria-disabled={!item.enabled ? "true" : undefined}
-                onclick={() => runItem(item)}
-                onkeydown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    runItem(item);
-                  }
-                }}
-              >
-                <span class="title">
-                  {#each highlightSearchText(item.title, query) as part}
-                    <span class:match={part.match}>{part.text}</span>
-                  {/each}
-                </span>
-                {#if item.chord}<kbd>{item.chord}</kbd>{/if}
+              <div class="group-block" role="group" aria-labelledby={groupId(section.group)}>
+                <p class="group" id={groupId(section.group)}>{section.group}</p>
+                {#each section.rows as { item, index } (item.id)}
+                  {@render optionRow(item, index)}
+                {/each}
               </div>
-            {/each}
+            {:else}
+              {#each section.rows as { item, index } (item.id)}
+                {@render optionRow(item, index)}
+              {/each}
+            {/if}
           {/each}
+        </div>
+        {#if items.length === 0 && query.trim()}
+          <p class="empty">No matching commands</p>
         {/if}
       </div>
       <p class="hint">↑↓ navigate · Enter run · Esc close</p>
@@ -249,12 +264,16 @@
     font: inherit;
     font-size: var(--fs-14);
   }
+  .results { min-height: 0; display: flex; flex-direction: column; }
   .list {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: grid;
     align-content: start;
     gap: 2px;
   }
+  .group-block { display: grid; gap: 2px; }
   .group {
     margin: 8px 4px 4px;
     color: var(--fg-subtle);

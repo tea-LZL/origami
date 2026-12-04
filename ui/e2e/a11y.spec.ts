@@ -43,6 +43,20 @@ test("preferences dialog passes axe", async ({ page }) => {
   await expectNoViolations(page, "preferences");
 });
 
+test("command palette passes axe", async ({ page }) => {
+  await installTauri(page);
+  await page.goto("/");
+
+  await page.keyboard.press("Control+k");
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  await expect(dialog).toBeVisible();
+  await expectNoViolations(page, "command palette");
+
+  await dialog.getByRole("combobox", { name: "Command" }).fill("no-such-command-zzz");
+  await expect(dialog.getByText("No matching commands")).toBeVisible();
+  await expectNoViolations(page, "command palette empty");
+});
+
 test("compose pane passes axe", async ({ page }) => {
   await installTauri(page);
   await page.goto("/");

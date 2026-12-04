@@ -754,3 +754,9 @@ The palette search is a bordered field with a magnifier and larger type;
 option titles highlight the typed match, the active row carries an accent bar
 and tint, and the selected option scrolls into view as you move. Options expose
 the plain title as their accessible name; the footer hints ↑↓/Enter/Esc.
+
+## [2026-12-04] fix | Valid listbox structure for the command palette
+Palette groups are now `role="group"` blocks labelled by their visible heading,
+and the no-results message sits outside the listbox; axe covers both the grouped
+and empty palette. Option labels include the visible chord so the accessible
+name still matches the rendered text.
