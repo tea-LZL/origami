@@ -1,8 +1,22 @@
 const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
 
+function visible(element: HTMLElement): boolean {
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node.hasAttribute("hidden")) return false;
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
+}
+
 function focusableIn(node: HTMLElement): HTMLElement[] {
   return [...node.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (element) => !element.hasAttribute("disabled") && element.tabIndex !== -1,
+    (element) =>
+      !element.hasAttribute("disabled")
+      && element.tabIndex !== -1
+      // Skip controls in hidden tab panels: the browser skips them too, but
+      // they would otherwise be mistaken for the trap's last element.
+      && visible(element),
   );
 }
 

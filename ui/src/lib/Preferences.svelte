@@ -34,6 +34,43 @@
   });
   let remoteAllowlist = $state<RemoteContentAllowlist>(loadRemoteContentAllowlist());
 
+  const tabs = [
+    { id: "appearance", label: "Appearance" },
+    { id: "reading", label: "Reading" },
+    { id: "sending", label: "Sending" },
+    { id: "remote", label: "Remote content" },
+    { id: "notifications", label: "Notifications" },
+  ] as const;
+  type TabId = (typeof tabs)[number]["id"];
+  let activeTab = $state<TabId>("appearance");
+  let narrow = $state(false);
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const query = window.matchMedia("(max-width: 640px)");
+    const update = () => (narrow = query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  });
+
+  function onTabKeydown(event: KeyboardEvent, index: number) {
+    const keys = ["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? tabs.length - 1
+        : event.key === "ArrowDown" || event.key === "ArrowRight"
+          ? (index + 1) % tabs.length
+          : (index - 1 + tabs.length) % tabs.length;
+    activeTab = tabs[next].id;
+    requestAnimationFrame(() => {
+      document.getElementById(`pref-tab-${tabs[next].id}`)?.focus();
+    });
+  }
+
   $effect(() => {
     if (app.value.preferencesOpen && !loaded) {
       loaded = true;
@@ -114,6 +151,34 @@
       </div>
 
       <div class="pref-body">
+      <div
+        class="pref-nav"
+        role="tablist"
+        aria-label="Preference sections"
+        aria-orientation={narrow ? "horizontal" : "vertical"}
+      >
+        {#each tabs as tab, index (tab.id)}
+          <button
+            type="button"
+            role="tab"
+            id={`pref-tab-${tab.id}`}
+            aria-selected={activeTab === tab.id}
+            aria-controls={`pref-panel-${tab.id}`}
+            tabindex={activeTab === tab.id ? 0 : -1}
+            onclick={() => (activeTab = tab.id)}
+            onkeydown={(event) => onTabKeydown(event, index)}
+          >{tab.label}</button>
+        {/each}
+      </div>
+      <div class="pref-panels">
+      <div
+        class="pref-panel"
+        id="pref-panel-appearance"
+        role="tabpanel"
+        aria-labelledby="pref-tab-appearance"
+        tabindex="0"
+        hidden={activeTab !== "appearance"}
+      >
       <section aria-labelledby="appearance-title">
         <h3 id="appearance-title">Appearance</h3>
         <label>
@@ -211,7 +276,16 @@
           />
         </label>
       </section>
+      </div>
 
+      <div
+        class="pref-panel"
+        id="pref-panel-reading"
+        role="tabpanel"
+        aria-labelledby="pref-tab-reading"
+        tabindex="0"
+        hidden={activeTab !== "reading"}
+      >
       <section aria-labelledby="reading-title">
         <h3 id="reading-title">Reading</h3>
         <label>
@@ -229,7 +303,16 @@
           />
         </label>
       </section>
+      </div>
 
+      <div
+        class="pref-panel"
+        id="pref-panel-sending"
+        role="tabpanel"
+        aria-labelledby="pref-tab-sending"
+        tabindex="0"
+        hidden={activeTab !== "sending"}
+      >
       <section aria-labelledby="sending-title">
         <h3 id="sending-title">Sending</h3>
         <label>
@@ -248,7 +331,16 @@
           />
         </label>
       </section>
+      </div>
 
+      <div
+        class="pref-panel"
+        id="pref-panel-remote"
+        role="tabpanel"
+        aria-labelledby="pref-tab-remote"
+        tabindex="0"
+        hidden={activeTab !== "remote"}
+      >
       <section aria-labelledby="remote-content-title">
         <h3 id="remote-content-title">Remote content</h3>
         <p class="help">Remote images are blocked by default. Saved permissions apply to future messages.</p>
@@ -279,7 +371,16 @@
           {/if}
         {/if}
       </section>
+      </div>
 
+      <div
+        class="pref-panel"
+        id="pref-panel-notifications"
+        role="tabpanel"
+        aria-labelledby="pref-tab-notifications"
+        tabindex="0"
+        hidden={activeTab !== "notifications"}
+      >
       <section aria-labelledby="notifications-title">
         <h3 id="notifications-title">Notifications</h3>
         {#if loading}
@@ -342,6 +443,8 @@
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       </section>
       </div>
+      </div>
+      </div>
 
       {#if appVersion}
         <footer class="version">Origami {appVersion}</footer>
@@ -361,8 +464,9 @@
   }
   .preferences {
     position: static;
-    width: min(440px, calc(100vw - 32px));
-    max-height: min(720px, calc(100vh - 32px));
+    width: min(760px, calc(100vw - 32px));
+    height: min(640px, calc(100vh - 32px));
+    max-height: calc(100vh - 32px);
     overflow: hidden;
     margin: 0;
     padding: 20px;
@@ -383,10 +487,38 @@
     justify-content: space-between;
   }
   .pref-body {
+    flex: 1;
     min-height: 0;
-    overflow-y: auto;
     display: grid;
-    gap: 14px;
+    grid-template-columns: 176px minmax(0, 1fr);
+    gap: 18px;
+  }
+  .pref-nav {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    padding-right: 10px;
+    border-right: 1px solid var(--paper-crease);
+  }
+  .pref-nav button {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    color: var(--fg-muted);
+    font-size: var(--fs-12);
+    font-weight: 650;
+    text-align: left;
+  }
+  .pref-nav button:hover { background: var(--bg-sunken); color: var(--fg); }
+  .pref-nav button[aria-selected="true"] {
+    background: color-mix(in oklab, var(--accent) 10%, var(--bg-raised));
+    color: var(--accent);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .pref-panels { min-width: 0; min-height: 0; }
+  .pref-panel {
+    height: 100%;
+    overflow-y: auto;
     padding-right: 2px;
     scrollbar-gutter: stable;
   }
@@ -409,7 +541,6 @@
   .pref-header button { width: 28px; height: 28px; border-radius: var(--radius-sm); font-size: var(--fs-20); }
   .pref-header button:hover { background: var(--bg-sunken); }
   section { display: grid; gap: 12px; padding-top: 4px; }
-  section + section { padding-top: 16px; border-top: 1px solid var(--paper-crease); }
   label { display: grid; grid-template-columns: 1fr 180px; align-items: center; gap: 16px; font-weight: 650; }
   .help,
   .muted { margin: -4px 0 0; color: var(--fg-muted); font-size: var(--fs-11); line-height: 1.45; }
@@ -447,9 +578,6 @@
   p { margin: 2px 0 0; color: var(--fg-subtle); font-size: var(--fs-11); }
   .error { color: var(--danger); }
   .version {
-    position: sticky;
-    bottom: -20px;
-    z-index: 1;
     flex-shrink: 0;
     margin: 0 -20px -20px;
     padding: 10px 20px 12px;
@@ -459,6 +587,20 @@
     font-size: var(--fs-10);
     text-align: center;
     letter-spacing: 0.02em;
+  }
+  @media (max-width: 640px) {
+    .pref-body { display: flex; flex-direction: column; gap: 10px; }
+    .pref-nav {
+      flex-direction: row;
+      align-items: center;
+      flex-shrink: 0;
+      overflow-x: auto;
+      padding: 0 0 6px;
+      border-right: 0;
+      border-bottom: 1px solid var(--paper-crease);
+    }
+    .pref-nav button { flex-shrink: 0; white-space: nowrap; padding: 6px 10px; }
+    .pref-panels { flex: 1; min-height: 0; }
   }
   @media (max-width: 520px) {
     label { grid-template-columns: 1fr; gap: 6px; }

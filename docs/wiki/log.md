@@ -741,3 +741,10 @@ paper editor, and footer stay readable on fullscreen widths while the pane
 background remains full-width. The footer status dot now pulses in the accent
 while saving/syncing and turns danger red on a save failure instead of always
 showing success green.
+
+## [2026-12-04] feat | Tabbed preferences
+Preferences is now a 760×640 dialog with a section rail (horizontal on narrow
+widths) and one scrollable panel at a time: Appearance, Reading, Sending,
+Remote content, Notifications. Tabs use roving tabindex, arrow/Home/End keys,
+and a responsive `aria-orientation`. The focus trap now ignores controls inside
+hidden panels so Tab cannot escape the dialog.
