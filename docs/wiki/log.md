@@ -868,3 +868,11 @@ backup was moved to `db.sqlite3.bak-v13.stale-20261205-1210` before release so t
 migration cannot restore outdated data. Offline history caching is opt-in
 (Preferences → Reading → “Keep messages available offline”), downloads display text but
 not attachments, and is off by default. The release page carries both notes.
+
+## [2026-12-05] feat | Message row context menu
+Right-click (or Shift+F10 / Menu) on a message row opens quick actions: mark read/unread,
+Archive, Junk, Trash. Bulk selection is respected when the row is selected; otherwise the
+row is the target and an unrelated selection is cleared. The menu uses `role="menu"` with
+focus/arrow/Escape handling and a viewport clamp. Hover/active rows now use `--fg` for
+`.date`/`.subject`, fixing a 4.13:1 axe failure exposed by the menu's row hover. Covered by
+component, ThreadList, Playwright, and axe tests.

@@ -4,6 +4,7 @@
     clearMessageSelection,
     deleteSelectedPermanently,
     loadMoreEnvelopes,
+    moveEnvelopeToRole,
     moveSelectedToFolder,
     moveSelectedToRole,
     selectAllMessages,
@@ -13,6 +14,7 @@
     searchMessages,
     saveCurrentSearch,
     removeSavedSearch,
+    setEnvelopeFlag,
     setSelectedFlag,
     setSelectedKeyword,
     setUnreadOnly,
@@ -29,6 +31,7 @@
   import Select from "./Select.svelte";
   import MessageSelectCheckbox from "./MessageSelectCheckbox.svelte";
   import OrigamiArtwork from "./OrigamiArtwork.svelte";
+  import MessageContextMenu from "./MessageContextMenu.svelte";
   import { tagColor } from "./tags";
   import { formatListDate, formatMessageDate } from "./formatDate";
 
@@ -42,6 +45,85 @@
   let savedSearchName = $state("");
   let expandedThreads: string[] = $state([]);
   let moveDestination = $state<string | null>(null);
+
+  type MenuRole = "Junk" | "Archive" | "Trash";
+  let messageMenu: {
+    envelope: Envelope;
+    x: number;
+    y: number;
+    trigger: HTMLElement | null;
+  } | null = $state(null);
+  function menuTargetsSelection(menu: typeof messageMenu): boolean {
+    return menu !== null
+      && app.value.selectedMessageIds.includes(menu.envelope.id)
+      && app.value.selectedMessageIds.length > 1;
+  }
+  const menuBulk = $derived(menuTargetsSelection(messageMenu));
+
+  function openMessageMenu(
+    envelope: Envelope,
+    x: number,
+    y: number,
+    trigger: HTMLElement | null,
+  ) {
+    messageMenu = { envelope, x, y, trigger };
+  }
+
+  function closeMessageMenu() {
+    const trigger = messageMenu?.trigger;
+    messageMenu = null;
+    if (!trigger?.isConnected) return;
+    // Do not steal focus if another row's menu replaced this one first.
+    requestAnimationFrame(() => {
+      if (messageMenu === null) trigger.focus();
+    });
+  }
+
+  function onRowContextMenu(envelope: Envelope, event: MouseEvent) {
+    // Acting on an unselected row must not look like a bulk action on the
+    // current selection.
+    if (
+      app.value.selectedMessageIds.length > 0
+      && !app.value.selectedMessageIds.includes(envelope.id)
+    ) {
+      clearMessageSelection();
+    }
+    openMessageMenu(
+      envelope,
+      event.clientX,
+      event.clientY,
+      event.currentTarget as HTMLElement,
+    );
+  }
+
+  function markMenuSeen(seen: boolean) {
+    if (!messageMenu) return;
+    if (menuBulk) void setSelectedFlag("Seen", seen);
+    else void setEnvelopeFlag(messageMenu.envelope, "Seen", seen);
+    closeMessageMenu();
+  }
+
+  function moveMenuTarget(role: MenuRole) {
+    if (!messageMenu) return;
+    if (menuBulk) void moveSelectedToRole(role);
+    else void moveEnvelopeToRole(messageMenu.envelope, role);
+    closeMessageMenu();
+  }
+
+  function openMenuFromKeyboard() {
+    const envelope = app.value.selectedEnvelope;
+    if (!envelope) return;
+    const row = listEl?.querySelector<HTMLElement>(
+      `[data-item-id="${CSS.escape(envelope.id)}"]`,
+    );
+    const rect = row?.getBoundingClientRect();
+    openMessageMenu(
+      envelope,
+      (rect?.left ?? window.innerWidth / 2) + 24,
+      (rect?.top ?? window.innerHeight / 2) + 24,
+      row ?? null,
+    );
+  }
 
   const selectedFolder = $derived(
     app.value.folders.find((folder) => folder.id === app.value.selectedFolderId) ?? null,
@@ -96,6 +178,11 @@
     if (event.defaultPrevented || app.value.activeComposerId !== null) return;
     const target = event.target as Element | null;
     if (target?.closest("input, button, select, textarea, [contenteditable='true']")) return;
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      openMenuFromKeyboard();
+      return;
+    }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
       event.preventDefault();
       void selectAllMessages();
@@ -364,6 +451,7 @@
         isUnread={isUnread}
         onSelect={onRowSelect}
         onOpen={onRowOpen}
+        onContextMenu={onRowContextMenu}
         onHover={(e) => prefetcher.hover(e)}
         onVisibleRange={(range) => prefetcher.viewport(visibleEnvelopes, range)}
         onEndReached={loadMoreEnvelopes}
@@ -413,6 +501,19 @@
       {/if}
     {/if}
   </div>
+  {#if messageMenu}
+    {#key messageMenu}
+      <MessageContextMenu
+        x={messageMenu.x}
+        y={messageMenu.y}
+        seen={messageMenu.envelope.flags.includes("Seen")}
+        selectionCount={menuBulk ? app.value.selectedMessageIds.length : 1}
+        onMarkSeen={markMenuSeen}
+        onMove={moveMenuTarget}
+        onClose={closeMessageMenu}
+      />
+    {/key}
+  {/if}
 </section>
 
 <style>
@@ -638,9 +739,17 @@
     background: color-mix(in oklab, var(--accent) 20%, transparent);
     color: var(--fg);
   }
-  .date { font-size: var(--fs-11); color: var(--fg-subtle); white-space: nowrap; }
+  .date { font-size: var(--fs-11); color: var(--fg-muted); white-space: nowrap; }
   .subject { font-size: var(--fs-12); line-height: 1.35; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .unread .from, .unread .subject { font-weight: 700; color: var(--fg); }
+  /* The accent-tinted hover/selection background lightens the row, so muted
+     metadata needs the primary ink color to keep WCAG AA contrast. */
+  :global(.row:hover) .date,
+  :global(.row:hover) .subject,
+  :global(.row.active) .date,
+  :global(.row.active) .subject,
+  :global(.row.checked) .date,
+  :global(.row.checked) .subject { color: var(--fg); }
   /* The bulk-select affordance stays quiet until the row is touched. */
   :global(.row:hover) :global(.select-control),
   :global(.row.active) :global(.select-control),

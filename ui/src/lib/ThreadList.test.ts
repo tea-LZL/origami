@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -46,6 +46,8 @@ const mocks = vi.hoisted(() => ({
   removeSavedSearch: vi.fn(),
   openEnvelopeFullApp: vi.fn(),
   setSelectedFlag: vi.fn(),
+  setEnvelopeFlag: vi.fn(),
+  moveEnvelopeToRole: vi.fn(),
   setSelectedKeyword: vi.fn(),
   toggleEnvelopeSelection: vi.fn(),
   recordFolderScroll: vi.fn(),
@@ -182,6 +184,71 @@ describe("ThreadList", () => {
     expect(unreadLabel).toHaveTextContent("Unread");
     expect(document.querySelector(".unread-pip")).toBeTruthy();
     expect(document.querySelectorAll(".unread-pip")).toHaveLength(1);
+  });
+
+  it("opens quick actions on right click and marks the row read", async () => {
+    const message = {
+      id: "menu-1",
+      mailboxId: "inbox",
+      subject: "Context target",
+      from: [{ name: "Alice", addr: "alice@example.org" }],
+      to: [],
+      date: null,
+      flags: [],
+      hasAttachment: false,
+      size: 10,
+      serverUid: 1,
+      messageId: "menu@example.org",
+      threadId: "thread-menu",
+      keywords: [],
+      sources: [{ mailboxId: "inbox", serverUid: 1 }],
+    };
+    mocks.app.value.envelopes = [message];
+    render(ThreadList);
+
+    await fireEvent.contextMenu(screen.getByRole("option"), {
+      clientX: 40,
+      clientY: 60,
+    });
+    expect(await screen.findByRole("menu", { name: "Message actions" })).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Mark as read" }));
+    expect(mocks.setEnvelopeFlag).toHaveBeenCalledWith(message, "Seen", true);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  });
+
+  it("applies a move to the selection when the row is selected", async () => {
+    const first = {
+      id: "menu-a",
+      mailboxId: "inbox",
+      subject: "First",
+      from: [{ name: "Alice", addr: "alice@example.org" }],
+      to: [],
+      date: null,
+      flags: [],
+      hasAttachment: false,
+      size: 10,
+      serverUid: 1,
+      messageId: "a@example.org",
+      threadId: "thread-a",
+      keywords: [],
+      sources: [{ mailboxId: "inbox", serverUid: 1 }],
+    };
+    const second = { ...first, id: "menu-b", serverUid: 2, messageId: "b@example.org" };
+    mocks.app.value.envelopes = [first, second];
+    mocks.app.value.selectedMessageIds = [first.id, second.id];
+    render(ThreadList);
+
+    await fireEvent.contextMenu(screen.getByRole("option", { name: /First/ }), {
+      clientX: 40,
+      clientY: 60,
+    });
+    expect(
+      await screen.findByRole("menu", { name: "2 message actions" }),
+    ).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Archive" }));
+    expect(mocks.moveSelectedToRole).toHaveBeenCalledWith("Archive");
   });
 
   it("row_height_follows_the_font_scale", () => {

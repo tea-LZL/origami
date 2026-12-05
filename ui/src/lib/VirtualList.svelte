@@ -11,6 +11,7 @@
     render: Snippet<[T, number]>;
     onSelect?: (item: T, event: MouseEvent | KeyboardEvent) => void;
     onOpen?: (item: T, event: MouseEvent | KeyboardEvent) => void;
+    onContextMenu?: (item: T, event: MouseEvent) => void;
     onHover?: (item: T) => void;
     onVisibleRange?: (range: { start: number; end: number }) => void;
     selectedId?: (item: T) => string | null;
@@ -29,6 +30,7 @@
     render,
     onSelect,
     onOpen,
+    onContextMenu,
     onHover,
     onVisibleRange,
     selectedId,
@@ -142,7 +144,7 @@
   onscroll={onScroll}
   role="listbox"
   aria-label="Messages"
-  aria-keyshortcuts="J K Enter Space T"
+  aria-keyshortcuts="J K Enter Space T Shift+F10"
   aria-multiselectable="true"
   tabindex={activeId == null ? 0 : -1}
 >
@@ -161,6 +163,10 @@
           tabindex={activeId != null && selectedId?.(item) === activeId ? 0 : -1}
           onclick={(event) => onSelect?.(item, event)}
           ondblclick={(event) => onOpen?.(item, event)}
+          oncontextmenu={(event) => {
+            event.preventDefault();
+            onContextMenu?.(item, event);
+          }}
           onmouseenter={() => hoverGuard(item)}
           onkeydown={(event) => onRowKeydown(event, item)}
         >

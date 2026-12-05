@@ -138,3 +138,13 @@ test("add-account wizard passes axe on both steps", async ({ page }) => {
   await expect(page.locator(".wizard-step")).toHaveCSS("opacity", "1");
   await expectNoViolations(page, "add account step 2");
 });
+
+test("message context menu passes axe", async ({ page }) => {
+  await installTauri(page, { envelopes: [envelope(1, "Menu target")] });
+  await page.goto("/");
+
+  await page.getByRole("option").first().click({ button: "right" });
+  await expect(page.getByRole("menu", { name: "Message actions" })).toBeVisible();
+
+  await expectNoViolations(page, "message context menu");
+});

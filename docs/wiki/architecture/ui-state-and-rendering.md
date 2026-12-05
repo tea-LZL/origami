@@ -350,6 +350,22 @@ color, and small transforms — not list geometry or email layout; every animati
 both OS reduced motion and Origami's motion preference; keep focus-visible and
 forced-colors behavior intact; plain text labels over decorative emoji.
 
+## Thread-row context menu
+
+Right-clicking a message row (or `Shift+F10` / the Menu key) opens
+`MessageContextMenu.svelte`: **Mark as read/unread** (the row's current state), then
+**Archive**, **Junk**, and **Trash**. If the row is part of a multi-selection the actions
+apply to the whole selection and the menu is named “N message actions”; otherwise they
+apply to that row and any unrelated selection is cleared first. The menu is a
+`role="menu"` with `menuitem` buttons, focuses its first action, supports
+Arrow/Home/End, and closes on Escape, Tab, outside pointer-down, scroll, or resize while
+returning focus to the row. It is fixed-positioned and clamped to the viewport.
+
+Hover/active rows switch `.date`/`.subject` from `--fg-muted` to `--fg`: the accent-tinted
+row fill drops muted metadata below 4.5:1, which axe catches once a row is hovered.
+Coverage: `MessageContextMenu.test.ts`, the ThreadList right-click tests,
+`e2e/context-menu.spec.ts`, and the axe scan in `a11y.spec.ts`.
+
 ## Message action bar
 
 The message toolbar (`MessageView.svelte`) is **icon-first** and occupies its **own
