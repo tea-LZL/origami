@@ -18,6 +18,8 @@ vi.mock("./api", () => ({
     searchCount: vi.fn().mockResolvedValue(0),
     prefetchDisplay: vi.fn().mockResolvedValue(undefined),
     prefetchSelectedFolder: vi.fn().mockResolvedValue(undefined),
+    prefetchHistory: vi.fn().mockResolvedValue({ cached: 0, remaining: 0, failed: false }),
+    trimDisplayCache: vi.fn().mockResolvedValue(0),
   },
   onSyncEvent: vi.fn().mockResolvedValue(() => {}),
 }));

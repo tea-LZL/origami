@@ -838,3 +838,13 @@ v0.8.0, the tag run executed `rust`, `ui`, and `ui-e2e` and `publish` depended o
 them: all jobs green. Assets: Arch package `origami-0.8.1-8-x86_64.pkg.tar.zst`
 9.6 MB (10,078,096 B) and unsigned NSIS installer `Origami_0.8.1_x64-setup.exe`
 7.8 MB (8,172,617 B), each with sha256.
+
+## [2026-12-05] feat | Indexed search and optional full-history cache
+Search now indexes subject/from/to at envelope upsert (schema v14 backfills existing
+mailboxes), and free-text plus `from:`/`to:`/`subject:` filters compile to FTS prefix
+queries. On a 38,977-message copy the v14 backfill took 2.0 s; a rare-term search on the
+new plan measured 0.44 ms versus 20.8 ms for the old `LIKE`-OR scan. Preferences →
+Reading gains “Keep messages available offline” (off by default): the UI drives
+`prefetch_history` batches of 250 display messages across accounts, newest first, with
+backoff; the display cache is left unbounded only while the preference is on, and the app
+trims it at startup and after sync otherwise.

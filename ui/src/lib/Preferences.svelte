@@ -302,6 +302,17 @@
             onValueChange={(delay) => setPreferences({ markReadDelay: Number(delay) })}
           />
         </label>
+        <label>
+          Keep messages available offline
+          <input
+            type="checkbox"
+            checked={app.value.offlineCache}
+            onchange={(event) => setPreferences({
+              offlineCache: (event.currentTarget as HTMLInputElement).checked,
+            })}
+          />
+        </label>
+        <p>Downloads message text, not attachments, in the background so older mail opens instantly.</p>
       </section>
       </div>
 

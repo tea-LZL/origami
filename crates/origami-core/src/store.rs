@@ -118,7 +118,7 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 13;
+const SCHEMA_VERSION: u32 = 14;
 
 /// Whether a previous process left committed WAL frames (unclean shutdown).
 fn wal_is_dirty(path: &Path) -> bool {
@@ -365,7 +365,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
         let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version < 1 {
             conn.execute_batch(SCHEMA_V1)?;
@@ -529,6 +529,46 @@ impl Store {
                      WHERE instr(flags_json, '"Seen"') = 0;"#,
             )?;
             conn.pragma_update(None, "user_version", 13)?;
+        }
+        if version < 14 {
+            // Search previously indexed only messages whose body had been
+            // fetched, so a fresh mailbox searched almost nothing. Index
+            // subject/from/to for every message; existing rows keep their
+            // body text and only missing rows are backfilled.
+            let tx = conn.transaction()?;
+            {
+                let mut read = tx.prepare(
+                    "SELECT m.rowid, m.subject, m.from_json, m.to_json
+                       FROM messages m
+                      WHERE NOT EXISTS
+                            (SELECT 1 FROM messages_fts f WHERE f.rowid = m.rowid)",
+                )?;
+                let rows = read
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(read);
+                let mut insert = tx.prepare(
+                    "INSERT INTO messages_fts (rowid, subject, from_text, to_text, body)
+                     VALUES (?1, ?2, ?3, ?4, '')",
+                )?;
+                for (rowid, subject, from_json, to_json) in rows {
+                    insert.execute(params![
+                        rowid,
+                        subject,
+                        address_text(&from_json),
+                        address_text(&to_json)
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            conn.pragma_update(None, "user_version", 14)?;
         }
         Ok(())
     }
@@ -933,6 +973,8 @@ impl Store {
         let received_at = envelope
             .received_at
             .or_else(|| received_at_from_date(envelope.date.as_deref()));
+        let from_text = address_text(&from_json);
+        let to_text = address_text(&to_json);
 
         if let Some(id) = conn
             .query_row(
@@ -964,6 +1006,12 @@ impl Store {
                     received_at,
                 ],
             )?;
+            let rowid: i64 = conn.query_row(
+                "SELECT rowid FROM messages WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            refresh_fts_metadata(&conn, rowid, &envelope.subject, &from_text, &to_text)?;
             return Ok((id, false));
         }
 
@@ -989,6 +1037,13 @@ impl Store {
                 keywords_json,
                 envelope.has_attachment as i64,
             ],
+        )?;
+        refresh_fts_metadata(
+            &conn,
+            conn.last_insert_rowid(),
+            &envelope.subject,
+            &from_text,
+            &to_text,
         )?;
         Ok((id, true))
     }
@@ -1018,7 +1073,8 @@ impl Store {
                    size = excluded.size,
                    flags_json = excluded.flags_json,
                    keywords_json = excluded.keywords_json,
-                   has_attachment = excluded.has_attachment",
+                   has_attachment = excluded.has_attachment
+                 RETURNING rowid",
             )?;
             for envelope in envelopes {
                 let server_uid = envelope
@@ -1036,22 +1092,34 @@ impl Store {
                 let received_at = envelope
                     .received_at
                     .or_else(|| received_at_from_date(envelope.date.as_deref()));
-                stmt.execute(params![
-                    id,
-                    folder_id,
-                    server_uid as i64,
-                    envelope.message_id,
-                    envelope.thread_id,
-                    envelope.subject,
-                    from_json,
-                    to_json,
-                    envelope.date,
-                    received_at,
-                    envelope.size as i64,
-                    flags_json,
-                    keywords_json,
-                    envelope.has_attachment as i64,
-                ])?;
+                let rowid: i64 = stmt.query_row(
+                    params![
+                        id,
+                        folder_id,
+                        server_uid as i64,
+                        envelope.message_id,
+                        envelope.thread_id,
+                        envelope.subject,
+                        from_json,
+                        to_json,
+                        envelope.date,
+                        received_at,
+                        envelope.size as i64,
+                        flags_json,
+                        keywords_json,
+                        envelope.has_attachment as i64,
+                    ],
+                    |row| row.get(0),
+                )?;
+                // Index metadata now so search works before any body is
+                // fetched; a later body index replaces this row and keeps it.
+                refresh_fts_metadata(
+                    &tx,
+                    rowid,
+                    &envelope.subject,
+                    &address_text(&from_json),
+                    &address_text(&to_json),
+                )?;
             }
         }
         crate::crash_point("envelopes-before-commit");
@@ -2059,18 +2127,29 @@ impl Store {
             let (field, value) = token.split_once(':').unwrap_or(("", token));
             let like = || Value::Text(like_pattern(value));
             match field.to_ascii_lowercase().as_str() {
-                "from" => {
-                    sql.push_str(" AND m.from_json LIKE ? ESCAPE '\\'");
-                    values.push(like());
+                // Metadata and bodies share one FTS index, so these filters
+                // use prefix queries instead of scanning the message table.
+                "from" if !value.is_empty() => {
+                    sql.push_str(
+                        " AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+                    );
+                    values.push(Value::Text(fts_prefix_query(Some("from_text"), value)));
                 }
-                "to" => {
-                    sql.push_str(" AND m.to_json LIKE ? ESCAPE '\\'");
-                    values.push(like());
+                "to" if !value.is_empty() => {
+                    sql.push_str(
+                        " AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+                    );
+                    values.push(Value::Text(fts_prefix_query(Some("to_text"), value)));
                 }
-                "subject" => {
-                    sql.push_str(" AND m.subject LIKE ? ESCAPE '\\'");
-                    values.push(like());
+                "subject" if !value.is_empty() => {
+                    sql.push_str(
+                        " AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+                    );
+                    values.push(Value::Text(fts_prefix_query(Some("subject"), value)));
                 }
+                // A bare `from:`/`to:`/`subject:` matches everything, as the
+                // old empty LIKE pattern did.
+                "from" | "to" | "subject" => {}
                 "label" | "tag" => {
                     sql.push_str(" AND m.keywords_json LIKE ? ESCAPE '\\'");
                     values.push(like());
@@ -2098,17 +2177,9 @@ impl Store {
                 }
                 _ => {
                     sql.push_str(
-                        " AND (m.subject LIKE ? ESCAPE '\\'
-                          OR m.from_json LIKE ? ESCAPE '\\'
-                          OR m.to_json LIKE ? ESCAPE '\\'
-                          OR m.rowid IN (
-                              SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?
-                          ))",
+                        " AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
                     );
-                    values.push(like());
-                    values.push(like());
-                    values.push(like());
-                    values.push(Value::Text(format!("\"{}\"", token.replace('"', "\"\""))));
+                    values.push(Value::Text(fts_prefix_query(None, token)));
                 }
             }
         }
@@ -2466,6 +2537,32 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Count messages the offline-cache worker can actually fetch for one
+    /// account. The size/UID filters mirror `fetch_display_candidates`, so a
+    /// message it will always skip cannot keep the worker polling forever.
+    pub fn uncached_display_count(
+        &self,
+        account_id: &str,
+        since: i64,
+        max_size: u32,
+    ) -> Result<u32> {
+        let count: i64 = self.conn()?.query_row(
+            "SELECT COUNT(*)
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               LEFT JOIN message_cache c ON c.message_id = m.id
+              WHERE f.account_id = ?1
+                AND m.received_at >= ?2
+                AND m.blob_hash IS NULL
+                AND c.message_id IS NULL
+                AND m.server_uid IS NOT NULL
+                AND m.size <= ?3",
+            params![account_id, since, max_size as i64],
+            |row| row.get(0),
+        )?;
+        u32::try_from(count).map_err(|_| Error::Backend("uncached count exceeds u32".into()))
     }
 
     pub fn outbox_count(&self, account_id: &str) -> Result<u32> {
@@ -2945,6 +3042,47 @@ fn address_text(json: &str) -> String {
         .join(" ")
 }
 
+/// FTS5 prefix query for one search token. Quoting keeps arbitrary user input
+/// (operators, punctuation, quotes) from changing the query grammar.
+fn fts_prefix_query(column: Option<&str>, value: &str) -> String {
+    let escaped = value.replace('"', "\"\"");
+    match column {
+        Some(column) => format!("{column}:\"{escaped}\"*"),
+        None => format!("\"{escaped}\"*"),
+    }
+}
+
+/// Keep one message's FTS metadata row current while preserving any indexed
+/// body. Returns false when the metadata was already identical.
+fn refresh_fts_metadata(
+    conn: &Connection,
+    rowid: i64,
+    subject: &str,
+    from_text: &str,
+    to_text: &str,
+) -> Result<bool> {
+    let existing: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT subject, from_text, to_text, body FROM messages_fts WHERE rowid = ?1",
+            params![rowid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    if let Some((old_subject, old_from, old_to, _)) = &existing {
+        if old_subject == subject && old_from == from_text && old_to == to_text {
+            return Ok(false);
+        }
+    }
+    conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])?;
+    let body = existing.map(|(_, _, _, body)| body).unwrap_or_default();
+    conn.execute(
+        "INSERT INTO messages_fts (rowid, subject, from_text, to_text, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![rowid, subject, from_text, to_text, body],
+    )?;
+    Ok(true)
+}
+
 fn received_at_from_date(date: Option<&str>) -> Option<i64> {
     date.and_then(mail_parser::DateTime::parse_rfc822)
         .map(|value| value.to_timestamp())
@@ -2999,6 +3137,19 @@ pub fn assert_store_invariants(conn: &Connection) -> Result<()> {
     if under_indexed > 0 {
         return Err(Error::Backend(format!(
             "{under_indexed} fetched messages are missing from the search index"
+        )));
+    }
+    // Every message carries indexed metadata, so free-text search covers the
+    // whole mailbox instead of only messages whose body has been fetched.
+    let unindexed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages m
+         WHERE NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.rowid)",
+        [],
+        |row| row.get(0),
+    )?;
+    if unindexed > 0 {
+        return Err(Error::Backend(format!(
+            "{unindexed} messages are missing from the search index"
         )));
     }
     Ok(())
@@ -3234,7 +3385,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13, "migration ran");
+        assert_eq!(version, 14, "migration ran");
         assert!(
             dir.path().join("db.sqlite3.bak-v12").exists(),
             "pre-migration backup exists"

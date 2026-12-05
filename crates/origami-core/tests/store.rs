@@ -356,6 +356,115 @@ fn body_indexing_feeds_fts() {
 }
 
 #[test]
+fn search_indexes_metadata_before_the_body_and_keeps_it_after_rename() {
+    let (store, _account, folder) = setup();
+    let mut message = envelope(9, "Quarterly invoice");
+    store
+        .upsert_envelopes(&folder, std::slice::from_ref(&message))
+        .unwrap();
+
+    // Prefix search and field filters use the metadata index immediately.
+    assert_eq!(store.search("invoi", 10).unwrap().len(), 1);
+    assert_eq!(store.search("from:ali", 10).unwrap().len(), 1);
+    assert_eq!(store.search("subject:quarter", 10).unwrap().len(), 1);
+
+    store
+        .set_body(&folder, 9, "hash9", "uniquebodytoken")
+        .unwrap();
+    assert_eq!(store.search("uniquebodytoken", 10).unwrap().len(), 1);
+
+    message.subject = "Renamed digest".to_string();
+    store.upsert_envelope(&folder, &message).unwrap();
+    assert_eq!(store.search("quarterly", 10).unwrap().len(), 0);
+    assert_eq!(store.search("renamed", 10).unwrap().len(), 1);
+    // A metadata update must preserve the indexed body.
+    assert_eq!(store.search("uniquebodytoken", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn migration_backfills_metadata_search_for_existing_messages() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db.sqlite3");
+    {
+        let store = Store::open(&path).unwrap();
+        let account = store
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let folder = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        store
+            .upsert_envelope(&folder, &envelope(1, "legacy invoice"))
+            .unwrap();
+        store
+            .upsert_envelope(&folder, &envelope(2, "legacy digest"))
+            .unwrap();
+    }
+    {
+        // Simulate a v13 database: messages exist, but the metadata index does
+        // not. The v14 migration must backfill it on the next open.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM messages_fts", []).unwrap();
+        conn.pragma_update(None, "user_version", 13_i64).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.search("legacy", 10).unwrap().len(), 2);
+    assert_eq!(store.search("subject:invoice", 10).unwrap().len(), 1);
+    assert_eq!(store.search("from:alic", 10).unwrap().len(), 2);
+}
+
+#[test]
+fn uncached_display_count_tracks_display_cache_gaps() {
+    let (store, account, folder) = setup();
+    let mut huge = envelope(4, "huge");
+    huge.size = origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE + 1;
+    store
+        .upsert_envelopes(
+            &folder,
+            &[
+                envelope(1, "one"),
+                envelope(2, "two"),
+                envelope(3, "three"),
+                huge,
+            ],
+        )
+        .unwrap();
+    // The oversized message is never fetched, so it must not keep the
+    // offline-cache worker polling.
+    assert_eq!(
+        store
+            .uncached_display_count(&account, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .unwrap(),
+        3
+    );
+
+    store
+        .set_parsed_message(
+            &folder,
+            1,
+            &ParsedMessage {
+                text: Some("cached".to_string()),
+                ..ParsedMessage::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .uncached_display_count(&account, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .unwrap(),
+        2
+    );
+
+    store.set_body(&folder, 2, "hash2", "body two").unwrap();
+    assert_eq!(
+        store
+            .uncached_display_count(&account, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn parsed_message_cache_roundtrips() {
     let (store, _account, folder) = setup();
     store

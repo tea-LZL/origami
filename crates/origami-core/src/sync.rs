@@ -96,7 +96,7 @@ type BodyLockMap = Mutex<HashMap<(String, u32), Arc<tokio::sync::Mutex<()>>>>;
 
 const PREFETCH_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PREFETCH_MAX_MESSAGES: u32 = 500;
-const PREFETCH_MAX_MESSAGE_SIZE: u32 = 8 * 1024 * 1024;
+pub const PREFETCH_MAX_MESSAGE_SIZE: u32 = 8 * 1024 * 1024;
 /// UIDs per batched display FETCH. One BODYSTRUCTURE/HEADER FETCH covers the
 /// whole chunk, then one section FETCH per distinct display-path signature
 /// (usually one, so two commands for a homogeneous chunk). Thunderbird's
@@ -476,6 +476,44 @@ impl SyncEngine {
             )?,
         );
 
+        Ok(self
+            .fetch_display_candidates(&backend, account_config_id, candidates)
+            .await)
+    }
+
+    /// Progressively cache display data for the whole account, newest first.
+    /// The UI drives this in batches when offline caching is enabled; the
+    /// caller owns the display-cache trimming policy.
+    pub async fn prefetch_history(
+        &self,
+        backend: &ImapBackend,
+        account_config_id: &str,
+        config: &AccountConfig,
+        limit: u32,
+    ) -> Result<u32> {
+        let account_db_id = match self.store.account_db_id(account_config_id)? {
+            Some(id) => id,
+            None => self
+                .store
+                .upsert_account(account_config_id, &config.name, &config.email)?,
+        };
+        let candidates = group_prefetch_candidates(
+            &account_db_id,
+            self.store
+                .recent_uncached_messages(&account_db_id, 0, limit, None)?,
+        );
+        Ok(self
+            .fetch_display_candidates(backend, account_config_id, candidates)
+            .await)
+    }
+
+    /// Fetch and cache display data for the given logical messages.
+    async fn fetch_display_candidates(
+        &self,
+        backend: &ImapBackend,
+        account_config_id: &str,
+        candidates: Vec<PrefetchCandidate>,
+    ) -> u32 {
         let mut by_mailbox: BTreeMap<String, Vec<PrefetchCandidate>> = BTreeMap::new();
         for candidate in candidates {
             if candidate.envelope.size > PREFETCH_MAX_MESSAGE_SIZE
@@ -551,9 +589,7 @@ impl SyncEngine {
                 }
             }
         }
-        // Keep the display cache bounded after warming a batch.
-        self.store.evict_display_cache(2000, 30)?;
-        Ok(cached)
+        cached
     }
 
     /// Cache one prefetched display payload for every retained physical source.

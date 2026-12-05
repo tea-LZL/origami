@@ -1893,6 +1893,73 @@ pub async fn prefetch_selected_folder(
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineCacheBatchDto {
+    cached: u32,
+    remaining: u32,
+    failed: bool,
+}
+
+/// Cache one batch of display data for every account that still has gaps.
+/// The UI drives this while the offline-cache preference is on; counts are
+/// checked before connecting, so an idle call is a few indexed queries.
+#[tauri::command]
+pub async fn prefetch_history(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> CmdResult<OfflineCacheBatchDto> {
+    let config = state.read_config();
+    let limit = limit.unwrap_or(250).clamp(1, 1_000);
+    let mut cached = 0u32;
+    let mut remaining = 0u32;
+    let mut failed = false;
+    for (id, account) in &config.accounts {
+        if account.imap.is_none() {
+            continue;
+        }
+        let Some(db_id) = state.store.account_db_id(id).map_err(err)? else {
+            continue;
+        };
+        let left = state
+            .store
+            .uncached_display_count(&db_id, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .map_err(err)?;
+        if left == 0 {
+            continue;
+        }
+        let backend = match state.backend(id).await {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::debug!(account = %id, %error, "offline cache batch skipped");
+                failed = true;
+                remaining += left;
+                continue;
+            }
+        };
+        cached += state
+            .engine
+            .prefetch_history(&backend, id, account, limit)
+            .await
+            .map_err(err)?;
+        remaining += state
+            .store
+            .uncached_display_count(&db_id, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .map_err(err)?;
+    }
+    Ok(OfflineCacheBatchDto {
+        cached,
+        remaining,
+        failed,
+    })
+}
+
+/// Trim the display cache back to its bounded default (offline cache off).
+#[tauri::command]
+pub fn trim_display_cache(state: State<'_, AppState>) -> CmdResult<u32> {
+    state.store.evict_display_cache(2_000, 30).map_err(err)
+}
+
 #[tauri::command]
 pub fn search(
     state: State<'_, AppState>,

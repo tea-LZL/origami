@@ -157,6 +157,8 @@ export interface State {
   fontScale: number;
   /** Seconds to hold a send so it can be undone (0 disables). */
   sendDelay: number;
+  /** Progressively cache display bodies for the whole mailbox. */
+  offlineCache: boolean;
   syncing: boolean;
   lastError: string | null;
   lastNotice: string | null;
@@ -213,6 +215,7 @@ const initial: State = {
   messageZoom: 100,
   fontScale: 100,
   sendDelay: 5,
+  offlineCache: false,
   syncing: false,
   lastError: null,
   lastNotice: null,
@@ -400,6 +403,7 @@ function loadPreferences() {
       messageZoom: bounded(saved.messageZoom, 100, 50, 300),
       fontScale: bounded(saved.fontScale, 100, FONT_SCALE_MIN, FONT_SCALE_MAX),
       sendDelay: clampSendDelay(saved.sendDelay),
+      offlineCache: typeof saved.offlineCache === "boolean" ? saved.offlineCache : false,
     });
   } catch {
     // Invalid preferences fall back to defaults.
@@ -421,11 +425,12 @@ function savePreferences() {
     messageZoom: app.value.messageZoom,
     fontScale: app.value.fontScale,
     sendDelay: app.value.sendDelay,
+    offlineCache: app.value.offlineCache,
   }));
 }
 
 export function setPreferences(
-  preferences: Partial<Pick<State, "theme" | "density" | "motion" | "markReadDelay" | "messageZoom" | "fontScale" | "sendDelay">>,
+  preferences: Partial<Pick<State, "theme" | "density" | "motion" | "markReadDelay" | "messageZoom" | "fontScale" | "sendDelay" | "offlineCache">>,
 ) {
   const patchable = { ...preferences } as typeof preferences;
   if ("markReadDelay" in patchable) patchable.markReadDelay = clampMarkReadDelay(patchable.markReadDelay);
@@ -445,6 +450,58 @@ export function setPreferences(
   }
   patch(patchable);
   savePreferences();
+  if ("offlineCache" in patchable) {
+    if (app.value.offlineCache) {
+      startOfflineCache();
+    } else {
+      stopOfflineCache();
+      api.trimDisplayCache().catch(() => {});
+    }
+  }
+}
+
+const OFFLINE_CACHE_BATCH = 250;
+let offlineCacheTimer: ReturnType<typeof setTimeout> | null = null;
+let offlineCacheBusy = false;
+
+/** Stop the progressive offline-cache loop (preference off or app teardown). */
+export function stopOfflineCache() {
+  if (offlineCacheTimer !== null) {
+    clearTimeout(offlineCacheTimer);
+    offlineCacheTimer = null;
+  }
+}
+
+/** Start caching display bodies for the whole mailbox, newest first. */
+export function startOfflineCache() {
+  stopOfflineCache();
+  if (!app.value.offlineCache) return;
+  scheduleOfflineCache(3_000);
+}
+
+function scheduleOfflineCache(delay: number) {
+  if (offlineCacheTimer !== null) clearTimeout(offlineCacheTimer);
+  offlineCacheTimer = setTimeout(() => {
+    offlineCacheTimer = null;
+    void runOfflineCacheBatch();
+  }, delay);
+}
+
+async function runOfflineCacheBatch() {
+  if (!app.value.ready || !app.value.offlineCache || offlineCacheBusy) return;
+  offlineCacheBusy = true;
+  let delay = 5_000;
+  try {
+    const { cached, remaining, failed } = await api.prefetchHistory(OFFLINE_CACHE_BATCH);
+    if (remaining === 0) delay = 5 * 60_000;
+    else if (failed || cached === 0) delay = 60_000;
+    else delay = 2_000;
+  } catch {
+    delay = 60_000;
+  } finally {
+    offlineCacheBusy = false;
+    if (app.value.offlineCache) scheduleOfflineCache(delay);
+  }
 }
 
 export function setLayout(layout: WorkspaceLayout) {
@@ -628,6 +685,11 @@ export async function bootstrap() {
   pollAccountErrors();
   setInterval(pollAccountErrors, 5000);
 
+  // Offline cache: warm history when enabled, otherwise keep the bounded
+  // recent-only cache the app has always had.
+  if (app.value.offlineCache) startOfflineCache();
+  else api.trimDisplayCache().catch(() => {});
+
   await onSyncEvent((event) => {
     const e = event as { type: string; folder?: string; accountId?: string };
     if (e.type === "newEnvelope") {
@@ -673,8 +735,11 @@ export async function bootstrap() {
     ) {
       pollAccountErrors();
     }
-    if (e.type === "accountSynced") refreshFoldersSoon(true);
-    else if (e.type === "error") refreshFoldersSoon();
+    if (e.type === "accountSynced") {
+      refreshFoldersSoon(true);
+      // With offline caching off, keep the bounded recent-only cache.
+      if (!app.value.offlineCache) api.trimDisplayCache().catch(() => {});
+    } else if (e.type === "error") refreshFoldersSoon();
   });
 }
 

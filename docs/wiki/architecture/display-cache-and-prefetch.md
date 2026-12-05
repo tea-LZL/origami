@@ -87,6 +87,11 @@ started lazily from the first `prefetch_display` command (needs a Tokio runtime)
   FETCH per distinct display-path shape (usually one), not `SELECT` + two FETCHes per
   message. A failed chunk falls back to per-UID fetches so one bad message cannot block
   the rest (`crates/origami-core/tests/display_batch_wire.rs`).
+- **Offline history** (`SyncEngine::prefetch_history` + the `prefetch_history` command):
+  when Preferences → Reading → “Keep messages available offline” is on, the UI drives
+  batches of 250 uncached display messages across accounts, newest first, with the same
+  chunk/failure handling. It caches every physical source and does **not** evict; the
+  loop backs off 60 s on failure/no progress and 5 min when caught up. Off by default.
 
 ## UI scheduling
 
@@ -114,7 +119,7 @@ clicks during load are safe no-ops via the composer's null guard.
 | Concern | Bound |
 |---|---|
 | Display LRU | 32 MiB / 300 entries |
-| SQLite display cache | 2,000 rows or 30 days received-age (`evict_display_cache`, run after each warm batch) |
+| SQLite display cache | 2,000 rows or 30 days received-age while offline caching is off (`evict_display_cache`, run at startup and after account sync); unbounded while offline caching is on |
 | Cached-open latency | mean LRU hit < 50 ms — `crates/origami-app/tests/open_latency.rs` (`--ignored`) |
 | 40k-row label-copy page | < 250 ms debug, measured ~8 ms release — `perf_budget` (`--ignored`) |
 | 2k no-Message-ID pages 1–5 | < 250 ms debug each, measured ~16–24 ms release — `perf_budget` (`--ignored`) |

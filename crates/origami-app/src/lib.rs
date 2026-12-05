@@ -380,6 +380,8 @@ pub fn run() {
             commands::sync_now,
             commands::prefetch_display,
             commands::prefetch_selected_folder,
+            commands::prefetch_history,
+            commands::trim_display_cache,
             commands::search,
             commands::search_count,
             commands::thread_envelopes,

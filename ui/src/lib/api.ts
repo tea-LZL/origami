@@ -19,6 +19,12 @@ export interface AccountStatusDto {
   failedOperations: number;
 }
 
+export interface OfflineCacheBatchDto {
+  cached: number;
+  remaining: number;
+  failed: boolean;
+}
+
 export interface DroppedFile {
   name: string;
   mime: string;
@@ -170,6 +176,9 @@ export const api = {
     invoke<Envelope[]>("list_unified_inbox", { page, pageSize, unreadOnly }),
   prefetchSelectedFolder: (folderId: string) =>
     invoke<void>("prefetch_selected_folder", { folderId }),
+  prefetchHistory: (limit?: number) =>
+    invoke<OfflineCacheBatchDto>("prefetch_history", { limit }),
+  trimDisplayCache: () => invoke<number>("trim_display_cache"),
   prefetchDisplay: (
     requests: { folderId: string; serverUid: number; priority: "open" | "predictive" | "viewport" }[],
   ) => invoke<void>("prefetch_display", { requests }),

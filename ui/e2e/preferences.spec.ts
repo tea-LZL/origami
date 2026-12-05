@@ -28,3 +28,21 @@ test("preferences sections switch as tabs and adapt orientation", async ({ page 
   await page.setViewportSize({ width: 520, height: 800 });
   await expect(tablist).toHaveAttribute("aria-orientation", "horizontal");
 });
+
+test("offline cache preference toggles and persists", async ({ page }) => {
+  await installTauri(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Preferences" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Preferences" });
+  await dialog.getByRole("tab", { name: "Reading" }).click();
+  const toggle = dialog.getByRole("checkbox", {
+    name: "Keep messages available offline",
+  });
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+
+  const saved = await page.evaluate(() => localStorage.getItem("origami-preferences"));
+  expect(JSON.parse(saved ?? "{}")).toMatchObject({ offlineCache: true });
+});

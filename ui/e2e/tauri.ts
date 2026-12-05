@@ -96,6 +96,10 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
           return "light";
         case "plugin:window|scale_factor":
           return 1;
+        case "prefetch_history":
+          return { cached: 0, remaining: 0, failed: false };
+        case "trim_display_cache":
+          return 0;
         case "list_saved_searches":
         case "list_keywords":
         case "list_correspondents":

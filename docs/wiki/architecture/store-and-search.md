@@ -51,11 +51,14 @@ order. Commands default `unread_only` to false.
 
 ## Search
 
-A single FTS5 index over subject / from / to / body-plain with the porter tokenizer. The
-index is updated lazily **after the body is fetched** — envelope-first sync means subject and
-participants are searchable before a body is downloaded. The unread-only **search** path
-does not use the store argument: the UI appends an `is:unread` token
-([[ui-state-and-rendering]]).
+A single FTS5 index over subject / from / to / body-plain with the porter tokenizer.
+Subject/from/to are indexed at **envelope upsert** with an empty body; the row is replaced
+with the body once it is fetched, preserving the metadata. Free-text and
+`from:`/`to:`/`subject:` filters compile to quoted FTS5 prefix queries, so search uses the
+index instead of scanning `messages` (`label:`, `account:`, and `folder:` stay on their
+small LIKE paths). The v14 migration backfills metadata for existing mailboxes. The
+unread-only **search** path does not use the store argument: the UI appends an
+`is:unread` token ([[ui-state-and-rendering]]).
 
 ## Bodies
 
