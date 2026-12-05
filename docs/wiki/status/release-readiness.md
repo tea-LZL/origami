@@ -42,7 +42,10 @@ several proof and distribution gates are absent.
   (bulk flag writes batched into one IMAP store; run 44785086593, assets 9.5 MB Arch
   package and 7.7 MB installer), `v0.7.0` 2026-12-02T22:49Z (native drag-drop attachments,
   pooled IMAP sessions, batched display FETCH, immediate Sent refresh; run 46986928158,
-  assets 9.6 MB Arch package and 7.7 MB installer).
+  assets 9.6 MB Arch package and 7.7 MB installer), `v0.8.0` 2026-12-05T00:06Z (outbox
+  point lookups and scoped retry, draft digest and attachment debounce, cached-body probe,
+  read-only status poll, setup wizard polish; run 47450407743, assets 9.6 MB Arch package
+  and 7.7 MB installer).
 - `packaging/arch/PKGBUILD` is tracked and installs the native binary, desktop entry, and
   hicolor icons.
 - The Tauri `deb` target remains, while Arch distribution uses the tracked PKGBUILD.

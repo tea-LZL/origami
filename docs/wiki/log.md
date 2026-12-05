@@ -814,3 +814,12 @@ Bumped `Cargo.toml`, `crates/origami-app/tauri.conf.json`, `ui/package.json`, an
 work, the composer draft digest/attachment debounce, cached-body probe, the read-only
 account-status poll, setup-wizard polish, reduced-motion fixes, and the add-account
 e2e/axe coverage recorded above.
+
+## [2026-12-05] release | Published v0.8.0
+Tag `v0.8.0` published at 2026-12-05T00:06:36Z from run
+[47450407743](https://github.com/tea-LZL/origami/actions/runs/47450407743)
+(`package_arch`, `package_windows`, and `publish` green; `rust`, `ui`, and `ui-e2e`
+reported skipped on the tag ref, as designed). Assets: Arch package
+`origami-0.8.0-8-x86_64.pkg.tar.zst` 9.6 MB (10,040,054 B) and unsigned NSIS installer
+`Origami_0.8.0_x64-setup.exe` 7.7 MB (8,126,860 B), each with sha256. Release URL:
+https://github.com/tea-LZL/origami/releases/tag/v0.8.0
