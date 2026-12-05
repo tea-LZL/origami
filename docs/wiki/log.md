@@ -854,3 +854,17 @@ Minor release for indexed search (schema v14) and the opt-in full-history displa
 The v14 migration backfills subject/from/to for existing mailboxes; measured ~2.0 s on
 38,977 messages (1.3 s once most FTS rows already existed), and `Store::open` writes a
 `db.sqlite3.bak-v13` backup first. Version surfaces and both lockfiles are at 0.9.0.
+
+## [2026-12-05] release | Published v0.9.0
+Tag `v0.9.0` published at 2026-12-05T11:54:30Z from run
+[47515826860](https://github.com/tea-LZL/origami/actions/runs/47515826860); all jobs
+green (`rust`, `ui`, `ui-e2e`, `package_arch`, `package_windows`, `publish`). Assets:
+Arch package `origami-0.9.0-8-x86_64.pkg.tar.zst` 9.6 MB (10,100,984 B) and unsigned
+NSIS installer `Origami_0.9.0_x64-setup.exe` 7.8 MB (8,191,722 B), each with sha256.
+
+First launch migrates the local store to schema v14 (metadata backfill; measured ~2 s on
+38,977 messages) and writes a fresh `db.sqlite3.bak-v13`. The stale accidental 12:10
+backup was moved to `db.sqlite3.bak-v13.stale-20261205-1210` before release so the
+migration cannot restore outdated data. Offline history caching is opt-in
+(Preferences → Reading → “Keep messages available offline”), downloads display text but
+not attachments, and is off by default. The release page carries both notes.
