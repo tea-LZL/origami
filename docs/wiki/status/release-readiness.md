@@ -50,7 +50,9 @@ several proof and distribution gates are absent.
   assets 9.6 MB Arch package and 7.8 MB installer), `v0.9.0` 2026-12-05T11:54Z (indexed
   search and schema v14, opt-in offline history cache; run 47515826860, assets 9.6 MB Arch
   package and 7.8 MB installer), `v0.9.1` 2026-12-05T15:24Z (message row context menu, no
-  schema change; run 47534838657, assets 9.6 MB Arch package and 7.8 MB installer).
+  schema change; run 47534838657, assets 9.6 MB Arch package and 7.8 MB installer),
+  `v0.9.2` 2026-12-05T19:52Z (local auto-filing rules, stable tag/folder ordering, schema
+  v15; run 47561188302, assets 9.7 MB Arch package and 7.9 MB installer).
 - `packaging/arch/PKGBUILD` is tracked and installs the native binary, desktop entry, and
   hicolor icons.
 - The Tauri `deb` target remains, while Arch distribution uses the tracked PKGBUILD.

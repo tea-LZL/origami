@@ -924,3 +924,15 @@ Validated on a snapshot of the live 2.4 GiB database (38,975 messages, 38,975 FT
 `quick_check` ok): first open 11.2 s including the backup, second 0.05 s. Version
 surfaces are 0.9.2. The tag publishes the Arch package and unsigned Windows installer;
 the Arch package is installed locally after publish.
+
+## [2026-12-05] release | Published v0.9.2
+Tag `v0.9.2` published at 2026-12-05T19:52:21Z from run
+[47561188302](https://github.com/tea-LZL/origami/actions/runs/47561188302); every job
+green (`rust`, `ui`, `ui-e2e`, `package_arch`, `package_windows`, `publish`). Assets:
+Arch package `origami-0.9.2-8-x86_64.pkg.tar.zst` 9.7 MB (10,156,749 B) and unsigned
+NSIS installer `Origami_0.9.2_x64-setup.exe` 7.9 MB (8,245,839 B), each with sha256.
+
+Installed `origami 0.9.2-8`. First launch migrated the live database from v14 to v15
+after writing `db.sqlite3.bak-v14` (2.4 GiB); message and FTS counts stayed at 38,975 and
+`quick_check` is `ok`. Preferences shows 0.9.2 and the Rules tab; the tag catalog is now
+empty because every keyword on this account was a server protocol marker.
