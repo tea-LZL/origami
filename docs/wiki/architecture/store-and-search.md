@@ -72,9 +72,10 @@ traverse outside the blob root.
 
 Normalized parsed data (display MIME or full-body) lives in `message_cache` keyed by
 message id, alongside `cached_at` — a **pure cache** separate from `messages` and blobs.
-`evict_display_cache(max_rows, max_age_days)` bounds it (2,000 rows / 30 days, run after
-warm batches), ordering by `COALESCE(received_at, cached_at)` and keeping the newest rows;
-deleting cache rows never touches blobs, FTS, or envelopes. The in-memory LRU in front of
+`evict_display_cache(max_rows, max_age_days)` bounds it (2,000 rows / 30 days, run by the
+app at startup and after account sync only while offline caching is off), ordering by
+`COALESCE(received_at, cached_at)` and keeping the newest rows; deleting cache rows never
+touches blobs, FTS, or envelopes. The in-memory LRU in front of
 it is described in [[display-cache-and-prefetch]].
 
 ## Write integrity
