@@ -823,3 +823,10 @@ reported skipped on the tag ref, as designed). Assets: Arch package
 `origami-0.8.0-8-x86_64.pkg.tar.zst` 9.6 MB (10,040,054 B) and unsigned NSIS installer
 `Origami_0.8.0_x64-setup.exe` 7.7 MB (8,126,860 B), each with sha256. Release URL:
 https://github.com/tea-LZL/origami/releases/tag/v0.8.0
+
+## [2026-12-05] release | Prepare v0.8.1
+Patch release for the release-gate and dependency work: `rust`/`ui`/`ui-e2e` now run
+on master and tag pushes and gate `publish`; `dompurify` 3.5.1; `rusqlite` 0.43 with
+bundled SQLite 3.54.1 (MSRV 1.89); refreshed `cookie`, `quinn`, `url`, and yanked
+crates; the `chrono` unmaintained exception is documented in `deny.toml`. Version
+surfaces and both lockfiles are at 0.8.1.
