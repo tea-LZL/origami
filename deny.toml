@@ -6,6 +6,12 @@
 [advisories]
 yanked = "deny"
 unmaintained = "workspace"
+ignore = [
+  # chrono is unmaintained (RUSTSEC-2026-0543) and reaches us through the
+  # pinned io-imap/imap-codec git revision. No known vulnerability; drop this
+  # ignore when upstream moves off chrono.
+  "RUSTSEC-2026-0543",
+]
 
 [licenses]
 allow = [

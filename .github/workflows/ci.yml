@@ -27,7 +27,6 @@ env:
 jobs:
   rust:
     name: rust
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     container: archlinux:latest
     defaults:
@@ -74,7 +73,6 @@ jobs:
 
   ui:
     name: ui
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     container: archlinux:latest
     defaults:
@@ -115,7 +113,6 @@ jobs:
 
   ui-e2e:
     name: ui-e2e
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     container: archlinux:latest
     defaults:
@@ -355,6 +352,9 @@ jobs:
     name: publish
     runs-on: ubuntu-latest
     needs:
+      - rust
+      - ui
+      - ui-e2e
       - package_arch
       - package_windows
     if: github.ref_type == 'tag'

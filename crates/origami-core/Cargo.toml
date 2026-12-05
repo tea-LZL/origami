@@ -13,7 +13,7 @@ mail-parser = "0.11"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rfc2047-decoder = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 secrecy = "0.10"
 serde.workspace = true
 serde_json.workspace = true

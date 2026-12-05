@@ -125,6 +125,17 @@ export function sanitizeMessageHtml(
     ...sanitizationOptions,
     RETURN_DOM: true,
   });
+  if (!fragment) {
+    // DOMPurify returns null only when the input cannot be parsed; render an
+    // empty, fully sandboxed document instead of touching a null node.
+    return {
+      html: "",
+      srcdoc: emailDocument("", new Set(["data:", "cid:"])),
+      blockedResources: 0,
+      blockedHosts: [],
+      blockedOrigins: [],
+    };
+  }
   const document = window.document.implementation.createHTMLDocument("");
   const container = document.createElement("div");
   container.appendChild(fragment);
