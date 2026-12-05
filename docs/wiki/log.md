@@ -876,3 +876,8 @@ row is the target and an unrelated selection is cleared. The menu uses `role="me
 focus/arrow/Escape handling and a viewport clamp. Hover/active rows now use `--fg` for
 `.date`/`.subject`, fixing a 4.13:1 axe failure exposed by the menu's row hover. Covered by
 component, ThreadList, Playwright, and axe tests.
+
+## [2026-12-05] release | Prepare v0.9.1
+Patch release for the message-row context menu and its AA contrast fix. No schema change:
+the database stays at v14, so there is no migration or new backup on first launch. Version
+surfaces and both lockfiles are at 0.9.1.
