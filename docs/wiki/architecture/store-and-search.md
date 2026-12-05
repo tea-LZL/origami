@@ -2,7 +2,7 @@
 title: Store and search
 type: architecture
 status: current
-updated: 2026-10-22
+updated: 2026-12-05
 sources:
   - docs/PLAN.md
   - crates/origami-core/src/store.rs
@@ -56,9 +56,11 @@ Subject/from/to are indexed at **envelope upsert** with an empty body; the row i
 with the body once it is fetched, preserving the metadata. Free-text and
 `from:`/`to:`/`subject:` filters compile to quoted FTS5 prefix queries, so search uses the
 index instead of scanning `messages` (`label:`, `account:`, and `folder:` stay on their
-small LIKE paths). The v14 migration backfills metadata for existing mailboxes. The
-unread-only **search** path does not use the store argument: the UI appends an
-`is:unread` token ([[ui-state-and-rendering]]).
+small LIKE paths). The v14 migration backfills metadata for existing mailboxes; v15 adds
+the `rules` and `rule_applications` tables and the rule-mode compiler, which uses the
+same field filters but restricts bare tokens to subject/from/to so body-only matches
+cannot fire on new mail ([[rules]]). The unread-only **search** path does not use the store argument: the UI
+appends an `is:unread` token ([[ui-state-and-rendering]]).
 
 ## Bodies
 

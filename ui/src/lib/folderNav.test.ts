@@ -32,6 +32,26 @@ describe("sidebarFolders", () => {
     ]);
   });
 
+  it("sorts user folders by label, case-insensitively and naturally", () => {
+    const folders = [
+      folder({ id: "zeta", name: "zeta", role: "Other" }),
+      folder({ id: "inbox", name: "INBOX", role: "Inbox" }),
+      folder({ id: "beta", name: "beta", role: "Other" }),
+      folder({ id: "ten", name: "Projects 10", role: "Other" }),
+      folder({ id: "two", name: "Projects 2", role: "Other" }),
+      folder({ id: "alpha", name: "Alpha", role: "Other" }),
+    ];
+
+    expect(sidebarFolders(folders).map((item) => item.id)).toEqual([
+      "inbox",
+      "alpha",
+      "beta",
+      "two",
+      "ten",
+      "zeta",
+    ]);
+  });
+
   it("nests user folders and rolls unread into a collapsed parent", () => {
     const folders = [
       folder({ id: "inbox", name: "INBOX", role: "Inbox", unread: 2 }),

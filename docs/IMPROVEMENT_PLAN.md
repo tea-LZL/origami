@@ -93,6 +93,7 @@ This plan turns the current prototype into a dependable daily-driver mail client
 - [ ] Add folder hierarchy rendering and subscription management.
 - [ ] Add manually managed contacts, groups, and import/export.
 - [x] Add learned correspondent completion from local message history.
+- [x] Add ordered local rules that file, label, and flag new mail (Preferences → Rules).
 - [x] Add explicit online/sync/error status and pending Outbox operation indicators.
 - [x] Add a sanitized Outbox operation inspector and retry controls.
 - [ ] Add grouped notifications, click routing, tray, and unread badge.

@@ -2,7 +2,7 @@
 title: Sync engine
 type: architecture
 status: current
-updated: 2026-12-02
+updated: 2026-12-05
 sources:
   - docs/adr/0003-sync-algorithm.md
   - docs/PLAN.md
@@ -51,7 +51,14 @@ converged with the server. The algorithm is CONDSTORE-first and envelope-first
 6. **No CONDSTORE**: detected via `CAPABILITY`; fall back to `UID FETCH 1:* (FLAGS)` polls
    comparing a flags digest.
 
-Per-folder `(UIDVALIDITY, HIGHESTMODSEQ, last_uid)` is stored in `sync_state`.
+Per-folder `(UIDVALIDITY, HIGHESTMODSEQ, last_uid)` is stored in `sync_state`. The
+checkpoint is the **highest UID fetched this pass**, monotonic across passes — not
+`MAX(server_uid)` of the surviving rows. Rules delete a source row when they file the
+newest arrival; deriving `last_uid` from the table would regress the checkpoint, re-fetch
+that UID, and re-fire the rule. A UIDVALIDITY reset is the one case that starts over.
+Filing rules also persist `(rule_id, logical message key)` in `rule_applications`; when
+the queued move lands and the destination sync inserts a fresh row, the rule is skipped
+there, so two overlapping move rules cannot ping-pong a message between folders.
 
 ## Failure isolation and retry policy
 

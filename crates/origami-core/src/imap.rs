@@ -1645,7 +1645,14 @@ fn role_from_name(name: &str) -> MailboxRole {
         "inbox" => MailboxRole::Inbox,
         "sent" | "sent items" | "sent mail" | "[gmail]/sent mail" => MailboxRole::Sent,
         "drafts" | "[gmail]/drafts" => MailboxRole::Drafts,
-        "trash" | "bin" | "deleted" | "deleted items" | "[gmail]/trash" => MailboxRole::Trash,
+        "trash"
+        | "bin"
+        | "deleted"
+        | "deleted items"
+        | "[gmail]/trash"
+        | "[gmail]/bin"
+        | "[google mail]/trash"
+        | "[google mail]/bin" => MailboxRole::Trash,
         "archive" | "all mail" | "[gmail]/all mail" => MailboxRole::Archive,
         "junk" | "spam" | "junk e-mail" | "[gmail]/spam" => MailboxRole::Junk,
         _ => MailboxRole::Other,
@@ -1681,6 +1688,14 @@ mod tests {
         let original = "旅行 & プロジェクト";
         let mailbox: ImapMailbox<'static> = original.to_string().try_into().unwrap();
         assert_eq!(mailbox_name(&mailbox), original);
+    }
+
+    #[test]
+    fn gmail_bin_and_google_mail_map_to_trash() {
+        assert_eq!(role_from_name("[Gmail]/Bin"), MailboxRole::Trash);
+        assert_eq!(role_from_name("[gmail]/TRASH"), MailboxRole::Trash);
+        assert_eq!(role_from_name("[Google Mail]/Bin"), MailboxRole::Trash);
+        assert_eq!(role_from_name("Bin"), MailboxRole::Trash);
     }
 
     #[test]

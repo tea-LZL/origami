@@ -12,12 +12,14 @@ use origami_core::message::{AttachmentMeta, MessageHeaders, MimePart, ParsedMess
 use origami_core::model::{Envelope, Flag, Mailbox, MailboxRole, OutboxEntry, OutboxOp};
 use origami_core::oauth::{OAuthProvider, OAuthTokens};
 use origami_core::provider_hints;
+use origami_core::rules::{Rule, RuleAction};
 use origami_core::MailBackend;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
 
 use crate::display_lru::{display_key, parsed_with_cache};
@@ -195,8 +197,8 @@ fn sent_folder_preference(name: &str) -> u8 {
 fn folder_sort_key(folder: &MailboxDto) -> (u8, String, String) {
     let role_order = match folder.role {
         MailboxRole::Inbox => 0,
-        MailboxRole::Sent => 1,
-        MailboxRole::Drafts => 2,
+        MailboxRole::Drafts => 1,
+        MailboxRole::Sent => 2,
         MailboxRole::Archive => 3,
         MailboxRole::Junk => 4,
         MailboxRole::Trash => 5,
@@ -2027,6 +2029,120 @@ pub fn save_search(
 #[tauri::command]
 pub fn delete_saved_search(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.store.delete_saved_search(&id).map_err(err)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleDraft {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub match_query: String,
+    #[serde(default)]
+    pub actions: Vec<RuleAction>,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub stop: bool,
+}
+
+#[tauri::command]
+pub fn list_rules(state: State<'_, AppState>) -> CmdResult<Vec<Rule>> {
+    state.store.list_rules().map_err(err)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulePreviewDto {
+    pub total: u32,
+    pub rows: Vec<Envelope>,
+}
+
+#[tauri::command]
+pub fn preview_rule(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<u32>,
+) -> CmdResult<RulePreviewDto> {
+    if query.trim().is_empty() {
+        return Ok(RulePreviewDto {
+            total: 0,
+            rows: Vec::new(),
+        });
+    }
+    let (total, rows) = state
+        .store
+        .rule_preview(&query, limit.unwrap_or(20))
+        .map_err(err)?;
+    Ok(RulePreviewDto { total, rows })
+}
+
+#[tauri::command]
+pub fn save_rule(state: State<'_, AppState>, rule: RuleDraft) -> CmdResult<Rule> {
+    let rules = state.store.list_rules().map_err(err)?;
+    let existing = rule
+        .id
+        .as_ref()
+        .and_then(|id| rules.iter().find(|saved| &saved.id == id).cloned());
+    if existing.is_none() && rules.len() >= origami_core::rules::MAX_RULES {
+        return Err(format!(
+            "At most {} rules can be saved.",
+            origami_core::rules::MAX_RULES
+        ));
+    }
+    let now = unix_now();
+    let saved = Rule {
+        id: rule.id.unwrap_or_else(origami_core::rules::new_rule_id),
+        name: rule.name.trim().to_string(),
+        position: existing
+            .as_ref()
+            .map(|saved| saved.position)
+            .unwrap_or(rules.len() as i64),
+        enabled: rule.enabled,
+        stop: rule.stop,
+        match_query: rule.match_query.trim().to_string(),
+        actions: rule.actions,
+        created_at: existing.map(|saved| saved.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    saved.validate().map_err(err)?;
+    state.store.save_rule(&saved).map_err(err)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn delete_rule(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.store.delete_rule(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn reorder_rules(state: State<'_, AppState>, ids: Vec<String>) -> CmdResult<()> {
+    let existing: std::collections::HashSet<String> = state
+        .store
+        .list_rules()
+        .map_err(err)?
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect();
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    if unique.len() != ids.len()
+        || ids.len() != existing.len()
+        || !ids.iter().all(|id| existing.contains(id))
+    {
+        return Err("Rule order must include every saved rule exactly once.".into());
+    }
+    state.store.reorder_rules(&ids).map_err(err)
 }
 
 #[tauri::command]

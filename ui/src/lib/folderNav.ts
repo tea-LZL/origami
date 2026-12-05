@@ -1,6 +1,7 @@
 import type { Mailbox, MailboxRole } from "./types";
 
 const ROLE_ORDER: MailboxRole[] = ["Inbox", "Drafts", "Sent", "Archive", "Junk", "Trash"];
+const FOLDER_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 const HIDDEN_OTHER_NAMES = /^(all mail|important|starred)$/i;
 const GMAIL_NAMESPACE = /^\[(gmail|google mail)\]\//i;
@@ -169,7 +170,7 @@ function userFolderTree(folders: Mailbox[]): FolderNode[] {
     return node;
   }
 
-  const sorted = [...folders].sort((a, b) => a.name.localeCompare(b.name));
+  const sorted = [...folders].sort((a, b) => FOLDER_COLLATOR.compare(a.name, b.name));
   for (const folder of sorted) {
     const segments = folder.name.split(delimiter).filter(Boolean);
     if (segments.length === 0) continue;
@@ -182,7 +183,7 @@ function userFolderTree(folders: Mailbox[]): FolderNode[] {
   }
 
   function sortNodes(nodes: FolderNode[]) {
-    nodes.sort((a, b) => a.label.localeCompare(b.label));
+    nodes.sort((a, b) => FOLDER_COLLATOR.compare(a.label, b.label));
     for (const node of nodes) sortNodes(node.children);
   }
   sortNodes(roots);

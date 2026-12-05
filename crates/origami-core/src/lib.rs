@@ -16,6 +16,7 @@ pub mod prefetch_queue;
 mod private_fs;
 pub mod provider_hints;
 pub mod redact;
+pub mod rules;
 pub mod smtp;
 pub mod store;
 pub mod sync;

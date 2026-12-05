@@ -31,6 +31,7 @@ Status · Sources.
 - [[message-model-and-threading]] — dual message identity, MIME, jwz threading.
 - [[ui-state-and-rendering]] — Svelte state, unread-only list, sidebar tree, themes/palette, prefetch UI, HTML sanitization.
 - [[accounts-and-secrets]] — config, keyring, onboarding wizard, OAuth2 PKCE and token refresh.
+- [[rules]] — ordered local auto-filing rules: rule-mode conditions, actions, arrival evaluation, editor.
 
 ## Decisions
 

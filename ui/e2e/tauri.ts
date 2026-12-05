@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import type { AccountDto, MessageDto } from "../src/lib/api";
+import type { AccountDto, MessageDto, Rule, RulePreview } from "../src/lib/api";
 import type { Envelope, Mailbox } from "../src/lib/types";
 import { account, inbox } from "./fixtures";
 
@@ -16,6 +16,8 @@ export interface Scenario {
   providerHints?: Record<string, unknown>;
   /** Answer for `add_account` when the wizard saves. */
   addedAccount?: AccountDto;
+  rulePreview?: RulePreview;
+  rules?: Rule[];
 }
 
 export interface RecordedCall {
@@ -46,6 +48,8 @@ const defaults = (): Required<Scenario> => ({
     oauthProvider: null,
   },
   addedAccount: account(),
+  rulePreview: { total: 0, rows: [] },
+  rules: [],
 });
 
 /** Install the Tauri bridge before any page script runs and record every
@@ -54,6 +58,7 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
   const data = { ...defaults(), ...scenario };
   await page.addInitScript((seed) => {
     const calls: RecordedCall[] = [];
+    const savedRules = [...seed.rules];
     const callbacks = new Map<number, unknown>();
     window.__TAURI_CALLS__ = calls;
     const invoke = async (cmd: string, args: Record<string, unknown>) => {
@@ -100,6 +105,36 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
           return { cached: 0, remaining: 0, failed: false };
         case "trim_display_cache":
           return 0;
+        case "list_rules":
+          return savedRules;
+        case "save_rule": {
+          const draft = args.rule as Partial<Rule> & { id?: string };
+          const index = savedRules.findIndex((rule) => rule.id === draft.id);
+          const saved: Rule = {
+            id: draft.id ?? `rule-${savedRules.length + 1}`,
+            name: draft.name ?? "",
+            position: index >= 0 ? savedRules[index].position : savedRules.length,
+            enabled: draft.enabled ?? true,
+            stop: draft.stop ?? false,
+            matchQuery: draft.matchQuery ?? "",
+            actions: draft.actions ?? [],
+            createdAt: 0,
+            updatedAt: 0,
+          };
+          if (index >= 0) savedRules[index] = saved;
+          else savedRules.push(saved);
+          return saved;
+        }
+        case "delete_rule":
+          savedRules.splice(savedRules.findIndex((rule) => rule.id === args.id), 1);
+          return null;
+        case "reorder_rules": {
+          const ids = args.ids as string[];
+          savedRules.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+          return null;
+        }
+        case "preview_rule":
+          return seed.rulePreview;
         case "list_saved_searches":
         case "list_keywords":
         case "list_correspondents":

@@ -18,6 +18,7 @@ use crate::model::{
     Address, Correspondent, Envelope, EnvelopeSource, Flag, KeywordCount, Mailbox, MailboxRole,
     OutboxEntry, OutboxOp, SavedSearch, SyncState,
 };
+use crate::rules::{Rule, RuleAction, MAX_RULES};
 use crate::{private_fs, Error, Result};
 
 type LogicalCacheIdentity = (
@@ -118,7 +119,7 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 14;
+const SCHEMA_VERSION: u32 = 15;
 
 /// Whether a previous process left committed WAL frames (unclean shutdown).
 fn wal_is_dirty(path: &Path) -> bool {
@@ -570,6 +571,33 @@ impl Store {
             tx.commit()?;
             conn.pragma_update(None, "user_version", 14)?;
         }
+        if version < 15 {
+            // Ordered local auto-filing rules. Conditions use the search
+            // grammar; actions are the offline-safe filing/flag verbs.
+            conn.execute_batch(
+                r#"CREATE TABLE IF NOT EXISTS rules (
+                     id           TEXT PRIMARY KEY,
+                     name         TEXT NOT NULL,
+                     position     INTEGER NOT NULL,
+                     enabled      INTEGER NOT NULL DEFAULT 1,
+                     stop         INTEGER NOT NULL DEFAULT 0,
+                     match_query  TEXT NOT NULL,
+                     actions_json TEXT NOT NULL,
+                     created_at   INTEGER NOT NULL,
+                     updated_at   INTEGER NOT NULL
+                   );
+                   CREATE INDEX IF NOT EXISTS idx_rules_position ON rules(position);
+                   CREATE TABLE IF NOT EXISTS rule_applications (
+                     rule_id     TEXT NOT NULL,
+                     message_key TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL,
+                     PRIMARY KEY (rule_id, message_key)
+                   );
+                   CREATE INDEX IF NOT EXISTS idx_rule_applications_age
+                     ON rule_applications(applied_at);"#,
+            )?;
+            conn.pragma_update(None, "user_version", 15)?;
+        }
         Ok(())
     }
 
@@ -627,6 +655,13 @@ impl Store {
             )
             .optional()?
         {
+            // Role detection can improve between syncs (e.g. Gmail's
+            // `[Gmail]/Bin` trash). Refresh the stored role so an existing
+            // folder is reclassified instead of staying `other` forever.
+            conn.execute(
+                "UPDATE folders SET role = ?2 WHERE id = ?1 AND role != ?2",
+                params![id, role.as_str()],
+            )?;
             return Ok(id);
         }
         let id = uuid::Uuid::now_v7().to_string();
@@ -2118,9 +2153,10 @@ impl Store {
         self.search_page(query, 1, limit)
     }
 
-    /// Build the shared search WHERE clauses (without pagination) for a query
-    /// string; used by both `search_page` and `search_count`.
-    fn search_where(query: &str) -> (String, Vec<Value>) {
+    /// `Rule` mode differs from user search in one way: a bare token never
+    /// matches body text, because new arrivals have no indexed body yet.
+    /// Field filters (`from:`, `subject:`, `to:`) are identical in both modes.
+    fn search_where_mode(query: &str, mode: SearchMode) -> (String, Vec<Value>) {
         let mut sql = String::new();
         let mut values = Vec::<Value>::new();
         for token in query.split_whitespace() {
@@ -2179,7 +2215,10 @@ impl Store {
                     sql.push_str(
                         " AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
                     );
-                    values.push(Value::Text(fts_prefix_query(None, token)));
+                    values.push(Value::Text(match mode {
+                        SearchMode::Page => fts_prefix_query(None, token),
+                        SearchMode::Rule => fts_prefix_query_metadata(token),
+                    }));
                 }
             }
         }
@@ -2189,8 +2228,12 @@ impl Store {
     /// Count every message the search query matches (same clauses as
     /// `search_page`, no pagination).
     pub fn search_count(&self, query: &str) -> Result<u32> {
+        self.search_count_mode(query, SearchMode::Page)
+    }
+
+    fn search_count_mode(&self, query: &str, mode: SearchMode) -> Result<u32> {
         let conn = self.conn()?;
-        let (clauses, values) = Self::search_where(query);
+        let (clauses, values) = Self::search_where_mode(query, mode);
         let sql = format!(
             "SELECT COUNT(*)
                FROM messages m
@@ -2204,9 +2247,19 @@ impl Store {
 
     /// Search one page of envelope metadata plus indexed bodies.
     pub fn search_page(&self, query: &str, page: u32, page_size: u32) -> Result<Vec<Envelope>> {
+        self.search_page_mode(query, page, page_size, SearchMode::Page)
+    }
+
+    fn search_page_mode(
+        &self,
+        query: &str,
+        page: u32,
+        page_size: u32,
+        mode: SearchMode,
+    ) -> Result<Vec<Envelope>> {
         let conn = self.conn()?;
         let page_size = page_size.max(1);
-        let (clauses, values) = Self::search_where(query);
+        let (clauses, values) = Self::search_where_mode(query, mode);
         let mut sql = format!(
             "SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
                     m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
@@ -2333,7 +2386,7 @@ impl Store {
               WHERE json_each.value IS NOT NULL
                 AND json_each.value != ''
               GROUP BY json_each.value
-              ORDER BY COUNT(*) DESC, json_each.value COLLATE NOCASE",
+              ORDER BY json_each.value COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(KeywordCount {
@@ -2341,7 +2394,277 @@ impl Store {
                 count: row.get::<_, i64>(1)? as u32,
             })
         })?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+        let tags = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(tags
+            .into_iter()
+            .filter(|tag| !is_protocol_keyword(&tag.name))
+            .collect())
+    }
+
+    /// Preview a rule condition with exactly the compiler the arrival
+    /// evaluator uses, so a preview can never count body-only matches that a
+    /// new message cannot have.
+    pub fn rule_preview(&self, query: &str, limit: u32) -> Result<(u32, Vec<Envelope>)> {
+        let total = self.search_count_mode(query, SearchMode::Rule)?;
+        let rows = self.search_page_mode(query, 1, limit.clamp(1, 50), SearchMode::Rule)?;
+        Ok((total, rows))
+    }
+
+    /// Messages from `ids` that match a rule condition. `since` restricts a
+    /// bulk pass to the recent window.
+    pub fn rule_matching_ids(
+        &self,
+        query: &str,
+        ids: &[String],
+        since: Option<i64>,
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (clauses, clauses_values) = Self::search_where_mode(query, SearchMode::Rule);
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let mut sql = format!(
+            "SELECT m.id
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               JOIN accounts a ON a.id = f.account_id
+              WHERE m.id IN ({placeholders})"
+        );
+        let mut values = ids
+            .iter()
+            .map(|id| Value::Text(id.clone()))
+            .collect::<Vec<_>>();
+        if let Some(since) = since {
+            sql.push_str(" AND COALESCE(m.received_at, 0) >= ?");
+            values.push(Value::Integer(since));
+        }
+        sql.push_str(&clauses);
+        values.extend(clauses_values);
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Server UID to local message id for a page that was just upserted.
+    pub fn message_ids_for_uids(
+        &self,
+        folder_id: &str,
+        uids: &[u32],
+    ) -> Result<Vec<(u32, String, i64)>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; uids.len()].join(", ");
+        let sql = format!(
+            "SELECT server_uid, id, COALESCE(received_at, 0)
+               FROM messages
+              WHERE folder_id = ?1 AND server_uid IN ({placeholders})
+              ORDER BY server_uid"
+        );
+        let mut values = vec![Value::Text(folder_id.to_string())];
+        values.extend(uids.iter().map(|uid| Value::Integer(*uid as i64)));
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u32,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Account, server mailbox name, and role for one local folder id.
+    pub fn folder_identity(
+        &self,
+        folder_id: &str,
+    ) -> Result<Option<(String, String, MailboxRole)>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT account_id, name, role FROM folders WHERE id = ?1",
+                params![folder_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?
+                            .parse()
+                            .unwrap_or(MailboxRole::Other),
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    // --------------------------------------------------------------
+    // Rules
+    // --------------------------------------------------------------
+
+    pub fn list_rules(&self) -> Result<Vec<Rule>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, position, enabled, stop, match_query, actions_json,
+                    created_at, updated_at
+               FROM rules
+              ORDER BY position, created_at, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let actions_json: String = row.get(6)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                actions_json,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+        let mut rules = Vec::new();
+        for row in rows {
+            let (
+                id,
+                name,
+                position,
+                enabled,
+                stop,
+                match_query,
+                actions_json,
+                created_at,
+                updated_at,
+            ) = row?;
+            let actions: Vec<RuleAction> = serde_json::from_str(&actions_json)
+                .map_err(|error| Error::Backend(format!("rule actions json: {error}")))?;
+            rules.push(Rule {
+                id,
+                name,
+                position,
+                enabled: enabled != 0,
+                stop: stop != 0,
+                match_query,
+                actions,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(rules)
+    }
+
+    pub fn save_rule(&self, rule: &Rule) -> Result<()> {
+        rule.validate()?;
+        let conn = self.conn()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rules WHERE id = ?1)",
+            params![rule.id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM rules", [], |row| row.get(0))?;
+            if count >= MAX_RULES as i64 {
+                return Err(Error::Config(format!(
+                    "at most {MAX_RULES} rules can be saved"
+                )));
+            }
+        }
+        let actions_json = serde_json::to_string(&rule.actions)
+            .map_err(|error| Error::Backend(format!("rule actions json: {error}")))?;
+        conn.execute(
+            "INSERT INTO rules
+               (id, name, position, enabled, stop, match_query, actions_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               position = excluded.position,
+               enabled = excluded.enabled,
+               stop = excluded.stop,
+               match_query = excluded.match_query,
+               actions_json = excluded.actions_json,
+               updated_at = excluded.updated_at",
+            params![
+                rule.id,
+                rule.name.trim(),
+                rule.position,
+                rule.enabled as i64,
+                rule.stop as i64,
+                rule.match_query.trim(),
+                actions_json,
+                rule.created_at,
+                rule.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM rules WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM rule_applications WHERE rule_id = ?1",
+            params![id],
+        )?;
+        // Keep positions contiguous so later inserts never collide.
+        let ids = {
+            let mut stmt = tx.prepare("SELECT id FROM rules ORDER BY position, created_at, id")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (position, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE rules SET position = ?2 WHERE id = ?1",
+                params![id, position as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reorder_rules(&self, ids: &[String]) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        for (position, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE rules SET position = ?2, updated_at = unixepoch() WHERE id = ?1",
+                params![id, position as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a filing rule already handled this logical message. The
+    /// destination copy inserted after an outbox move must not run the rule a
+    /// second time and start a move loop between overlapping rules.
+    pub fn rule_applied(&self, rule_id: &str, message_key: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rule_applications
+                            WHERE rule_id = ?1 AND message_key = ?2)",
+            params![rule_id, message_key],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn record_rule_application(&self, rule_id: &str, message_key: &str) -> Result<()> {
+        self.conn()?.execute(
+            "INSERT OR IGNORE INTO rule_applications (rule_id, message_key, applied_at)
+             VALUES (?1, ?2, unixepoch())",
+            params![rule_id, message_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_rule_applications(&self, before: i64) -> Result<u32> {
+        let deleted = self.conn()?.execute(
+            "DELETE FROM rule_applications WHERE applied_at < ?1",
+            params![before],
+        )?;
+        Ok(deleted as u32)
     }
 
     /// Frequently seen senders and recipients for compose completion.
@@ -3044,6 +3367,39 @@ fn address_text(json: &str) -> String {
 
 /// FTS5 prefix query for one search token. Quoting keeps arbitrary user input
 /// (operators, punctuation, quotes) from changing the query grammar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Page,
+    Rule,
+}
+
+/// Server-managed IMAP keywords are not user tags. Keep them searchable via
+/// `label:` but out of the tag catalog and rule label picker.
+fn is_protocol_keyword(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.starts_with("$mailflagbit")
+        || matches!(
+            name.as_str(),
+            "junk"
+                | "nonjunk"
+                | "notjunk"
+                | "$junk"
+                | "$notjunk"
+                | "$phishing"
+                | "$forwarded"
+                | "$mdnsent"
+                | "$spam"
+                | "$notspam"
+        )
+}
+
+/// FTS query restricted to envelope metadata; rule mode must not match body
+/// text that does not exist for a newly arrived message.
+fn fts_prefix_query_metadata(value: &str) -> String {
+    let escaped = value.replace('"', "\"\"");
+    format!("(subject:\"{escaped}\"* OR from_text:\"{escaped}\"* OR to_text:\"{escaped}\"*)")
+}
+
 fn fts_prefix_query(column: Option<&str>, value: &str) -> String {
     let escaped = value.replace('"', "\"\"");
     match column {
@@ -3385,7 +3741,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14, "migration ran");
+        assert_eq!(version, SCHEMA_VERSION, "migration ran");
         assert!(
             dir.path().join("db.sqlite3.bak-v12").exists(),
             "pre-migration backup exists"

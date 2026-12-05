@@ -22,6 +22,7 @@ use crate::config::AccountConfig;
 use crate::imap::{ImapBackend, SelectInfo};
 use crate::message::{parse as parse_message, parse_display, DisplayMessage, ParsedMessage};
 use crate::model::{Envelope, EnvelopeSource, Flag, MailboxRole, OutboxOp, SyncState};
+use crate::rules::{Rule, RuleAction, RULE_APPLICATION_RETENTION_SECS, RULE_BACKFILL_WINDOW_SECS};
 use crate::smtp::OrigamiSmtp;
 use crate::store::{PrefetchCandidate, Store};
 use crate::{Error, Result, SmtpSender};
@@ -63,6 +64,12 @@ pub enum SyncEvent {
         error: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
+    RulesApplied {
+        account_id: String,
+        folder: String,
+        applied: u32,
+    },
+    #[serde(rename_all = "camelCase")]
     Error { account_id: String, message: String },
 }
 
@@ -72,6 +79,22 @@ pub struct FolderSyncStats {
     pub added: u32,
     pub changed: u32,
     pub removed: u32,
+}
+
+/// Rows still eligible for a filing rule, paired with their stable logical
+/// message keys used to suppress destination re-application.
+type RuleCandidates = (Vec<(u32, String)>, Vec<String>);
+
+/// Everything one arrival-rule pass needs, bundled so the evaluator stays a
+/// sane number of parameters.
+#[derive(Clone, Copy)]
+struct ArrivalRules<'a> {
+    account_config_id: &'a str,
+    account_db_id: &'a str,
+    folder_db_id: &'a str,
+    mailbox: &'a str,
+    rules: &'a [Rule],
+    since: Option<i64>,
 }
 
 /// What to do with a folder, decided purely from stored vs. selected
@@ -111,6 +134,27 @@ const FULL_SYNC_INTERVAL: Duration = Duration::from_secs(25 * 60);
 /// Background convergence cadence for folders other than INBOX once IDLE wakes
 /// stop running whole-account passes. At most one pass per window.
 const NON_INBOX_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Advance the per-folder UID checkpoint monotonically. `reset` is true after
+/// a UIDVALIDITY change, where old UIDs are meaningless. Rule filing deletes
+/// local rows, so the stored maximum can be lower than what this pass fetched;
+/// the checkpoint must follow fetched UIDs, not surviving rows.
+fn checkpoint_last_uid(stored: Option<SyncState>, fetched_max_uid: u32, reset: bool) -> u32 {
+    if reset {
+        return fetched_max_uid;
+    }
+    stored
+        .map(|state| state.last_uid)
+        .unwrap_or(0)
+        .max(fetched_max_uid)
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 /// Decide the sync action for a folder.
 ///
@@ -350,6 +394,277 @@ impl SyncEngine {
         if let Ok(Some(account_id)) = self.store.account_config_id(account_db_id) {
             self.emit(SyncEvent::OutboxChanged { account_id });
         }
+    }
+
+    /// Apply enabled rules to a batch of newly inserted messages. Rules run in
+    /// position order; non-filing actions are combined into one outbox write
+    /// per message, and filing is applied last. A broken rule never aborts the
+    /// folder sync.
+    fn apply_arrival_rules(&self, arrival: ArrivalRules<'_>, candidates: &[(u32, String)]) -> u32 {
+        let ArrivalRules {
+            account_config_id,
+            account_db_id,
+            folder_db_id,
+            mailbox,
+            rules,
+            since,
+        } = arrival;
+        if candidates.is_empty() || rules.is_empty() {
+            return 0;
+        }
+        let source_role = self
+            .store
+            .folder_identity(folder_db_id)
+            .ok()
+            .flatten()
+            .map(|(_, _, role)| role)
+            .unwrap_or(MailboxRole::Other);
+        let mut remaining: Vec<(u32, String)> = candidates.to_vec();
+        let mut applied = 0u32;
+        for rule in rules.iter().filter(|rule| rule.enabled) {
+            if matches!(
+                source_role,
+                MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts | MailboxRole::Sent
+            ) && !rule.names_folder()
+            {
+                continue;
+            }
+            let ids: Vec<String> = remaining.iter().map(|(_, id)| id.clone()).collect();
+            let matched: HashSet<String> =
+                match self.store.rule_matching_ids(&rule.match_query, &ids, since) {
+                    Ok(matched) => matched.into_iter().collect(),
+                    Err(error) => {
+                        tracing::warn!(rule = %rule.id, %error, "rule condition failed");
+                        self.emit(SyncEvent::Error {
+                            account_id: account_config_id.to_string(),
+                            message: format!("Rule `{}` skipped: {error}", rule.name),
+                        });
+                        continue;
+                    }
+                };
+            if matched.is_empty() {
+                continue;
+            }
+            let matched_rows: Vec<(u32, String)> = remaining
+                .iter()
+                .filter(|(_, id)| matched.contains(id))
+                .cloned()
+                .collect();
+            // A filing rule records the logical message it handled. When the
+            // queued move lands, the destination sync inserts a fresh local
+            // row; without this guard two overlapping move rules would ping
+            // the message between folders forever.
+            let filing = rule.actions.iter().any(RuleAction::is_move_like);
+            let (actionable, application_keys) = if filing {
+                let filtered: Result<RuleCandidates> = (|| {
+                    let mut rows = Vec::new();
+                    let mut keys = Vec::new();
+                    for (uid, id) in &matched_rows {
+                        let Some(envelope) = self.store.get_envelope(folder_db_id, *uid)? else {
+                            continue;
+                        };
+                        let key = envelope.logical_id(account_config_id);
+                        if self.store.rule_applied(&rule.id, &key)? {
+                            continue;
+                        }
+                        rows.push((*uid, id.clone()));
+                        keys.push(key);
+                    }
+                    Ok((rows, keys))
+                })();
+                match filtered {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tracing::warn!(rule = %rule.id, %error, "rule application check failed");
+                        self.emit(SyncEvent::Error {
+                            account_id: account_config_id.to_string(),
+                            message: format!("Rule `{}` skipped: {error}", rule.name),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                (matched_rows.clone(), Vec::new())
+            };
+            if actionable.is_empty() {
+                if rule.stop {
+                    remaining.retain(|(_, id)| !matched.contains(id));
+                }
+                continue;
+            }
+            match self.apply_rule_actions(account_db_id, folder_db_id, mailbox, rule, &actionable) {
+                Ok(filed) => {
+                    applied = applied.saturating_add(actionable.len() as u32);
+                    if filing && filed {
+                        for key in &application_keys {
+                            if let Err(error) = self.store.record_rule_application(&rule.id, key) {
+                                tracing::warn!(rule = %rule.id, %error, "rule application record failed");
+                                self.emit(SyncEvent::Error {
+                                    account_id: account_config_id.to_string(),
+                                    message: format!(
+                                        "Rule `{}` filed mail but could not record it: {error}",
+                                        rule.name
+                                    ),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    // Filing removes the source rows; `stop` hides matches
+                    // from later rules.
+                    if rule.stop || filed {
+                        remaining.retain(|(_, id)| !matched.contains(id));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(rule = %rule.id, %error, "rule actions failed");
+                    self.emit(SyncEvent::Error {
+                        account_id: account_config_id.to_string(),
+                        message: format!("Rule `{}` could not be applied: {error}", rule.name),
+                    });
+                }
+            }
+        }
+        if applied > 0 {
+            self.emit(SyncEvent::RulesApplied {
+                account_id: account_config_id.to_string(),
+                folder: folder_db_id.to_string(),
+                applied,
+            });
+        }
+        applied
+    }
+
+    /// Apply one rule's actions. Flags/labels are written once per message,
+    /// then filing groups one outbox move per destination. Returns whether the
+    /// messages were filed (and their source rows removed).
+    fn apply_rule_actions(
+        &self,
+        account_db_id: &str,
+        folder_db_id: &str,
+        mailbox: &str,
+        rule: &Rule,
+        rows: &[(u32, String)],
+    ) -> Result<bool> {
+        let mut flags_changed = false;
+        for (uid, _) in rows {
+            let Some(envelope) = self.store.get_envelope(folder_db_id, *uid)? else {
+                continue;
+            };
+            let mut flags = envelope.flags.clone();
+            let mut keywords = envelope.keywords.clone();
+            let mut changed = false;
+            for action in rule
+                .ordered_actions()
+                .into_iter()
+                .filter(|action| !action.is_move_like())
+            {
+                match action {
+                    RuleAction::MarkRead => {
+                        if !flags.contains(&Flag::Seen) {
+                            flags.push(Flag::Seen);
+                            changed = true;
+                        }
+                    }
+                    RuleAction::MarkUnread => {
+                        let before = flags.len();
+                        flags.retain(|flag| *flag != Flag::Seen);
+                        changed |= flags.len() != before;
+                    }
+                    RuleAction::Flag => {
+                        if !flags.contains(&Flag::Flagged) {
+                            flags.push(Flag::Flagged);
+                            changed = true;
+                        }
+                    }
+                    RuleAction::Unflag => {
+                        let before = flags.len();
+                        flags.retain(|flag| *flag != Flag::Flagged);
+                        changed |= flags.len() != before;
+                    }
+                    RuleAction::AddLabels { labels } => {
+                        for label in labels {
+                            let label = label.trim();
+                            if label.is_empty() || label.starts_with('\\') {
+                                continue;
+                            }
+                            if !keywords.iter().any(|item| item.eq_ignore_ascii_case(label)) {
+                                keywords.push(label.to_string());
+                                changed = true;
+                            }
+                        }
+                    }
+                    RuleAction::RemoveLabels { labels } => {
+                        let before = keywords.len();
+                        keywords.retain(|item| {
+                            !labels
+                                .iter()
+                                .any(|label| label.trim().eq_ignore_ascii_case(item))
+                        });
+                        changed |= keywords.len() != before;
+                    }
+                    RuleAction::Move { .. } | RuleAction::Junk => {}
+                }
+            }
+            if changed {
+                self.store.update_flags_with_outbox(
+                    account_db_id,
+                    folder_db_id,
+                    mailbox,
+                    *uid,
+                    &flags,
+                    Some(&keywords),
+                )?;
+                flags_changed = true;
+            }
+        }
+        if flags_changed {
+            self.emit_outbox_changed(account_db_id);
+        }
+
+        let mut filed = false;
+        for action in rule.actions.iter().filter(|action| action.is_move_like()) {
+            let target_id = match action {
+                RuleAction::Move { folder } => Some(folder.clone()),
+                RuleAction::Junk => self
+                    .store
+                    .list_folders(account_db_id)?
+                    .into_iter()
+                    .find(|folder| folder.role == MailboxRole::Junk)
+                    .map(|folder| folder.id),
+                _ => None,
+            };
+            let Some(target_id) = target_id else {
+                continue;
+            };
+            if target_id == folder_db_id {
+                continue;
+            }
+            let Some((target_account, target_name, _)) = self.store.folder_identity(&target_id)?
+            else {
+                continue;
+            };
+            if target_account != account_db_id {
+                continue;
+            }
+            let uids: Vec<u32> = rows
+                .iter()
+                .filter_map(|(uid, _)| {
+                    self.store
+                        .get_envelope(folder_db_id, *uid)
+                        .ok()
+                        .flatten()
+                        .map(|_| *uid)
+                })
+                .collect();
+            if uids.is_empty() {
+                continue;
+            }
+            self.queue_move_messages(account_db_id, mailbox, &target_name, &uids)?;
+            self.store.delete_messages_by_uids(folder_db_id, &uids)?;
+            filed = true;
+        }
+        Ok(filed)
     }
 
     fn send_lock(&self, account_db_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -619,6 +934,12 @@ impl SyncEngine {
         let account_db_id =
             self.store
                 .upsert_account(account_config_id, &config.name, &config.email)?;
+        if let Err(error) = self
+            .store
+            .prune_rule_applications(now_unix() - RULE_APPLICATION_RETENTION_SECS)
+        {
+            tracing::warn!(%error, "cannot prune rule application records");
+        }
 
         let list_started = std::time::Instant::now();
         let mut mailboxes = with_network_timeout(backend.list_mailboxes()).await?;
@@ -735,6 +1056,12 @@ impl SyncEngine {
         let account_db_id =
             self.store
                 .upsert_account(account_config_id, &config.name, &config.email)?;
+        if let Err(error) = self
+            .store
+            .prune_rule_applications(now_unix() - RULE_APPLICATION_RETENTION_SECS)
+        {
+            tracing::warn!(%error, "cannot prune rule application records");
+        }
 
         let mut mailboxes = with_network_timeout(backend.list_mailboxes()).await?;
         mailboxes.retain(|mailbox| !is_inbox(mailbox));
@@ -814,6 +1141,16 @@ impl SyncEngine {
         let select_ms = folder_started.elapsed().as_millis() as u64;
         let stored = self.store.sync_state(folder_db_id)?;
         let action = plan_sync(stored, selected.uid_validity, selected.exists, condstore);
+        let reset_checkpoint = action == SyncAction::FullResync;
+        let mut fetched_max_uid = 0u32;
+        let account_db_id = self
+            .store
+            .account_db_id(account_id)?
+            .ok_or_else(|| Error::Backend(format!("account `{account_id}` not found")))?;
+        let rules = self.store.list_rules().unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot load rules; syncing without them");
+            Vec::new()
+        });
 
         let mut search_ms = 0u64;
         let mut fetch_ms = 0u64;
@@ -825,15 +1162,33 @@ impl SyncEngine {
 
             SyncAction::FullResync => {
                 stats.removed = self.store.clear_folder_messages(folder_db_id)? as u32;
-                stats.added = self
-                    .initial_sync(backend, folder_db_id, mailbox_name)
+                let (added, max_uid) = self
+                    .initial_sync(
+                        backend,
+                        account_id,
+                        &account_db_id,
+                        folder_db_id,
+                        mailbox_name,
+                        &rules,
+                    )
                     .await?;
+                stats.added = added;
+                fetched_max_uid = fetched_max_uid.max(max_uid);
             }
 
             SyncAction::InitialSync => {
-                stats.added = self
-                    .initial_sync(backend, folder_db_id, mailbox_name)
+                let (added, max_uid) = self
+                    .initial_sync(
+                        backend,
+                        account_id,
+                        &account_db_id,
+                        folder_db_id,
+                        mailbox_name,
+                        &rules,
+                    )
                     .await?;
+                stats.added = added;
+                fetched_max_uid = fetched_max_uid.max(max_uid);
             }
 
             SyncAction::Delta {
@@ -853,13 +1208,39 @@ impl SyncEngine {
                     )
                     .await?;
                     fetch_ms = fetch_started.elapsed().as_millis() as u64;
+                    let mut inserted_messages: Vec<(u32, String)> = Vec::new();
                     for envelope in envelopes {
                         let server_uid = envelope.server_uid;
-                        let (_, inserted) = self.store.upsert_envelope(folder_db_id, &envelope)?;
+                        if let Some(uid) = server_uid {
+                            fetched_max_uid = fetched_max_uid.max(uid);
+                        }
+                        let (message_id, inserted) =
+                            self.store.upsert_envelope(folder_db_id, &envelope)?;
                         if inserted {
-                            let Some(uid) = server_uid else { continue };
+                            if let Some(uid) = server_uid {
+                                inserted_messages.push((uid, message_id));
+                            }
+                            stats.added += 1;
+                        }
+                    }
+                    // Rules run before the row is handed to the UI so a
+                    // mark-read or label action is already visible and a filing
+                    // action suppresses the notification.
+                    if !inserted_messages.is_empty() {
+                        self.apply_arrival_rules(
+                            ArrivalRules {
+                                account_config_id: account_id,
+                                account_db_id: &account_db_id,
+                                folder_db_id,
+                                mailbox: mailbox_name,
+                                rules: &rules,
+                                since: None,
+                            },
+                            &inserted_messages,
+                        );
+                        for (uid, _) in &inserted_messages {
                             let Some(pushed) =
-                                Self::pushed_envelope(&self.store, folder_db_id, uid)
+                                Self::pushed_envelope(&self.store, folder_db_id, *uid)
                             else {
                                 continue;
                             };
@@ -867,7 +1248,7 @@ impl SyncEngine {
                                 target: "origami::timing",
                                 account = %account_id,
                                 folder = %mailbox_name,
-                                uid,
+                                uid = *uid,
                                 phase = "new_envelope",
                                 "timing"
                             );
@@ -876,7 +1257,6 @@ impl SyncEngine {
                                 folder: folder_db_id.to_string(),
                                 envelope: Box::new(pushed),
                             });
-                            stats.added += 1;
                         }
                     }
                 }
@@ -921,9 +1301,11 @@ impl SyncEngine {
             }
         }
 
-        // Checkpoint (ADR-0003 §2): keep UIDVALIDITY/modseq from SELECT,
-        // last_uid from what we actually stored (robust against holes).
-        let last_uid = self.store.max_server_uid(folder_db_id)?;
+        // Checkpoint (ADR-0003 §2): keep UIDVALIDITY/modseq from SELECT.
+        // last_uid is the highest UID we fetched, never `max_server_uid`:
+        // rules delete the source row when they file the newest arrival, and a
+        // regressed checkpoint would re-fetch and re-apply it.
+        let last_uid = checkpoint_last_uid(stored, fetched_max_uid, reset_checkpoint);
         self.store.set_sync_state(
             folder_db_id,
             &SyncState {
@@ -963,11 +1345,15 @@ impl SyncEngine {
     async fn initial_sync(
         &self,
         backend: &ImapBackend,
+        account_config_id: &str,
+        account_db_id: &str,
         folder_db_id: &str,
         mailbox: &str,
-    ) -> Result<u32> {
+        rules: &[Rule],
+    ) -> Result<(u32, u32)> {
         const PAGE_SIZE: u32 = 200;
         let mut added = 0u32;
+        let mut max_uid = 0u32;
         let mut page = 1u32;
         loop {
             let envelopes =
@@ -976,14 +1362,46 @@ impl SyncEngine {
                 break;
             }
             let count = envelopes.len() as u32;
+            if let Some(uid) = envelopes
+                .iter()
+                .filter_map(|envelope| envelope.server_uid)
+                .max()
+            {
+                max_uid = max_uid.max(uid);
+            }
             self.store.upsert_envelopes(folder_db_id, &envelopes)?;
+            // A first sync or a UIDVALIDITY resync pages whole mailboxes.
+            // Rules only touch the recent window so connecting an old archive
+            // cannot silently reorganise it.
+            let uids: Vec<u32> = envelopes
+                .iter()
+                .filter_map(|envelope| envelope.server_uid)
+                .collect();
+            let candidates: Vec<(u32, String)> = self
+                .store
+                .message_ids_for_uids(folder_db_id, &uids)?
+                .into_iter()
+                .map(|(uid, id, _)| (uid, id))
+                .collect();
+            let since = now_unix() - RULE_BACKFILL_WINDOW_SECS;
+            self.apply_arrival_rules(
+                ArrivalRules {
+                    account_config_id,
+                    account_db_id,
+                    folder_db_id,
+                    mailbox,
+                    rules,
+                    since: Some(since),
+                },
+                &candidates,
+            );
             added += count;
             if count < PAGE_SIZE {
                 break;
             }
             page += 1;
         }
-        Ok(added)
+        Ok((added, max_uid))
     }
 
     /// Fetch, blob, and index a message body (idempotent). Also assigns
@@ -2215,6 +2633,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkpoint_tracks_fetched_uids_not_surviving_rows() {
+        let stored = Some(SyncState {
+            uid_validity: 1,
+            highest_modseq: 0,
+            last_uid: 10,
+        });
+        // A rule filed UID 12 and deleted the local row; the checkpoint must
+        // still advance past it or the next delta re-fetches the message.
+        assert_eq!(checkpoint_last_uid(stored, 12, false), 12);
+        // Monotonic even if this pass saw only lower UIDs (expunges, holes).
+        assert_eq!(checkpoint_last_uid(stored, 9, false), 10);
+        assert_eq!(checkpoint_last_uid(stored, 0, false), 10);
+        // A UIDVALIDITY reset starts over from what the new pass fetched.
+        assert_eq!(checkpoint_last_uid(stored, 12, true), 12);
+        assert_eq!(checkpoint_last_uid(stored, 0, true), 0);
+    }
+
+    #[test]
     fn wake_after_recent_full_sync_stays_inbox_only() {
         let now = std::time::Instant::now();
         assert_eq!(
@@ -2736,5 +3172,368 @@ mod smtp_crash_tests {
         let entries = engine.store().outbox_list(&account).unwrap();
         assert_eq!(entries.len(), 1, "transaction rolled back");
         assert!(matches!(entries[0].op, OutboxOp::SendMessage { .. }));
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    fn engine() -> (SyncEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let blobs = BlobStore::open(&dir.path().join("blobs")).unwrap();
+        (SyncEngine::new(store, blobs), dir)
+    }
+
+    fn envelope(uid: u32, subject: &str) -> Envelope {
+        Envelope {
+            id: uuid::Uuid::now_v7().to_string(),
+            mailbox_id: String::new(),
+            subject: subject.to_string(),
+            from: vec![crate::model::Address {
+                name: Some("Alice".into()),
+                addr: "alice@example.org".into(),
+            }],
+            to: Vec::new(),
+            date: Some("Sat, 18 Jul 2026 10:00:00 +0000".into()),
+            received_at: Some(1_000),
+            flags: Vec::new(),
+            keywords: Vec::new(),
+            has_attachment: false,
+            size: 100,
+            server_uid: Some(uid),
+            message_id: Some(format!("msg-{uid}@example.org")),
+            thread_id: Some(format!("thread-{uid}@example.org")),
+            sources: Vec::new(),
+        }
+    }
+
+    fn seed(engine: &SyncEngine, folder: &str, uid: u32, subject: &str) -> String {
+        engine
+            .store()
+            .upsert_envelope(folder, &envelope(uid, subject))
+            .unwrap();
+        engine
+            .store()
+            .get_envelope(folder, uid)
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    fn rule(id: &str, position: i64, query: &str, actions: Vec<RuleAction>) -> Rule {
+        Rule {
+            id: id.into(),
+            name: id.into(),
+            position,
+            enabled: true,
+            stop: false,
+            match_query: query.into(),
+            actions,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn setup() -> (SyncEngine, tempfile::TempDir, String, String) {
+        let (engine, dir) = engine();
+        let account = engine
+            .store()
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let inbox = engine
+            .store()
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        (engine, dir, account, inbox)
+    }
+
+    #[test]
+    fn labels_and_read_state_are_applied_to_an_arrival() {
+        let (engine, _dir, account, inbox) = setup();
+        let id = seed(&engine, &inbox, 1, "Arrival");
+        engine
+            .store()
+            .save_rule(&rule(
+                "label",
+                0,
+                "from:alice",
+                vec![
+                    RuleAction::AddLabels {
+                        labels: vec!["tax".into()],
+                    },
+                    RuleAction::MarkRead,
+                ],
+            ))
+            .unwrap();
+
+        let applied = engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &inbox,
+                mailbox: "INBOX",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id)],
+        );
+        assert_eq!(applied, 1);
+        let saved = engine.store().get_envelope(&inbox, 1).unwrap().unwrap();
+        assert!(saved.flags.contains(&Flag::Seen));
+        assert_eq!(saved.keywords, vec!["tax"]);
+        let entries = engine.store().outbox_list(&account).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0].op, OutboxOp::StoreFlags { .. }));
+    }
+
+    #[test]
+    fn move_rule_removes_the_source_row_and_queues_one_move() {
+        let (engine, _dir, account, inbox) = setup();
+        let archive = engine
+            .store()
+            .upsert_folder(&account, "Archive", MailboxRole::Archive)
+            .unwrap();
+        let id = seed(&engine, &inbox, 1, "File me");
+        engine
+            .store()
+            .save_rule(&rule(
+                "file",
+                0,
+                "from:alice",
+                vec![RuleAction::Move {
+                    folder: archive.clone(),
+                }],
+            ))
+            .unwrap();
+
+        let applied = engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &inbox,
+                mailbox: "INBOX",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id)],
+        );
+        assert_eq!(applied, 1);
+        assert!(engine.store().get_envelope(&inbox, 1).unwrap().is_none());
+        let entries = engine.store().outbox_list(&account).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            &entries[0].op,
+            OutboxOp::MoveMessages {
+                destination_mailbox,
+                ..
+            } if destination_mailbox == "Archive"
+        ));
+    }
+
+    #[test]
+    fn stop_rule_hides_matches_from_later_rules() {
+        let (engine, _dir, account, inbox) = setup();
+        let id = seed(&engine, &inbox, 1, "Stop here");
+        let mut first = rule("first", 0, "from:alice", vec![RuleAction::MarkRead]);
+        first.stop = true;
+        let second = rule(
+            "second",
+            1,
+            "from:alice",
+            vec![RuleAction::AddLabels {
+                labels: vec!["later".into()],
+            }],
+        );
+        engine.store().save_rule(&first).unwrap();
+        engine.store().save_rule(&second).unwrap();
+
+        engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &inbox,
+                mailbox: "INBOX",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id)],
+        );
+        let saved = engine.store().get_envelope(&inbox, 1).unwrap().unwrap();
+        assert!(saved.flags.contains(&Flag::Seen));
+        assert!(saved.keywords.is_empty());
+    }
+
+    #[test]
+    fn special_folders_need_a_folder_condition_and_junk_is_skipped_without_a_role() {
+        let (engine, _dir, account, _inbox) = setup();
+        let drafts = engine
+            .store()
+            .upsert_folder(&account, "Drafts", MailboxRole::Drafts)
+            .unwrap();
+        let id = seed(&engine, &drafts, 1, "Draft");
+        engine
+            .store()
+            .save_rule(&rule("scope", 0, "from:alice", vec![RuleAction::MarkRead]))
+            .unwrap();
+        let applied = engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &drafts,
+                mailbox: "Drafts",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id.clone())],
+        );
+        assert_eq!(applied, 0);
+        assert!(!engine
+            .store()
+            .get_envelope(&drafts, 1)
+            .unwrap()
+            .unwrap()
+            .flags
+            .contains(&Flag::Seen));
+
+        // A rule that names the folder explicitly is allowed in Drafts.
+        engine.store().delete_rule("scope").unwrap();
+        let scoped = rule(
+            "scoped",
+            0,
+            "folder:Drafts from:alice",
+            vec![RuleAction::MarkRead],
+        );
+        engine.store().save_rule(&scoped).unwrap();
+        let applied = engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &drafts,
+                mailbox: "Drafts",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id)],
+        );
+        assert_eq!(applied, 1);
+        assert!(engine
+            .store()
+            .get_envelope(&drafts, 1)
+            .unwrap()
+            .unwrap()
+            .flags
+            .contains(&Flag::Seen));
+    }
+
+    #[test]
+    fn junk_rule_is_skipped_when_the_account_has_no_junk_folder() {
+        let (engine, _dir, account, inbox) = setup();
+        let id = seed(&engine, &inbox, 1, "Junk me");
+        engine
+            .store()
+            .save_rule(&rule("junk", 0, "from:alice", vec![RuleAction::Junk]))
+            .unwrap();
+        engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &inbox,
+                mailbox: "INBOX",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id)],
+        );
+        assert!(engine.store().get_envelope(&inbox, 1).unwrap().is_some());
+        assert!(!engine.store().outbox_has_pending(&account).unwrap());
+    }
+
+    #[test]
+    fn destination_reinsertion_does_not_restart_filing_rules() {
+        let (engine, _dir, account, inbox) = setup();
+        let folder1 = engine
+            .store()
+            .upsert_folder(&account, "Folder1", MailboxRole::Other)
+            .unwrap();
+        let folder2 = engine
+            .store()
+            .upsert_folder(&account, "Folder2", MailboxRole::Other)
+            .unwrap();
+        let mut base = envelope(1, "Loop");
+        base.message_id = Some("loop@example.org".into());
+        engine.store().upsert_envelope(&inbox, &base).unwrap();
+        let id = engine.store().get_envelope(&inbox, 1).unwrap().unwrap().id;
+        let first = rule(
+            "first",
+            0,
+            "from:alice",
+            vec![RuleAction::Move {
+                folder: folder1.clone(),
+            }],
+        );
+        let second = rule(
+            "second",
+            1,
+            "from:alice",
+            vec![RuleAction::Move {
+                folder: folder2.clone(),
+            }],
+        );
+        engine.store().save_rule(&first).unwrap();
+        engine.store().save_rule(&second).unwrap();
+
+        let run = |folder: &str, mailbox: &str, rows: &[(u32, String)]| {
+            engine.apply_arrival_rules(
+                ArrivalRules {
+                    account_config_id: "test",
+                    account_db_id: &account,
+                    folder_db_id: folder,
+                    mailbox,
+                    rules: &engine.store().list_rules().unwrap(),
+                    since: None,
+                },
+                rows,
+            );
+        };
+
+        run(&inbox, "INBOX", &[(1, id)]);
+        assert_eq!(engine.store().outbox_list(&account).unwrap().len(), 1);
+
+        // The queued move lands and the destination sync inserts a fresh row
+        // with the same logical message identity.
+        let mut copy = base.clone();
+        copy.id = uuid::Uuid::now_v7().to_string();
+        copy.server_uid = Some(2);
+        engine.store().upsert_envelope(&folder1, &copy).unwrap();
+        let copy_id = engine
+            .store()
+            .get_envelope(&folder1, 2)
+            .unwrap()
+            .unwrap()
+            .id;
+        run(&folder1, "Folder1", &[(2, copy_id)]);
+        assert_eq!(engine.store().outbox_list(&account).unwrap().len(), 2);
+        assert!(engine.store().get_envelope(&folder1, 2).unwrap().is_none());
+
+        // The second destination must not bounce the message back to Folder1.
+        let mut copy = base.clone();
+        copy.id = uuid::Uuid::now_v7().to_string();
+        copy.server_uid = Some(3);
+        engine.store().upsert_envelope(&folder2, &copy).unwrap();
+        let copy_id = engine
+            .store()
+            .get_envelope(&folder2, 3)
+            .unwrap()
+            .unwrap()
+            .id;
+        run(&folder2, "Folder2", &[(3, copy_id)]);
+        assert_eq!(engine.store().outbox_list(&account).unwrap().len(), 2);
+        assert!(engine.store().get_envelope(&folder2, 3).unwrap().is_some());
+
+        let key = base.logical_id("test");
+        assert!(engine.store().rule_applied(&first.id, &key).unwrap());
+        assert!(engine.store().rule_applied(&second.id, &key).unwrap());
     }
 }

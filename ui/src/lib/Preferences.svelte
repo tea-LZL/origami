@@ -9,6 +9,7 @@
   } from "./remoteContent";
   import { app, setLayout, setPreferences } from "./stores.svelte";
   import Select from "./Select.svelte";
+  import RulesSettings from "./RulesSettings.svelte";
   import { trapFocus } from "./trapFocus";
 
   let loaded = $state(false);
@@ -40,6 +41,7 @@
     { id: "sending", label: "Sending" },
     { id: "remote", label: "Remote content" },
     { id: "notifications", label: "Notifications" },
+    { id: "rules", label: "Rules" },
   ] as const;
   type TabId = (typeof tabs)[number]["id"];
   let activeTab = $state<TabId>("appearance");
@@ -453,6 +455,17 @@
         {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       </section>
+      </div>
+
+      <div
+        class="pref-panel"
+        id="pref-panel-rules"
+        role="tabpanel"
+        aria-labelledby="pref-tab-rules"
+        tabindex="0"
+        hidden={activeTab !== "rules"}
+      >
+        <RulesSettings />
       </div>
       </div>
       </div>

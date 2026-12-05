@@ -2,6 +2,7 @@
 
 use origami_core::message::ParsedMessage;
 use origami_core::model::{Address, Envelope, Flag, MailboxRole, OutboxOp, SyncState};
+use origami_core::rules::{Rule, RuleAction};
 use origami_core::store::Store;
 
 fn envelope(uid: u32, subject: &str) -> Envelope {
@@ -58,6 +59,26 @@ fn upsert_account_and_folder_are_idempotent() {
         .unwrap();
     assert_eq!(f1, f2);
     assert_eq!(store.folder_role(&f1).unwrap(), Some(MailboxRole::Inbox));
+}
+
+#[test]
+fn upsert_folder_refreshes_a_changed_role() {
+    let (store, account, folder) = setup();
+    assert_eq!(
+        store.folder_role(&folder).unwrap(),
+        Some(MailboxRole::Inbox)
+    );
+
+    // Role detection can improve after a folder was first stored; a sync
+    // must be able to reclassify it in place.
+    let updated = store
+        .upsert_folder(&account, "INBOX", MailboxRole::Trash)
+        .unwrap();
+    assert_eq!(updated, folder);
+    assert_eq!(
+        store.folder_role(&folder).unwrap(),
+        Some(MailboxRole::Trash)
+    );
 }
 
 #[test]
@@ -554,20 +575,181 @@ fn recent_uncached_messages_use_received_time_and_skip_cached_rows() {
 }
 
 #[test]
-fn list_keywords_counts_distinct_tags() {
+fn list_keywords_counts_distinct_tags_in_name_order() {
     let (store, _account, folder) = setup();
     let mut first = envelope(51, "first");
-    first.keywords = vec!["receipts".into(), "tax".into()];
+    first.keywords = vec![
+        "zulu".into(),
+        "alpha".into(),
+        "NonJunk".into(),
+        "$MailFlagBit0".into(),
+        "$Phishing".into(),
+        "$Forwarded".into(),
+    ];
     let mut second = envelope(52, "second");
-    second.keywords = vec!["receipts".into()];
+    second.keywords = vec!["zulu".into(), "Junk".into(), "$NotJunk".into()];
     store.upsert_envelope(&folder, &first).unwrap();
     store.upsert_envelope(&folder, &second).unwrap();
     let tags = store.list_keywords().unwrap();
+    // Alphabetical, not by count, and protocol keywords are not user tags.
     assert_eq!(
         tags.iter()
             .map(|tag| (tag.name.as_str(), tag.count))
             .collect::<Vec<_>>(),
-        vec![("receipts", 2), ("tax", 1)]
+        vec![("alpha", 1), ("zulu", 2)]
+    );
+    // They remain matchable through the search language.
+    assert_eq!(store.search_count("label:NonJunk").unwrap(), 1);
+    assert_eq!(store.search_count("label:$Phishing").unwrap(), 1);
+}
+
+#[test]
+fn rule_application_records_follow_the_rule_lifecycle() {
+    let store = Store::open_in_memory().unwrap();
+    let rule = Rule {
+        id: uuid::Uuid::now_v7().to_string(),
+        name: "File".into(),
+        position: 0,
+        enabled: true,
+        stop: false,
+        match_query: "from:alice".into(),
+        actions: vec![RuleAction::Move {
+            folder: "target".into(),
+        }],
+        created_at: 0,
+        updated_at: 0,
+    };
+    store.save_rule(&rule).unwrap();
+    assert!(!store.rule_applied(&rule.id, "loop@example.org").unwrap());
+    store
+        .record_rule_application(&rule.id, "loop@example.org")
+        .unwrap();
+    store
+        .record_rule_application(&rule.id, "loop@example.org")
+        .unwrap();
+    assert!(store.rule_applied(&rule.id, "loop@example.org").unwrap());
+    assert_eq!(store.prune_rule_applications(i64::MAX).unwrap(), 1);
+    assert!(!store.rule_applied(&rule.id, "loop@example.org").unwrap());
+
+    store
+        .record_rule_application(&rule.id, "loop@example.org")
+        .unwrap();
+    store.delete_rule(&rule.id).unwrap();
+    assert!(!store.rule_applied(&rule.id, "loop@example.org").unwrap());
+}
+
+#[test]
+fn rules_crud_reorder_and_validation() {
+    let store = Store::open_in_memory().unwrap();
+    let make = |name: &str, query: &str, position: i64| Rule {
+        id: uuid::Uuid::now_v7().to_string(),
+        name: name.into(),
+        position,
+        enabled: true,
+        stop: false,
+        match_query: query.into(),
+        actions: vec![RuleAction::MarkRead],
+        created_at: 0,
+        updated_at: 0,
+    };
+    let inbox = make("Inbox", "is:unread", 0);
+    let archive = make("Archive", "from:boss@example.org", 1);
+    store.save_rule(&inbox).unwrap();
+    store.save_rule(&archive).unwrap();
+    assert_eq!(
+        store
+            .list_rules()
+            .unwrap()
+            .into_iter()
+            .map(|rule| rule.id)
+            .collect::<Vec<_>>(),
+        vec![inbox.id.clone(), archive.id.clone()]
+    );
+
+    store
+        .reorder_rules(&[archive.id.clone(), inbox.id.clone()])
+        .unwrap();
+    assert_eq!(store.list_rules().unwrap()[0].id, archive.id);
+
+    let mut edited = store.list_rules().unwrap()[0].clone();
+    edited.name = "Boss".into();
+    edited.enabled = false;
+    store.save_rule(&edited).unwrap();
+    assert_eq!(store.list_rules().unwrap()[0].name, "Boss");
+    assert!(!store.list_rules().unwrap()[0].enabled);
+
+    let mut invalid = make("Empty", "  ", 2);
+    invalid.actions = vec![RuleAction::MarkRead];
+    assert!(store.save_rule(&invalid).is_err());
+    let mut duplicate = make("Duplicate", "from:a@b.c", 2);
+    duplicate.actions = vec![RuleAction::Flag, RuleAction::Flag];
+    assert!(store.save_rule(&duplicate).is_err());
+
+    store.delete_rule(&archive.id).unwrap();
+    assert_eq!(store.list_rules().unwrap().len(), 1);
+    assert_eq!(store.list_rules().unwrap()[0].position, 0);
+}
+
+#[test]
+fn rule_mode_never_matches_indexed_body_text() {
+    let (store, _account, folder) = setup();
+    store
+        .upsert_envelope(&folder, &envelope(1, "Quarterly invoice"))
+        .unwrap();
+    store
+        .set_body(&folder, 1, "hash1", "uniquebodytoken")
+        .unwrap();
+
+    // User search sees indexed bodies; a rule on new mail cannot.
+    assert_eq!(store.search_count("uniquebodytoken").unwrap(), 1);
+    let (total, rows) = store.rule_preview("uniquebodytoken", 20).unwrap();
+    assert_eq!(total, 0);
+    assert!(rows.is_empty());
+
+    // Metadata conditions agree in both modes.
+    assert_eq!(store.rule_preview("subject:invoi", 20).unwrap().0, 1);
+    assert_eq!(store.rule_preview("quarterly", 20).unwrap().0, 1);
+    assert_eq!(store.rule_preview("from:ali", 20).unwrap().0, 1);
+
+    let ids = store
+        .search("subject:invoice", 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        store.rule_matching_ids("invoi", &ids, None).unwrap().len(),
+        1
+    );
+    assert!(store
+        .rule_matching_ids("uniquebodytoken", &ids, None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn rule_batch_window_filters_old_messages() {
+    let (store, _account, folder) = setup();
+    let mut recent = envelope(1, "recent invoice");
+    recent.received_at = Some(1_000);
+    let mut old = envelope(2, "old invoice");
+    old.received_at = Some(100);
+    store.upsert_envelope(&folder, &recent).unwrap();
+    store.upsert_envelope(&folder, &old).unwrap();
+    let ids = store
+        .list_envelopes(&folder, 1, 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.id)
+        .collect::<Vec<_>>();
+
+    let matched = store
+        .rule_matching_ids("subject:invoice", &ids, Some(500))
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(
+        matched[0],
+        store.search("subject:recent", 10).unwrap()[0].id
     );
 }
 

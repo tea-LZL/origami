@@ -2,7 +2,7 @@
 title: UI state and rendering
 type: architecture
 status: current
-updated: 2026-10-28
+updated: 2026-12-05
 sources:
   - ui/src/lib/ComposePane.svelte
   - ui/src/lib/ComposeTabs.svelte
@@ -125,7 +125,9 @@ the pip uses `Highlight` with `forced-color-adjust: none`. Compact density only 
 ## Sidebar folders and tags
 
 `folderNav.ts` builds the account folder tree: special-role folders first (Inbox, Drafts,
-Sent, Archive, Junk, Trash), then nested `Other` folders using the IMAP delimiter.
+Sent, Archive, Junk, Trash), then nested `Other` folders using the IMAP delimiter. Role
+order is fixed; `Other` labels sort with an `Intl.Collator` (numeric, case-insensitive),
+so `Projects 2` precedes `Projects 10` and casing does not scramble the list.
 Collapsed parents roll unread/total up from children. Expand state is per-account in
 `localStorage` key `origami-sidebar-expanded`. Other-role leaves named All Mail,
 Important, or Starred (Gmail namespace stripped) are hidden from the tree; they remain
@@ -134,8 +136,12 @@ in the store.
 Account context menu: Sync now, Create folder, Settings, Remove account. Folder context
 menu applies to **Other-role** folders only (Rename, Delete). Dialogs use `trapFocus`.
 
-The tag catalog lists `app.value.keywords` with hashed palette colors (`tagColor`) and
-counts; a click runs search `tag:<name>`. Thread-list chips share the same colors.
+The tag catalog lists `app.value.keywords` alphabetically (`list_keywords` orders by
+name, not count, so the list does not jump as counts change) with hashed palette colors
+(`tagColor`) and counts. Server-managed protocol keywords (`Junk`, `NonJunk`,
+`$Forwarded`, `$Phishing`, `$MailFlagBit*`, `$MDNSent`) are filtered out of the catalog
+and rule label picker but remain searchable with `label:`; a click runs search `tag:<name>`. Thread-list chips share the
+same colors. Rules authoring lives in Preferences → Rules ([[rules]]).
 Details: [[sidebar-folders-tags-onboarding]].
 
 ## Rendering and the trust boundary

@@ -152,6 +152,42 @@ export interface KeywordCount {
   count: number;
 }
 
+export type RuleAction =
+  | { kind: "move"; folder: string }
+  | { kind: "add_labels"; labels: string[] }
+  | { kind: "remove_labels"; labels: string[] }
+  | { kind: "mark_read" }
+  | { kind: "mark_unread" }
+  | { kind: "flag" }
+  | { kind: "unflag" }
+  | { kind: "junk" };
+
+export interface Rule {
+  id: string;
+  name: string;
+  position: number;
+  enabled: boolean;
+  stop: boolean;
+  matchQuery: string;
+  actions: RuleAction[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RuleDraft {
+  id?: string;
+  name: string;
+  matchQuery: string;
+  actions: RuleAction[];
+  enabled: boolean;
+  stop: boolean;
+}
+
+export interface RulePreview {
+  total: number;
+  rows: Envelope[];
+}
+
 export interface NotificationSettings {
   preview: "full" | "sender_only" | "hidden";
   folderScope: "all" | "inbox";
@@ -213,6 +249,12 @@ export const api = {
     invoke<Envelope[]>("thread_envelopes", { folderId, threadId }),
   searchPage: (query: string, page = 1, pageSize = 200) =>
     invoke<Envelope[]>("search_page", { query, page, pageSize }),
+  listRules: () => invoke<Rule[]>("list_rules"),
+  saveRule: (rule: RuleDraft) => invoke<Rule>("save_rule", { rule }),
+  deleteRule: (id: string) => invoke<void>("delete_rule", { id }),
+  reorderRules: (ids: string[]) => invoke<void>("reorder_rules", { ids }),
+  previewRule: (query: string, limit = 20) =>
+    invoke<RulePreview>("preview_rule", { query, limit }),
   listSavedSearches: () => invoke<SavedSearch[]>("list_saved_searches"),
   saveSearch: (name: string, query: string) =>
     invoke<SavedSearch>("save_search", { name, query }),
