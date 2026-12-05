@@ -830,3 +830,11 @@ on master and tag pushes and gate `publish`; `dompurify` 3.5.1; `rusqlite` 0.43 
 bundled SQLite 3.54.1 (MSRV 1.89); refreshed `cookie`, `quinn`, `url`, and yanked
 crates; the `chrono` unmaintained exception is documented in `deny.toml`. Version
 surfaces and both lockfiles are at 0.8.1.
+
+## [2026-12-05] release | Published v0.8.1
+Tag `v0.8.1` published at 2026-12-05T10:17:16Z from run
+[47507546333](https://github.com/tea-LZL/origami/actions/runs/47507546333). Unlike
+v0.8.0, the tag run executed `rust`, `ui`, and `ui-e2e` and `publish` depended on
+them: all jobs green. Assets: Arch package `origami-0.8.1-8-x86_64.pkg.tar.zst`
+9.6 MB (10,078,096 B) and unsigned NSIS installer `Origami_0.8.1_x64-setup.exe`
+7.8 MB (8,172,617 B), each with sha256.

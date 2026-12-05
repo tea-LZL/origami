@@ -45,7 +45,9 @@ several proof and distribution gates are absent.
   assets 9.6 MB Arch package and 7.7 MB installer), `v0.8.0` 2026-12-05T00:06Z (outbox
   point lookups and scoped retry, draft digest and attachment debounce, cached-body probe,
   read-only status poll, setup wizard polish; run 47450407743, assets 9.6 MB Arch package
-  and 7.7 MB installer).
+  and 7.7 MB installer), `v0.8.1` 2026-12-05T10:17Z (tag runs now execute the rust/ui/u-e2e
+  gates before publish; DOMPurify and rusqlite/SQLite security fixes; run 47507546333,
+  assets 9.6 MB Arch package and 7.8 MB installer).
 - `packaging/arch/PKGBUILD` is tracked and installs the native binary, desktop entry, and
   hicolor icons.
 - The Tauri `deb` target remains, while Arch distribution uses the tracked PKGBUILD.
