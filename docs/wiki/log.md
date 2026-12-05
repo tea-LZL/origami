@@ -881,3 +881,16 @@ component, ThreadList, Playwright, and axe tests.
 Patch release for the message-row context menu and its AA contrast fix. No schema change:
 the database stays at v14, so there is no migration or new backup on first launch. Version
 surfaces and both lockfiles are at 0.9.1.
+
+## [2026-12-05] release | Published v0.9.1
+Tag `v0.9.1` published at 2026-12-05T15:24:22Z from run
+[47534838657](https://github.com/tea-LZL/origami/actions/runs/47534838657); all jobs green
+(`rust` including audit/deny, `ui`, `ui-e2e`, `package_arch`, `package_windows`, `publish`).
+Assets: Arch package `origami-0.9.1-8-x86_64.pkg.tar.zst` 9.6 MB (10,095,893 B) and
+unsigned NSIS installer `Origami_0.9.1_x64-setup.exe` 7.8 MB (8,191,982 B), each with
+sha256.
+
+No schema change: installed 0.9.1 kept v14 and the offline cache. The live cache is
+38,910/38,980 messages (70 above the 8 MiB cap are skipped by design) and the local
+database is ~2.3 GiB, so the offline-cache preference is the storage driver. The release
+page notes the quick actions and the preserved cache.
