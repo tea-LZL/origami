@@ -848,3 +848,9 @@ Reading gains “Keep messages available offline” (off by default): the UI dri
 `prefetch_history` batches of 250 display messages across accounts, newest first, with
 backoff; the display cache is left unbounded only while the preference is on, and the app
 trims it at startup and after sync otherwise.
+
+## [2026-12-05] release | Prepare v0.9.0
+Minor release for indexed search (schema v14) and the opt-in full-history display cache.
+The v14 migration backfills subject/from/to for existing mailboxes; measured ~2.0 s on
+38,977 messages (1.3 s once most FTS rows already existed), and `Store::open` writes a
+`db.sqlite3.bak-v13` backup first. Version surfaces and both lockfiles are at 0.9.0.
