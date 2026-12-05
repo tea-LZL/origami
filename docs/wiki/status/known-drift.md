@@ -21,12 +21,13 @@ trusted. Precedence is defined in [[SCHEMA]]: code wins for *current*, plans win
 | Architecture prose | `docs/PLAN.md` architecture sections mix implemented behavior with target-state language | Verify symbols against source before relying | Treat plan architecture text as **target state** unless a page in `architecture/` confirms it |
 | UI stack | Plan UI tree mentions Tailwind and `components/routes/stores` | Custom CSS tokens in `ui/src/app.css`; flat `ui/src/lib` structure; no Tailwind dependency | [[ui-frontend]] is authoritative |
 | Secret store | Plan names `oo7`/libsecret | Implemented with the `keyring` crate v3 (`sync-secret-service`) | [[accounts-and-secrets]] records the actual dependency |
+| Rules schema version | `docs/superpowers/specs/2026-12-01-rules-design.md` assumes `user_version` 16 (calendar 14, snooze 15) | Neither calendar invites nor snooze is implemented; the live schema was 14, so rules took **15** (`store.rs`) | Keep 15; a future snooze/calendar migration must claim the next version. [[rules]] |
 | Repo layout | Plan's layout block says `packaging/arch/PKGBUILD` is "not tracked yet" | `packaging/arch/PKGBUILD` **is** tracked | [[github-cicd-md]], [[hermes-arch-local-release]] |
 | Remote CI | "Remote pipeline is not yet verified" | GitHub Actions pipeline verified green 2026-09-26 (run 36269969749); release `v0.1.0` published 2026-09-27 with all four assets (Arch pkg + sha256, unsigned NSIS installer + sha256) — tag publish path proven (run 36278995728) | [[release-readiness]], [[github-cicd-md]] |
 | Release checkboxes | `docs/PLAN.md` and `docs/IMPROVEMENT_PLAN.md` checkboxes | Checkbox state is **not** release evidence | Only real build/provider/package/native-smoke evidence updates release status |
 | File permissions | Audit found `0755` dirs and `0644` files | PR #1 landed the existing-data smoke: real app open paths tighten dirs/files (incl. WAL sidecars and blob shards) to `0700`/`0600` with contents unchanged; symlink-safe | [[store-and-search]], [[release-readiness]] |
 | SMTP E2E | Send/receive E2E expected | GreenMail round-trip tolerates an `io-smtp` greeting bug via diagnostic skip | [[test-suite-md]], [[backend-seam]] |
-| Version surfaces | Tag version must match four files | `Cargo.toml`, `tauri.conf.json`, `ui/package.json`, `PKGBUILD` all report `0.9.1` (verified 2026-12-05) | [[github-cicd-md]] |
+| Version surfaces | Tag version must match four files | `Cargo.toml`, `tauri.conf.json`, `ui/package.json`, `PKGBUILD` all report `0.9.2` (verified 2026-12-05) | [[github-cicd-md]] |
 | Gmail onboarding | Overview previously listed "Gmail/Microsoft OAuth"; `provider_hints` still maps Gmail to `Xoauth2`; config still has `oauth.google_client_id` | The add-account wizard uses a Gmail **app password** and does not offer Google OAuth. Microsoft OAuth remains the wizard's OAuth path. | [[accounts-and-secrets]], [[sidebar-folders-tags-onboarding]] |
 
 ## Open follow-ups

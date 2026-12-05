@@ -894,3 +894,33 @@ No schema change: installed 0.9.1 kept v14 and the offline cache. The live cache
 38,910/38,980 messages (70 above the 8 MiB cap are skipped by design) and the local
 database is ~2.3 GiB, so the offline-cache preference is the storage driver. The release
 page notes the quick actions and the preserved cache.
+
+## [2026-12-05] feat | Local rules and stable catalogue ordering
+Schema v15 adds `rules` plus ordered arrival evaluation: rule-mode search conditions
+(no body text), move/Junk/label/read/star actions through the offline outbox, a `stop`
+flag, seven-day bulk window, and Preferences → Rules editor with a debounced preview.
+Move rules delete the local source row and queue one `MoveMessages`; mark-read rules
+suppress notifications through the final envelope. Tags now sort alphabetically instead
+of by count; special folders keep a fixed role order and user folders use a
+case-insensitive numeric collator. Verified by the core, store, and evaluator test suites, CLI/UI
+type checks, 279 Vitest tests, the Vite build, and the new Playwright rules spec.
+
+## [2026-12-05] fix | Harden rules against sync and tag noise
+Rule filing can delete the newest source row, so folder checkpoints now advance from the
+highest UID fetched in the pass (monotonic, reset only on UIDVALIDITY) instead of
+`MAX(server_uid)` of surviving rows. Filing rules also persist a durable
+`(rule_id, logical message key)` in `rule_applications`, so a destination copy inserted
+after an outbox move is not re-filed; this closes the overlapping-move ping-pong loop.
+Records prune after 180 days and are deleted with their rule. The tag catalog and rule
+picker now hide server-managed keywords (`Junk`, `NonJunk`, `$Forwarded`, `$Phishing`,
+`$MailFlagBit*`, `$MDNSent`) while keeping them matchable via `label:`; the live catalog
+was otherwise entirely protocol noise. Added checkpoint, destination-reinsertion,
+application-record, and protocol-keyword regression tests.
+
+## [2026-12-05] release | Prepare v0.9.2
+Rules release. Schema v15 adds `rules` and `rule_applications`; the first open of the
+new build backs up the live v14 database as `db.sqlite3.bak-v14` before migrating.
+Validated on a snapshot of the live 2.4 GiB database (38,975 messages, 38,975 FTS rows,
+`quick_check` ok): first open 11.2 s including the backup, second 0.05 s. Version
+surfaces are 0.9.2. The tag publishes the Arch package and unsigned Windows installer;
+the Arch package is installed locally after publish.
