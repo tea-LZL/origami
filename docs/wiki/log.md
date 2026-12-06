@@ -942,3 +942,15 @@ UI release for rule authoring. A message's context menu now opens a prefilled ru
 (sender name + `from:` condition), the Rules panel uses a compact New-rule button and
 short copy, the seeded action defaults to a valid mark-read, and the broad-match warning
 is one line. No schema change: v15 stays. Version surfaces are 0.9.3.
+
+## [2026-12-06] release | Published v0.9.3
+Tag `v0.9.3` published at 2026-12-06T12:41:41Z from run
+[47649527430](https://github.com/tea-LZL/origami/actions/runs/47649527430); every job
+green (`rust`, `ui`, `ui-e2e`, `package_arch`, `package_windows`, `publish`). Assets:
+Arch package `origami-0.9.3-8-x86_64.pkg.tar.zst` 9.7 MB (10,157,212 B) and unsigned
+NSIS installer `Origami_0.9.3_x64-setup.exe` 7.9 MB (8,243,145 B), each with sha256.
+
+No schema change: the installed database stayed at v15 and no new backup was written.
+Installed `origami 0.9.3-8`; Preferences reports 0.9.3 and the live Rules tab shows the
+short copy, compact New-rule button, and seeded create-rule flow. `quick_check` remains
+`ok`.

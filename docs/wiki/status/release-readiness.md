@@ -2,7 +2,7 @@
 title: Release readiness
 type: status
 status: current
-updated: 2026-12-05
+updated: 2026-12-06
 sources:
   - docs/superpowers/specs/2026-09-26-hardening-caching-palette-design.md
   - MEMORY.md
@@ -52,7 +52,9 @@ several proof and distribution gates are absent.
   package and 7.8 MB installer), `v0.9.1` 2026-12-05T15:24Z (message row context menu, no
   schema change; run 47534838657, assets 9.6 MB Arch package and 7.8 MB installer),
   `v0.9.2` 2026-12-05T19:52Z (local auto-filing rules, stable tag/folder ordering, schema
-  v15; run 47561188302, assets 9.7 MB Arch package and 7.9 MB installer).
+  v15; run 47561188302, assets 9.7 MB Arch package and 7.9 MB installer), `v0.9.3`
+  2026-12-06T12:41Z (create-rule-from-message and Rules panel polish, no schema change;
+  run 47649527430, assets 9.7 MB Arch package and 7.9 MB installer).
 - `packaging/arch/PKGBUILD` is tracked and installs the native binary, desktop entry, and
   hicolor icons.
 - The Tauri `deb` target remains, while Arch distribution uses the tracked PKGBUILD.
