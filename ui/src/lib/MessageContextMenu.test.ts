@@ -10,6 +10,7 @@ function menuProps(overrides: Record<string, unknown> = {}) {
     selectionCount: 1,
     onMarkSeen: vi.fn(),
     onMove: vi.fn(),
+    onCreateRule: vi.fn(),
     onClose: vi.fn(),
     ...overrides,
   };
@@ -25,9 +26,11 @@ describe("MessageContextMenu", () => {
     );
     await fireEvent.click(screen.getByRole("menuitem", { name: "Mark as read" }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Archive" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Create rule from sender…" }));
 
     expect(props.onMarkSeen).toHaveBeenCalledWith(true);
     expect(props.onMove).toHaveBeenCalledWith("Archive");
+    expect(props.onCreateRule).toHaveBeenCalled();
   });
 
   it("offers the inverse read action and closes on Escape", async () => {

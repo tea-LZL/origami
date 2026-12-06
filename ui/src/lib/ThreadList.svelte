@@ -96,6 +96,23 @@
     );
   }
 
+  function createRuleFromMenu() {
+    const envelope = messageMenu?.envelope;
+    if (!envelope) return;
+    const sender = envelope.from[0];
+    const address = sender?.addr?.trim() ?? "";
+    const subject = envelope.subject.trim().split(/\s+/)[0] ?? "";
+    const query = address ? `from:${address}` : subject ? `subject:${subject}` : "";
+    if (!query) {
+      closeMessageMenu();
+      return;
+    }
+    const name = (sender?.name?.trim() || address || "New rule").slice(0, 80);
+    app.value.ruleSeed = { name, query };
+    app.value.preferencesOpen = true;
+    closeMessageMenu();
+  }
+
   function markMenuSeen(seen: boolean) {
     if (!messageMenu) return;
     if (menuBulk) void setSelectedFlag("Seen", seen);
@@ -510,6 +527,7 @@
         selectionCount={menuBulk ? app.value.selectedMessageIds.length : 1}
         onMarkSeen={markMenuSeen}
         onMove={moveMenuTarget}
+        onCreateRule={createRuleFromMenu}
         onClose={closeMessageMenu}
       />
     {/key}

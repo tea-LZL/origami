@@ -10,6 +10,7 @@
   } from "./api";
   import Select from "./Select.svelte";
   import type { Mailbox } from "./types";
+  import { app } from "./stores.svelte";
 
   type ActionKind = RuleAction["kind"];
   type RuleEdit = {
@@ -48,6 +49,20 @@
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
   let previewSeq = 0;
 
+  const draftValid = $derived(
+    !!draft &&
+      !!draft.name.trim() &&
+      !!draft.matchQuery.trim() &&
+      draft.actions.length > 0 &&
+      draft.actions.every(
+        (action) =>
+          (action.kind !== "move" || !!action.folder) &&
+          (action.kind !== "add_labels" && action.kind !== "remove_labels"
+            ? true
+            : action.labels.length > 0),
+      ),
+  );
+
   const folderOptions = $derived(
     folders.map((folder) => {
       const account = accounts.find((item) => item.dbId === folder.accountId);
@@ -77,7 +92,23 @@
       error = String(cause);
     } finally {
       loading = false;
+      consumeRuleSeed();
     }
+  }
+
+  function consumeRuleSeed() {
+    const seed = app.value.ruleSeed;
+    if (!seed) return;
+    app.value.ruleSeed = null;
+    draft = {
+      name: seed.name,
+      matchQuery: seed.query,
+      enabled: true,
+      stop: false,
+      actions: [{ kind: "mark_read" }],
+    };
+    schedulePreview();
+    focusEditor();
   }
 
   function folderName(id: string): string {
@@ -346,12 +377,7 @@
   <div class="rules-head">
     <div>
       <h3 id="rules-title">Rules</h3>
-      <p class="help">
-        Ordered filters run once when mail arrives. Conditions use the same language as
-        search (<code>from:</code>, <code>to:</code>, <code>subject:</code>,
-        <code>folder:</code>, <code>is:unread</code>, <code>has:attachment</code>, or free
-        text). Rules never touch existing mail.
-      </p>
+      <p class="help">Filter new mail on arrival.</p>
     </div>
     <button
       type="button"
@@ -364,10 +390,7 @@
   {#if loading}
     <p>Loading rules…</p>
   {:else if rules.length === 0}
-    <p class="empty">
-      No rules yet. A rule can file, label, or mark new messages — for example
-      <code>from:newsletter@example.com</code> → move to <em>Newsletters</em>.
-    </p>
+    <p class="empty">No rules yet.</p>
   {:else}
     <ol class="rule-list">
       {#each rules as rule, index (rule.id)}
@@ -471,29 +494,35 @@
       <div class="action-list">
         {#each draft.actions as action, index (index)}
           <div class="action-row">
-            <Select
-              value={action.kind}
-              options={kindOptions(index)}
-              ariaLabel={`Action ${index + 1} kind`}
-              onValueChange={(kind) => setKind(index, kind)}
-            />
-            {#if action.kind === "move"}
+            <div class="action-field action-kind">
               <Select
-                value={action.folder}
-                options={folderOptions}
-                ariaLabel={`Action ${index + 1} destination folder`}
-                placeholder="Choose a folder…"
-                onValueChange={(folder) => setFolder(index, folder)}
+                value={action.kind}
+                options={kindOptions(index)}
+                ariaLabel={`Action ${index + 1} kind`}
+                onValueChange={(kind) => setKind(index, kind)}
               />
+            </div>
+            {#if action.kind === "move"}
+              <div class="action-field action-wide">
+                <Select
+                  value={action.folder}
+                  options={folderOptions}
+                  ariaLabel={`Action ${index + 1} destination folder`}
+                  placeholder="Choose a folder…"
+                  onValueChange={(folder) => setFolder(index, folder)}
+                />
+              </div>
             {:else if action.kind === "add_labels" || action.kind === "remove_labels"}
-              <input
-                type="text"
-                list="rule-label-options"
-                value={labelsText(action)}
-                placeholder="tax, receipts"
-                aria-label={`Action ${index + 1} labels`}
-                oninput={(event) => setLabels(index, event.currentTarget.value)}
-              />
+              <div class="action-field action-wide">
+                <input
+                  type="text"
+                  list="rule-label-options"
+                  value={labelsText(action)}
+                  placeholder="tax, receipts"
+                  aria-label={`Action ${index + 1} labels`}
+                  oninput={(event) => setLabels(index, event.currentTarget.value)}
+                />
+              </div>
             {/if}
             <button
               type="button"
@@ -512,19 +541,24 @@
         {/each}
       </datalist>
 
-      <div class="preview" aria-live="polite">
+      <div
+        class="preview"
+        class:boxed={previewing || !!previewError || preview !== null}
+        aria-live="polite"
+      >
         {#if previewing}
           <p class="help">Counting matching messages…</p>
         {:else if previewError}
           <p class="error" role="alert">{previewError}</p>
         {:else if preview}
-          <p class:warning={preview.total > 500}>
-            {preview.total} existing message{preview.total === 1 ? "" : "s"} match this
-            condition. Rules only apply to new mail.
-          </p>
           {#if preview.total > 500}
             <p class="warning">
-              This is a very broad condition. Check it carefully — new mail is filed silently.
+              {preview.total} matches — broad condition; new mail is filed silently.
+            </p>
+          {:else}
+            <p>
+              {preview.total} existing message{preview.total === 1 ? "" : "s"} match.
+              Rules act on new mail only.
             </p>
           {/if}
           {#if preview.rows.length > 0}
@@ -538,7 +572,7 @@
             </ul>
           {/if}
         {:else}
-          <p class="help">Type a condition to preview what it would match today.</p>
+          <p class="help">Type a condition to preview matches.</p>
         {/if}
       </div>
 
@@ -549,7 +583,7 @@
         <button
           type="button"
           class="primary"
-          disabled={saving || !draft.name.trim() || !draft.matchQuery.trim() || draft.actions.length === 0}
+          disabled={saving || !draftValid}
           onclick={saveDraft}
         >{saving ? "Saving…" : "Save rule"}</button>
       </div>
@@ -561,7 +595,23 @@
 
 <style>
   section { display: grid; gap: 12px; min-width: 0; }
-  .rules-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .rules-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .rules-head > div { min-width: 0; }
+  .rules-head .primary {
+    flex-shrink: 0;
+    white-space: nowrap;
+    min-height: 34px;
+    padding: 7px 14px;
+    border: 1px solid color-mix(in oklab, var(--accent) 42%, var(--border));
+    border-radius: var(--radius-sm);
+    background: color-mix(in oklab, var(--accent) 14%, var(--bg-sunken));
+    color: var(--accent);
+    font-size: var(--fs-11);
+    font-weight: 750;
+  }
+  .rules-head .primary:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--accent) 22%, var(--bg-sunken));
+  }
   h3 { margin: 0; font-size: var(--fs-13); }
   h4 { margin: 0; font-size: var(--fs-12); }
   .help { margin: 3px 0 0; color: var(--fg-subtle); font-size: var(--fs-11); line-height: 1.45; }
@@ -649,12 +699,15 @@
   .actions-head { display: flex; align-items: center; justify-content: space-between; }
   .eyebrow { color: var(--fg-subtle); font-size: var(--fs-9); font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; }
   .action-list { display: grid; gap: 6px; }
-  .action-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .action-row :global(button[aria-haspopup]) { flex-shrink: 0; min-width: 150px; }
+  .action-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .action-field { display: flex; min-width: 0; }
+  .action-field :global(.select-trigger) { width: 100%; }
+  .action-kind { flex: 0 1 190px; min-width: 150px; }
+  .action-wide { flex: 1 1 220px; min-width: 160px; }
+  .action-row > button { flex-shrink: 0; }
   .action-row input { flex: 1; min-width: 0; }
-  .preview {
-    display: grid;
-    gap: 5px;
+  .preview { display: grid; gap: 5px; }
+  .preview.boxed {
     padding: 8px 10px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

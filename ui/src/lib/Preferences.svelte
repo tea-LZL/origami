@@ -76,6 +76,7 @@
   $effect(() => {
     if (app.value.preferencesOpen && !loaded) {
       loaded = true;
+      if (app.value.ruleSeed) activeTab = "rules";
       void loadNotifications();
     } else if (!app.value.preferencesOpen) {
       loaded = false;

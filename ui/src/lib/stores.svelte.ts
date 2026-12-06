@@ -165,6 +165,8 @@ export interface State {
   accountErrors: Record<string, string>;
   accountStatuses: Record<string, AccountStatusDto>;
   preferencesOpen: boolean;
+  /** A condition/name seeded by "Create rule from email…". */
+  ruleSeed: { name: string; query: string } | null;
   commandPaletteOpen: boolean;
   shortcutsOpen: boolean;
   outboxAccountId: string | null;
@@ -222,6 +224,7 @@ const initial: State = {
   accountErrors: {},
   accountStatuses: {},
   preferencesOpen: false,
+  ruleSeed: null,
   commandPaletteOpen: false,
   shortcutsOpen: false,
   outboxAccountId: null,

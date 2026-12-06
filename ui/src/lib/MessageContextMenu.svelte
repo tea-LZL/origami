@@ -10,6 +10,7 @@
     selectionCount: number;
     onMarkSeen: (seen: boolean) => void;
     onMove: (role: MoveRole) => void;
+    onCreateRule: () => void;
     onClose: () => void;
   }
 
@@ -20,6 +21,7 @@
     selectionCount,
     onMarkSeen,
     onMove,
+    onCreateRule,
     onClose,
   }: Props = $props();
 
@@ -97,6 +99,8 @@
   <button type="button" role="menuitem" onclick={() => onMove("Archive")}>Archive</button>
   <button type="button" role="menuitem" onclick={() => onMove("Junk")}>Junk</button>
   <button type="button" role="menuitem" class="danger" onclick={() => onMove("Trash")}>Trash</button>
+  <div class="separator" role="separator"></div>
+  <button type="button" role="menuitem" onclick={onCreateRule}>Create rule from sender…</button>
 </div>
 
 <style>

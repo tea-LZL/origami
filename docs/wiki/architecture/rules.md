@@ -2,7 +2,7 @@
 title: Local rules and auto-filing
 type: architecture
 status: current
-updated: 2026-12-05
+updated: 2026-12-06
 sources:
   - docs/superpowers/specs/2026-12-01-rules-design.md
   - crates/origami-core/src/rules.rs
@@ -88,8 +88,10 @@ that was filed away. A mark-read rule emits the final row, and the existing
 Preferences → **Rules** (`ui/src/lib/RulesSettings.svelte`): ordered list with enable,
 stop badge, condition and action summary, move up/down, edit, delete; editor with
 debounced rule-mode preview (count + five rows), folder and label pickers, and the
-same caps as the backend. The list is a new-mail-only surface: the preview explains
-that matching existing messages will not be filed.
+same caps as the backend. The message context menu's **Create rule from sender…** opens
+the Rules tab with a `from:<address>` condition and the sender's name; the action starts
+as mark-read and can be changed to move, Junk, or labels. The list is a new-mail-only
+surface.
 
 Commands: `list_rules`, `save_rule`, `delete_rule`, `reorder_rules`, `preview_rule`
 (`crates/origami-app/src/commands.rs`).

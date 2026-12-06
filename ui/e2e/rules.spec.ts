@@ -30,3 +30,22 @@ test("rules tab authors a rule and previews matches", async ({ page }) => {
     matchQuery: "from:news@example.com",
   });
 });
+
+test("broad conditions use a one-line warning", async ({ page }) => {
+  await installTauri(page, {
+    rulePreview: { total: 501, rows: [] },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Preferences" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Preferences" });
+  await dialog.getByRole("tab", { name: "Rules" }).click();
+  await dialog.getByRole("button", { name: "New rule" }).click();
+  const editor = dialog.getByRole("group", { name: "Rule editor" });
+
+  await editor.getByRole("textbox", { name: "Condition" }).fill("from:example.com");
+  await expect(
+    editor.getByText(/501 matches — broad condition; new mail is filed silently\./),
+  ).toBeVisible();
+  await expect(editor.getByText(/very broad condition/)).toHaveCount(0);
+});
