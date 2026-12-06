@@ -2937,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "origami-app"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "origami-cli"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "origami-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

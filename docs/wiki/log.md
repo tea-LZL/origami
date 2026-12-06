@@ -936,3 +936,9 @@ Installed `origami 0.9.2-8`. First launch migrated the live database from v14 to
 after writing `db.sqlite3.bak-v14` (2.4 GiB); message and FTS counts stayed at 38,975 and
 `quick_check` is `ok`. Preferences shows 0.9.2 and the Rules tab; the tag catalog is now
 empty because every keyword on this account was a server protocol marker.
+
+## [2026-12-06] release | Prepare v0.9.3
+UI release for rule authoring. A message's context menu now opens a prefilled rule
+(sender name + `from:` condition), the Rules panel uses a compact New-rule button and
+short copy, the seeded action defaults to a valid mark-read, and the broad-match warning
+is one line. No schema change: v15 stays. Version surfaces are 0.9.3.

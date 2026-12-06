@@ -2,7 +2,7 @@
 title: Overview
 type: overview
 status: current
-updated: 2026-10-30
+updated: 2026-12-06
 sources:
   - README.md
   - docs/PLAN.md
@@ -15,7 +15,7 @@ sources:
 
 Origami is a **provider-neutral, offline-first Linux desktop email client**. The product
 target is Arch Linux and Wayland/Hyprland first, while the architecture stays portable.
-Version `0.9.2`; workspace edition 2021, `rust-version` 1.89.
+Version `0.9.3`; workspace edition 2021, `rust-version` 1.89.
 
 ## Stack
 
