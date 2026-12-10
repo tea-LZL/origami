@@ -32,6 +32,24 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     origami_core::redact::redact_secrets(&e.to_string())
 }
 
+/// A mapped UID is only safe to delete while its recorded UIDVALIDITY still
+/// matches the server's current generation. NULL or changed generations skip.
+fn same_uid_generation(mapped: Option<u32>, current: Option<u32>) -> bool {
+    mapped.is_some() && mapped == current
+}
+
+/// Offline Empty Trash fallback: queue the exact snapshot. A mailbox-wide
+/// expunge replayed later would also delete mail trashed after this action.
+fn empty_trash_fallback(emptied: bool, mailbox: &str, uids: &[u32]) -> Option<OutboxOp> {
+    if emptied || uids.is_empty() {
+        return None;
+    }
+    Some(OutboxOp::DeleteMessages {
+        mailbox: mailbox.to_string(),
+        server_uids: uids.to_vec(),
+    })
+}
+
 fn classify_login_error(message: &str, app_password: bool) -> String {
     let lower = message.to_lowercase();
     let auth_failed = lower.contains("auth")
@@ -553,6 +571,156 @@ pub async fn get_message(
     message_dto(&state, &folder_id, server_uid, parsed)
 }
 
+/// Base64 bytes of the full RFC 822 message, for forward-as-attachment.
+#[tauri::command]
+pub async fn get_message_raw(
+    state: State<'_, AppState>,
+    folder_id: String,
+    server_uid: u32,
+) -> CmdResult<String> {
+    let (_hash, raw) = raw_message(&state, &folder_id, server_uid).await?;
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
+/// Raw RFC 822 bytes plus the blob hash, fetching the body once when needed.
+async fn raw_message(
+    state: &AppState,
+    folder_id: &str,
+    server_uid: u32,
+) -> CmdResult<(String, Vec<u8>)> {
+    let (account_config_id, _account_db_id, mailbox) =
+        state.resolve_folder(folder_id).map_err(err)?;
+    let hash = match state.store.blob_hash(folder_id, server_uid).map_err(err)? {
+        Some(hash) => hash,
+        None => {
+            let backend = state.backend(&account_config_id).await.map_err(err)?;
+            state
+                .engine
+                .ensure_body(&backend, folder_id, &mailbox, server_uid)
+                .await
+                .map_err(err)?
+        }
+    };
+    let raw = state.engine.blobs().get(&hash).map_err(err)?;
+    Ok((hash, raw))
+}
+
+/// Adopt a draft stored in the account's Drafts mailbox as a composer row.
+/// Re-adopting the same server message returns the existing local row so the
+/// UI can reopen its tab instead of creating a duplicate.
+#[tauri::command]
+pub async fn adopt_server_draft(
+    state: State<'_, AppState>,
+    folder_id: String,
+    server_uid: u32,
+) -> CmdResult<SavedComposerDraftDto> {
+    let (account_config_id, account_db_id, mailbox) =
+        state.resolve_folder(&folder_id).map_err(err)?;
+    if let Some((id, json)) = state
+        .store
+        .draft_by_remote(&account_config_id, &mailbox, server_uid)
+        .map_err(err)?
+    {
+        return Ok(SavedComposerDraftDto {
+            id,
+            draft: serde_json::from_str(&json).map_err(err)?,
+        });
+    }
+
+    let envelope = state
+        .store
+        .get_envelope(&folder_id, server_uid)
+        .map_err(err)?
+        .ok_or("message not found")?;
+    let draft_folder = state
+        .store
+        .list_folders(&account_db_id)
+        .map_err(err)?
+        .into_iter()
+        .find(|folder| folder.id == folder_id)
+        .is_some_and(|folder| folder.role == MailboxRole::Drafts);
+    if !draft_folder && !envelope.flags.contains(&Flag::Draft) {
+        return Err("message is not a draft".into());
+    }
+
+    let (hash, raw) = raw_message(&state, &folder_id, server_uid).await?;
+    let parsed = state
+        .engine
+        .cache_parsed_message(&folder_id, server_uid, &hash, &raw)
+        .map_err(err)?;
+    let adopted = origami_core::compose::adopt_from_message(
+        &raw,
+        &parsed,
+        envelope
+            .to
+            .iter()
+            .map(|address| address.addr.clone())
+            .collect(),
+        envelope.subject.clone(),
+    );
+    let draft = serde_json::json!({
+        "accountId": account_config_id,
+        "draft": {
+            "to": adopted.to.join(", "),
+            "cc": adopted.cc.join(", "),
+            "bcc": adopted.bcc.join(", "),
+            "subject": adopted.subject,
+            "html": adopted.body,
+            "composeMode": if adopted.plain { "plain" } else { "rich" },
+        },
+        "attachments": adopted
+            .attachments
+            .iter()
+            .map(|attachment| serde_json::json!({
+                "name": attachment.name,
+                "mime": attachment.mime,
+                "size": attachment.size,
+                "dataBase64": attachment.data_base64,
+            }))
+            .collect::<Vec<_>>(),
+        "threading": {
+            "inReplyTo": adopted.in_reply_to,
+            "references": adopted.references,
+        },
+    });
+    let id = uuid::Uuid::now_v7().to_string();
+    let draft_json = draft.to_string();
+    state.store.save_draft(&id, &draft_json).map_err(err)?;
+    let remote_hash = origami_core::blob::hex_sha256(draft_json.as_bytes());
+    let uid_validity = state
+        .store
+        .sync_state(&folder_id)
+        .map_err(err)?
+        .and_then(|sync| (sync.uid_validity > 0).then_some(sync.uid_validity));
+    let link = state.store.set_draft_remote(
+        &id,
+        &account_config_id,
+        &mailbox,
+        server_uid,
+        Some(&remote_hash),
+        uid_validity,
+    );
+    if let Err(link_error) = link {
+        // A concurrent adoption may have linked the same server draft first
+        // (the unique index rejects ours). Drop the row we inserted and
+        // return the winning composer row.
+        let _ = state.store.delete_draft(&id);
+        if let Some((existing_id, json)) = state
+            .store
+            .draft_by_remote(&account_config_id, &mailbox, server_uid)
+            .map_err(err)?
+        {
+            return Ok(SavedComposerDraftDto {
+                id: existing_id,
+                draft: serde_json::from_str(&json).map_err(err)?,
+            });
+        }
+        return Err(err(link_error));
+    }
+    Ok(SavedComposerDraftDto { id, draft })
+}
+
 struct LoadedAttachment {
     name: String,
     mime: String,
@@ -831,6 +999,63 @@ pub async fn store_flags_batch(
     Ok(())
 }
 
+/// Mark every locally-known unread message in a folder `\Seen`: one
+/// mailbox-wide IMAP `STORE 1:*` per physical source, covering messages this
+/// device has not cached. Retryable failures fall back to batched outbox
+/// replays, matching [`store_flags_batch`].
+#[tauri::command]
+pub async fn mark_folder_read(state: State<'_, AppState>, folder_id: String) -> CmdResult<u32> {
+    let (account_config_id, account_db_id, _) = state.resolve_folder(&folder_id).map_err(err)?;
+    let sources = state.store.folder_source_ids(&folder_id).map_err(err)?;
+    let backend = state.backend(&account_config_id).await.ok();
+    let mut marked = 0u32;
+
+    for source_id in sources {
+        let Some((_, mailbox)) = state
+            .store
+            .folder_account_and_name(&source_id)
+            .map_err(err)?
+        else {
+            continue;
+        };
+        let unseen = state.store.unseen_flags(&source_id).map_err(err)?;
+        if unseen.is_empty() {
+            continue;
+        }
+        let seen: Vec<(u32, Vec<Flag>)> = unseen
+            .into_iter()
+            .map(|(server_uid, mut flags)| {
+                if !flags.contains(&Flag::Seen) {
+                    flags.push(Flag::Seen);
+                }
+                (server_uid, flags)
+            })
+            .collect();
+
+        if let Some(backend) = &backend {
+            if backend
+                .store_flag_all(&mailbox, Flag::Seen, true)
+                .await
+                .is_ok()
+            {
+                state
+                    .store
+                    .update_flags_batch(&source_id, &seen)
+                    .map_err(err)?;
+                marked += seen.len() as u32;
+                continue;
+            }
+        }
+
+        state
+            .engine
+            .queue_store_flags_batch(&account_db_id, &source_id, &mailbox, &seen)
+            .map_err(err)?;
+        marked += seen.len() as u32;
+    }
+    Ok(marked)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeywordUpdateDto {
@@ -952,6 +1177,17 @@ pub async fn delete_messages(
 ) -> CmdResult<()> {
     let (account_config_id, account_db_id, mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
+    // Deleting a server draft also clears its linked local composer row; an
+    // open composer tab re-saves it if the user is still editing.
+    for uid in &server_uids {
+        if let Ok(Some((draft_id, _))) =
+            state
+                .store
+                .draft_by_remote(&account_config_id, &mailbox, *uid)
+        {
+            let _ = state.store.delete_draft(&draft_id);
+        }
+    }
     let deleted = if let Ok(backend) = state.backend(&account_config_id).await {
         backend
             .delete_messages(&mailbox, &server_uids)
@@ -974,6 +1210,51 @@ pub async fn delete_messages(
         invalidate_display_lru(&state, &folder_id, uid);
     }
     Ok(())
+}
+
+/// Expunge every message in the Trash folder and clear its local rows.
+/// Returns the number of cached messages removed.
+#[tauri::command]
+pub async fn empty_trash(state: State<'_, AppState>, folder_id: String) -> CmdResult<u32> {
+    let (account_config_id, account_db_id, mailbox) =
+        state.resolve_folder(&folder_id).map_err(err)?;
+    let folder = state
+        .store
+        .list_folders(&account_db_id)
+        .map_err(err)?
+        .into_iter()
+        .find(|folder| folder.id == folder_id)
+        .ok_or("folder not found")?;
+    if folder.role != MailboxRole::Trash {
+        return Err("only the Trash folder can be emptied".to_string());
+    }
+
+    let uids = state.store.message_uids(&folder_id).map_err(err)?;
+    let emptied = if let Ok(backend) = state.backend(&account_config_id).await {
+        backend.empty_mailbox(&mailbox).await.is_ok()
+    } else {
+        false
+    };
+    if let Some(OutboxOp::DeleteMessages {
+        mailbox,
+        server_uids,
+    }) = empty_trash_fallback(emptied, &mailbox, &uids)
+    {
+        // Queue the exact snapshot, never a mailbox-wide EmptyMailbox: a
+        // mailbox-wide expunge at replay time would also delete messages
+        // trashed on another device after this action.
+        state
+            .engine
+            .queue_delete_messages(&account_db_id, &mailbox, &server_uids)
+            .map_err(err)?;
+    }
+    for uid in &uids {
+        invalidate_display_lru(&state, &folder_id, *uid);
+    }
+    state
+        .store
+        .delete_messages_by_uids(&folder_id, &uids)
+        .map_err(err)
 }
 
 // ------------------------------------------------------------------
@@ -1199,6 +1480,7 @@ pub async fn add_account(
         default: is_default,
         imap: imap_with_secret,
         smtp: smtp_with_secret,
+        sieve: None,
         signature: None,
     };
 
@@ -1404,6 +1686,10 @@ fn summarize_outbox_entry(entry: OutboxEntry) -> OutboxSummaryDto {
         ),
         OutboxOp::SendMessage { .. } => ("Send", "Send a queued message".into()),
         OutboxOp::AppendSent { .. } => ("Sent copy", "Save a copy in Sent".into()),
+        OutboxOp::EmptyMailbox { mailbox } => (
+            "Empty Trash",
+            format!("Permanently delete every message in {mailbox}"),
+        ),
     };
     OutboxSummaryDto {
         id: entry.id,
@@ -2145,6 +2431,64 @@ pub fn reorder_rules(state: State<'_, AppState>, ids: Vec<String>) -> CmdResult<
     state.store.reorder_rules(&ids).map_err(err)
 }
 
+/// Apply the enabled rules to already-cached mail. Explicit user action:
+/// ignores the arrival backfill window and returns how many messages were
+/// touched.
+#[tauri::command]
+pub async fn run_rules_now(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> CmdResult<u32> {
+    let config = state.read_config();
+    let targets: Vec<(String, AccountConfig)> = match account_id {
+        Some(id) => {
+            let (key, account) = state.account(Some(&id)).map_err(err)?;
+            vec![(key, account)]
+        }
+        None => config
+            .accounts
+            .iter()
+            .map(|(id, account)| (id.clone(), account.clone()))
+            .collect(),
+    };
+    let mut applied = 0u32;
+    for (config_id, account) in targets {
+        let db_id = state
+            .store
+            .upsert_account(&config_id, &account.name, &account.email)
+            .map_err(err)?;
+        let engine = std::sync::Arc::clone(&state.engine);
+        let applied_for_account =
+            tokio::task::spawn_blocking(move || engine.run_rules_now(&config_id, &db_id))
+                .await
+                .map_err(err)?
+                .map_err(err)?;
+        applied = applied.saturating_add(applied_for_account);
+    }
+    Ok(applied)
+}
+
+/// Render the local rules into the account's ManageSieve `origami` script,
+/// upload it and activate it. Rules without a Sieve equivalent are reported,
+/// never partially applied.
+#[tauri::command]
+pub async fn sync_sieve(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> CmdResult<origami_core::sieve::SieveSyncReport> {
+    let (config_id, account) = state.account(Some(&account_id)).map_err(err)?;
+    let db_id = state
+        .store
+        .upsert_account(&config_id, &account.name, &account.email)
+        .map_err(err)?;
+    let rules = state.store.list_rules().map_err(err)?;
+    let folders = state.store.list_folders(&db_id).map_err(err)?;
+    tokio::task::spawn_blocking(move || origami_core::sieve::sync_rules(&account, &rules, &folders))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
 #[tauri::command]
 pub fn list_keywords(
     state: State<'_, AppState>,
@@ -2153,13 +2497,16 @@ pub fn list_keywords(
 }
 
 #[tauri::command]
-pub fn list_correspondents(
+pub async fn list_correspondents(
     state: State<'_, AppState>,
     limit: Option<u32>,
 ) -> CmdResult<Vec<origami_core::model::Correspondent>> {
-    state
-        .store
-        .list_correspondents(limit.unwrap_or(200))
+    // The address book scans every message's cached addresses; keep it off
+    // the GTK main thread like list_envelopes.
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.list_correspondents(limit.unwrap_or(200)))
+        .await
+        .map_err(err)?
         .map_err(err)
 }
 
@@ -2288,21 +2635,56 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
         .iter()
         .find(|mailbox| mailbox.role == MailboxRole::Drafts)
         .ok_or("Drafts mailbox not found")?;
+    let new_uid_validity = backend
+        .select_folder(&drafts.name, false)
+        .await
+        .map_err(err)?
+        .uid_validity;
     let new_uid = backend
         .append_message(&drafts.name, &raw, &[Flag::Draft])
         .await
         .map_err(err)?
         .ok_or("Drafts server did not return APPENDUID")?;
 
-    if let Some((old_account, old_mailbox, old_uid)) = state.store.draft_remote(&id).map_err(err)? {
-        if let Ok(old_backend) = state.backend(&old_account).await {
-            let _ = old_backend.delete_messages(&old_mailbox, &[old_uid]).await;
-        }
-    }
+    let remote_hash = origami_core::blob::hex_sha256(json.as_bytes());
+    let old_remote = state.store.draft_remote(&id).map_err(err)?;
+    // Point the row at the new copy before deleting the old one: a concurrent
+    // Drafts sync that sees the old UID vanish must not reconcile this row.
     state
         .store
-        .set_draft_remote(&id, &account_id, &drafts.name, new_uid)
-        .map_err(err)
+        .set_draft_remote(
+            &id,
+            &account_id,
+            &drafts.name,
+            new_uid,
+            Some(&remote_hash),
+            new_uid_validity,
+        )
+        .map_err(err)?;
+    if let Some(old) = old_remote {
+        if old.uid != new_uid {
+            let current_validity = if old.account_id == account_id && old.mailbox == drafts.name {
+                new_uid_validity
+            } else {
+                match state.backend(&old.account_id).await {
+                    Ok(old_backend) => old_backend
+                        .select_folder(&old.mailbox, false)
+                        .await
+                        .ok()
+                        .and_then(|info| info.uid_validity),
+                    Err(_) => None,
+                }
+            };
+            // A stale or unknown generation may now name a different message;
+            // leave the old copy on the server instead of deleting it.
+            if same_uid_generation(old.uid_validity, current_validity) {
+                if let Ok(old_backend) = state.backend(&old.account_id).await {
+                    let _ = old_backend.delete_messages(&old.mailbox, &[old.uid]).await;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2315,11 +2697,21 @@ pub async fn delete_composer_draft(
     // Local delete commits immediately; the remote copy is best-effort and
     // must not block the send-click path.
     state.store.delete_draft(&id).map_err(err)?;
-    if let Some((account_id, mailbox, uid)) = remote {
+    if let Some(remote) = remote {
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
-            if let Ok(backend) = state.backend(&account_id).await {
-                let _ = backend.delete_messages(&mailbox, &[uid]).await;
+            if let Ok(backend) = state.backend(&remote.account_id).await {
+                let current = backend
+                    .select_folder(&remote.mailbox, false)
+                    .await
+                    .ok()
+                    .and_then(|info| info.uid_validity);
+                // Never delete a UID whose mailbox has been renumbered.
+                if same_uid_generation(remote.uid_validity, current) {
+                    let _ = backend
+                        .delete_messages(&remote.mailbox, &[remote.uid])
+                        .await;
+                }
             }
         });
     }
@@ -2378,6 +2770,27 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uid_generation_guard_rejects_stale_or_unknown_mappings() {
+        assert!(same_uid_generation(Some(7), Some(7)));
+        assert!(!same_uid_generation(Some(7), Some(8)));
+        assert!(!same_uid_generation(None, Some(7)));
+        assert!(!same_uid_generation(Some(7), None));
+    }
+
+    #[test]
+    fn empty_trash_fallback_queues_only_the_snapshot() {
+        assert_eq!(
+            empty_trash_fallback(false, "Trash", &[3, 7]),
+            Some(OutboxOp::DeleteMessages {
+                mailbox: "Trash".to_string(),
+                server_uids: vec![3, 7],
+            })
+        );
+        assert!(empty_trash_fallback(true, "Trash", &[3]).is_none());
+        assert!(empty_trash_fallback(false, "Trash", &[]).is_none());
+    }
 
     #[test]
     fn dropped_file_mime_maps_extensions_case_insensitively() {

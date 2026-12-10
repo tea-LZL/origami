@@ -7,6 +7,13 @@
     requestDiscardComposer,
   } from "./stores.svelte";
 
+  const tabs = $derived(
+    app.value.composerSessions.filter(
+      (session) => app.value.heldSends[session.id] === undefined
+        && app.value.sendingComposerId !== session.id,
+    ),
+  );
+
   function title(session: ComposerSession): string {
     const subject = session.draft.subject.trim();
     if (subject) return subject;
@@ -59,9 +66,9 @@
   });
 </script>
 
-{#if app.value.composerSessions.length > 0}
+{#if tabs.length > 0}
   <div class="compose-tabs" role="group" aria-label="Open messages">
-    {#each app.value.composerSessions as session (session.id)}
+    {#each tabs as session (session.id)}
       {@const active = session.id === app.value.activeComposerId}
       <div class="tab" class:active>
         <button

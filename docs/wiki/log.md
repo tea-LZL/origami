@@ -2,7 +2,7 @@
 title: Log
 type: log
 status: current
-updated: 2026-12-05
+updated: 2026-12-08
 ---
 
 # Log
@@ -954,3 +954,225 @@ No schema change: the installed database stayed at v15 and no new backup was wri
 Installed `origami 0.9.3-8`; Preferences reports 0.9.3 and the live Rules tab shows the
 short copy, compact New-rule button, and seeded create-rule flow. `quick_check` remains
 `ok`.
+
+## [2026-12-07] feat | Right-click a folder to mark all of its mail read
+
+Every sidebar folder with unread mail now opens a context menu with **Mark all as read**
+(Other-role folders keep Subscribe/Rename/Delete; a read special-role folder opens no
+menu). `mark_folder_read` resolves the logical folder's physical sources and sends one
+mailbox-wide `STORE 1:* +FLAGS (\Seen)` per source, so server messages not yet cached
+are read too. When the server call fails, `update_flags_batch_with_outbox` writes the
+flag changes and every replay entry in one transaction and emits one outbox event. The
+UI clears badges optimistically (honouring the unread-only filter), then refreshes
+folder counts. No schema change. Verified with `svelte-check`, 279 Vitest tests, the
+four Playwright sidebar specs, `cargo clippy -D warnings`, and new store and wire tests
+for unseen-UID selection, the batched outbox, and the `1:*` STORE.
+
+## [2026-12-08] fix | Context menus now open at the pointer
+
+Folder and message context menus were positioned relative to the pane rather than the
+window, landing one titlebar height (~40 px) below the pointer. `.pane-row` kept a filled
+`surface-in` transform animation (`fill-mode: both`), and any transformed ancestor becomes
+the containing block for `position: fixed` descendants. Replaced it with an opacity-only
+`pane-in` fade so fixed menus anchor to the viewport. The sidebar Playwright spec now
+asserts the menu's top-left is within 2 px of the right-click point.
+
+## [2026-12-08] feat | Toggle the sidebar with Ctrl+B
+
+Added a `toggle-sidebar` command to the shortcut catalog at `Ctrl`/`Cmd`+`B`, routed
+through the same `toggleSidebar` store action as the titlebar button (persisting the
+workspace preset). Ctrl chords stay blocked while a composer is open, so TipTap keeps
+`Ctrl+B` for bold. Covered by the command-dispatch test and listed automatically in the
+Keyboard shortcuts sheet.
+
+## [2026-12-08] change | Flatten the reader and blend HTML mail into dark themes
+
+Dropped the floating message sheet: header, body, and attachment footer now sit on the
+app background with no card border, radius, or shadow. The header is compact — subject,
+sender/address, a one-line `to:` summary with a details chevron, and the date at the right;
+message actions are borderless icon buttons with hover fills. Plain-text bodies use the UI
+font instead of monospace.
+
+The email HTML keeps its own colors in every theme; an earlier same-day invert filter was
+removed after it distorted brand colors (KFC red became purple). The sanitized email canvas
+is transparent, so mail without its own body background blends into the app background. Verified by Vitest
+(`messageHtml`, `MessageView`), `svelte-check`, the read-mail/context-menu/a11y Playwright
+specs, and mock screenshots.
+
+## [2026-12-08] fix | Scroll, hover, send undo, recipient suggestions, and forward cleanup
+
+Removed `scroll-behavior: smooth` from `html`, made HTML-body wheel scrolls use
+`behavior: "auto"`, and dropped the VirtualList row background transition so hover and
+scrolling follow the pointer immediately. Recipient fields replace the native `<datalist>`
+with a themed combobox/listbox (filtered correspondents, arrow/Enter selection, click),
+matching the rest of the app. A held send now hides the composer immediately and shows a
+countdown **Undo** pill beside Compose; undoing reopens the draft, and the countdown still
+delivers on expiry. `lastNotice` toasts auto-dismiss after five seconds instead of waiting
+for a click. Forwards strip presentational `<style>`/`<script>`/`<link>` nodes and hidden
+preheader/preview elements before entering the composer, wrapping the original body in
+`origami-forwarded-body` so newsletter scaffolding cannot become visible text.
+
+## [2026-12-08] fix | Instant hover, immediate compose close, and a recency-ranked address book
+
+Removed the last transition on message rows, the unified sidebar row, and tag rows, and
+shortened the fast transition to 80 ms, so hover fills paint on the next frame. Send now
+hides the composer on the click (not when SMTP returns); the tab stays hidden until the
+send either succeeds or fails, and failures reopen the draft. The recipient address book
+now ranks outgoing contacts first (`Correspondent.sent_count`, from Sent To fields), then
+by newest message timestamp (`last_seen`), then frequency; sends merge their To/Cc/Bcc
+recipients into the in-memory list immediately. The address-book scan runs in
+`spawn_blocking` and is throttled to one refresh a minute. This fixes personal recipients such as
+`tea@tealzl.com` being buried below 200 newsletter senders; the local database held the
+sent copies, but the UI only loaded a frequency-capped list at startup.
+
+Verified with the store correspondent recency test, the full 283-test Vitest suite,
+`compose-send`/`read-mail` Playwright specs, and `cargo clippy`.
+
+## [2026-12-08] fix | Email canvas blends with the app background
+
+The sanitizer's end-of-body baseline forced `background-color:#fff !important`, which put
+a white strip above dark-mode newsletters and overrode their dark body fills. The email
+canvas now paints the active theme `--bg` (passed into the srcdoc), `body` and outer page
+wrappers (`center`, outer tables, first div) are forced transparent, and dimension-less
+blocked tracking pixels are dropped instead of painting white boxes. The outer selectors
+outrank newsletter class rules such as `.email-bg{background-color:#292929 !important}`.
+Verified by rendering the real GitHub Copilot newsletter in dark mode and sampling the
+canvas pixels against `--bg`.
+
+## [2026-12-10] feature | Empty Trash and rules run-now
+
+Added an explicit **Empty Trash** action (command palette, guarded to the Trash
+role) that expunges the mailbox server-side (`UID EXPUNGE 1:*` on UIDPLUS,
+mailbox-wide `EXPUNGE` otherwise), drops the cached rows and display entries,
+and queues an `EmptyMailbox` outbox op when the backend is unavailable. Rules
+gained a **Run on existing mail** button backed by `run_rules_now`, which
+evaluates every cached folder with `since: None` and stays idempotent for filing
+rules through recorded rule applications. The same work also landed `\Answered`
+and `$Forwarded` after send plus `$Junk`/`$NotJunk` on junk moves. Verified with
+`cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, 112
+origami-core tests, svelte-check, and the 293-test UI suite.
+
+## [2026-12-10] feature | HTML reply quoting
+
+Replies quoted `message.text` only, so HTML mail was flattened to an escaped
+text block. `ui/src/lib/reply.ts` now reuses the forward sanitizer
+(`buildHtmlBody`): the original HTML is quoted with scripts, styles, hidden
+preheaders, and unresolved `cid:` images removed; inline images are fetched and
+inlined as data URLs under the 5 MB cap; plain-text mail falls back to the
+escaped text body. The reader shows a "Preparing reply…" state while parts
+load. Verified with the new `reply.test.ts` unit tests, svelte-check, and the
+299-test UI suite.
+
+## [2026-12-10] feature | ManageSieve sync
+
+Rules gained an opt-in **Sync to server** action backed by
+`origami-core/src/sieve.rs`. The enabled rules are rendered into a ManageSieve
+script named `origami` and uploaded/activated (pimalaya `io-managesieve`), with
+connection defaults taken from the IMAP account (port 4190, STARTTLS) and an
+optional `[accounts.<name>.sieve]` override block. The mapping is rule-atomic:
+`from`/`to`/`subject`, bare terms, `is:` flags, `folder:INBOX`, move/junk,
+label and flag actions, and `stop` map to `header :contains`, `hasflag`,
+`fileinto` and `addflag`/`removeflag`; label/account/non-INBOX-folder/
+attachment conditions are reported as skipped. Required extensions are checked
+against the server's SIEVE capability list (and Junk's `$Junk`/`$NotJunk` now
+sets the `imap4flags` requirement). If no rule maps, nothing is uploaded and the
+existing script is left untouched (`uploaded: false`). Verified with eight
+generator tests, `cargo clippy --workspace`, 121 core + 31 app tests,
+svelte-check, and the 299-test UI suite.
+
+## [2026-12-10] feature | Forward as attachment
+
+Added a second forward mode that attaches the original raw message as
+`message/rfc822` (`<subject>.eml`) instead of inlining it. `get_message_raw`
+returns the base64 raw body from the local blob or calls `ensure_body` once;
+the composer opens with an empty body and the same `$Forwarded` origin marker.
+Exposed as Shift+F, a palette command, and a single-message context-menu item.
+Also added the ManageSieve dependency row to the protocol-dependencies entity
+(io-managesieve 0.6 / io-sasl 0.3 with pimalaya-stream 0.4 alongside 0.1).
+Verified with the new composer/context-menu/command tests and the full UI suite.
+
+## [2026-12-10] feature | Adopt server drafts into the composer
+
+Drafts created on the server (another client or install) now resume in
+Origami. `adopt_server_draft` parses the raw draft, maps To/Cc/Bcc, subject,
+HTML or plain body, threading, and non-inline attachments into a composer
+snapshot, and links the row to its remote UID; a new `draft_by_remote` lookup
+makes re-adoption return the same local row/tab. The reader shows **Edit draft**
+for Drafts/`\Draft` messages, backed by a palette command. Deleting a draft
+message from the Drafts folder now clears its linked local composer row (an open
+tab re-saves itself). Verified with a MIME adoption test, composer adoption
+tests, the Edit-draft command/button tests, and the full suites.
+
+## [2026-12-10] feature | Reconcile server-side draft deletion
+
+Linked composer drafts now track the hash of the snapshot last uploaded
+(`drafts.remote_hash`, schema v16). After every Drafts mailbox sync,
+`reconcile_remote_drafts` drops rows whose server draft vanished when their
+snapshot still matches that hash, and detaches locally edited rows from the
+dead remote so the next composer sync uploads them as a new draft instead of
+losing work. Adoption and `sync_composer_draft` record the hash; the explicit
+app-side draft deletion path still removes the row immediately. Verified with a
+store reconciliation test (clean orphan deleted, dirty orphan detached, present
+UID untouched) plus the full Rust/UI suites.
+
+## [2026-12-10] fix | Draft reconciliation race hardening
+
+Reconciliation now runs inside the delta sync's vanished loop for one confirmed
+UID at a time (`reconcile_vanished_draft`) instead of diffing the whole local
+UID set, so a concurrently uploaded draft that is not fetched yet can never be
+mistaken for a deleted one. `sync_composer_draft` sets the new remote mapping
+before deleting the old UID, making a concurrent expunge sync see the row
+pointing at the new copy. `remote_hash` is also present in the drafts CREATE
+TABLE, and a v15-to-v16 migration test drops/re-adds the column to prove the
+guarded ALTER reaches upgraded databases.
+
+## [2026-12-10] fix | Detach drafts on UIDVALIDITY reset
+
+A Drafts UIDVALIDITY change renumbers UIDs, and the delta vanished loop (the
+only reconciliation path) is skipped on FullResync. A later composer sync could
+therefore delete a stale UID that now names a different message. The FullResync
+arm now calls `detach_remote_drafts` for the mailbox before clearing and
+refetching: linked rows keep their local snapshots and lose
+account/mailbox/UID/hash, so the next composer sync appends fresh copies. Store
+test covers detaching only the targeted mailbox's links and keeping the local
+rows.
+
+## [2026-12-10] fix | Close the draft UIDVALIDITY window
+
+Draft mappings now persist the mailbox UIDVALIDITY generation
+(`drafts.remote_uid_validity`, schema v17). `sync_composer_draft` records the
+generation returned by `SELECT` for the new Drafts copy, and both the upload's
+old-copy deletion and `delete_composer_draft`'s discard delete verify the
+recorded generation against the server before issuing any UID delete. A NULL or
+stale generation skips the delete, so an autosave that runs before a Drafts
+folder sync observes a UIDVALIDITY reset can no longer expunge an unrelated
+message. The FullResync detach remains as the bulk safety net. Store round-trip,
+detach, reconciliation and v15 migration tests updated; app guard unit test
+added.
+
+## [2026-12-10] fix | Review follow-up: draft safety, rendering, Sieve parity
+
+Empty Trash now queues the captured snapshot as `DeleteMessages` instead of a
+mailbox-wide `EmptyMailbox`, so an offline empty can never expunge mail trashed
+later. Replies quote with remote images blocked and keep the skipped-part count
+on the text fallback; adopted drafts inline `cid:` parts as data URLs and the
+composer accepts base64 images. Email HTML derives its fallback text color from
+the canvas luminance and no longer overrides authored wrapper backgrounds;
+blocked-image removal is limited to provable 1x1 beacons. Sieve filing rules
+emit `stop;`, scripts use CRLF, and only `STORE.SILENT` is used for mailbox-wide
+flags. `run_rules_now` is inbox-first and reports distinct messages; the UID
+EXPUNGE path now has a wire test.
+
+## [2026-12-11] fix | Review follow-up: draft links, canvas contrast, compose parity
+
+FullResync now keeps draft links whose stored UIDVALIDITY generation matches the
+server and only detaches older/unknown generations, so drafts uploaded between a
+reset and the folder sync are not duplicated. Schema v18 adds a partial unique
+index on draft remote links; adoption returns the winning row if two entry points
+race. Email HTML with an authored page background keeps an opaque sheet with a
+dark fallback instead of inheriting the dark-theme canvas text; plain-only server
+drafts are adopted as plain text, and cid parts are inlined regardless of
+Content-Disposition (up to 5 MB). The held-send dock hides while composing and
+announces the hold once, Empty Trash no longer refills pages during the undo
+window and refreshes counts on failure, and failed mark-folder-read rolls back
+search/unified views.

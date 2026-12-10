@@ -6,18 +6,26 @@ vi.mock("./api", () => ({
     saveComposerDraft: vi.fn(),
     syncComposerDraft: vi.fn(),
     deleteComposerDraft: vi.fn(),
+    adoptServerDraft: vi.fn(),
     sendMessage: vi.fn(),
+    getMessageRaw: vi.fn().mockResolvedValue(""),
+    getCachedMessage: vi.fn().mockResolvedValue(null),
+    storeFlagsBatch: vi.fn().mockResolvedValue(undefined),
+    storeKeywordsBatch: vi.fn().mockResolvedValue(undefined),
     listFolders: vi.fn().mockResolvedValue([]),
   },
   onSyncEvent: vi.fn().mockResolvedValue(() => {}),
 }));
 
 import { api, type AccountDto, type SavedComposerDraft } from "./api";
+import type { Envelope } from "./types";
 import {
   activateComposer,
   app,
   discardComposer,
   flushComposerSave,
+  forwardAsAttachment,
+  adoptServerDraft,
   minimizeComposer,
   openComposer,
   requestDiscardComposer,
@@ -61,6 +69,10 @@ const saveDraft = vi.mocked(api.saveComposerDraft);
 const syncDraft = vi.mocked(api.syncComposerDraft);
 const deleteDraft = vi.mocked(api.deleteComposerDraft);
 const sendMessage = vi.mocked(api.sendMessage);
+const getMessageRaw = vi.mocked(api.getMessageRaw);
+const adoptDraftApi = vi.mocked(api.adoptServerDraft);
+const storeFlagsBatch = vi.mocked(api.storeFlagsBatch);
+const storeKeywordsBatch = vi.mocked(api.storeKeywordsBatch);
 
 describe("composer sessions", () => {
   beforeEach(() => {
@@ -289,6 +301,9 @@ describe("composer sessions", () => {
     expect(deleteDraft).toHaveBeenCalledWith(id);
     expect(app.value.composerSessions).toEqual([]);
     expect(app.value.lastNotice).toBe("Sending message…");
+    expect(app.value.correspondents).toContainEqual(
+      expect.objectContaining({ addr: "a@example.org", messageCount: 1 }),
+    );
     releaseDelete?.();
   });
 
@@ -318,6 +333,7 @@ describe("composer sessions", () => {
     expect(sendMessage).not.toHaveBeenCalled();
     expect(app.value.heldSends[id]).toBeTypeOf("number");
     expect(app.value.composerSessions).toHaveLength(1);
+    expect(app.value.activeComposerId).toBeNull();
 
     await vi.advanceTimersByTimeAsync(5_000);
 
@@ -334,12 +350,14 @@ describe("composer sessions", () => {
     const id = app.value.composerSessions[0].id;
 
     await sendComposer(id);
+    expect(app.value.activeComposerId).toBeNull();
     undoSend(id);
     await vi.advanceTimersByTimeAsync(10_000);
 
     expect(sendMessage).not.toHaveBeenCalled();
     expect(app.value.composerSessions).toHaveLength(1);
     expect(app.value.heldSends[id]).toBeUndefined();
+    expect(app.value.activeComposerId).toBe(id);
     expect(app.value.lastNotice).toBe("Send undone");
   });
 
@@ -381,5 +399,147 @@ describe("composer sessions", () => {
 
     await syncComposerNow("x");
     expect(app.value.composerSessions[0].syncState).toBe("synced");
+  });
+
+  it("marks_the_original_answered_after_a_reply_is_sent", async () => {
+    seedAccount();
+    openComposer(
+      { to: "a@example.org", subject: "Re: hi" },
+      {
+        inReplyTo: "<orig@example.org>",
+        references: ["<orig@example.org>"],
+        answered: [{ mailboxId: "inbox", serverUid: 7, flags: ["Seen"], keywords: [] }],
+      },
+    );
+    const id = app.value.composerSessions[0].id;
+
+    await sendComposer(id);
+
+    await vi.waitFor(() => {
+      expect(storeFlagsBatch).toHaveBeenCalledWith("inbox", "Answered", true, [
+        { serverUid: 7, flags: ["Seen", "Answered"] },
+      ]);
+    });
+  });
+
+  it("marks_the_original_forwarded_after_a_forward_is_sent", async () => {
+    seedAccount();
+    openComposer(
+      { to: "a@example.org", subject: "Fwd: hi" },
+      {
+        forwarded: [{ mailboxId: "inbox", serverUid: 9, flags: [], keywords: ["work"] }],
+      },
+    );
+    const id = app.value.composerSessions[0].id;
+
+    await sendComposer(id);
+
+    await vi.waitFor(() => {
+      expect(storeKeywordsBatch).toHaveBeenCalledWith("inbox", [
+        { serverUid: 9, flags: [], keywords: ["work", "$Forwarded"] },
+      ]);
+    });
+  });
+
+  it("forward_marker_uses_the_freshest_cached_flags", async () => {
+    seedAccount();
+    vi.mocked(api.getCachedMessage).mockResolvedValueOnce({
+      envelope: { flags: ["Seen"], keywords: ["keep"] },
+    } as never);
+    openComposer(
+      { to: "a@example.org", subject: "Fwd: hi" },
+      {
+        forwarded: [{ mailboxId: "inbox", serverUid: 9, flags: [], keywords: ["stale"] }],
+      },
+    );
+    const id = app.value.composerSessions[0].id;
+
+    await sendComposer(id);
+
+    await vi.waitFor(() => {
+      expect(storeKeywordsBatch).toHaveBeenCalledWith("inbox", [
+        { serverUid: 9, flags: ["Seen"], keywords: ["keep", "$Forwarded"] },
+      ]);
+    });
+  });
+
+  it("forwards_a_message_as_an_rfc822_attachment", async () => {
+    seedAccount();
+    const raw = "RnJvbTogYWxpY2VAZXhhbXBsZS5vcmcNCg0KYm9keQ==";
+    getMessageRaw.mockResolvedValue(raw);
+    const envelope: Envelope = {
+      id: "m1",
+      mailboxId: "inbox",
+      subject: "Quarterly report",
+      from: [{ name: "Alice", addr: "alice@example.org" }],
+      to: [],
+      date: null,
+      receivedAt: null,
+      flags: ["Seen"],
+      keywords: [],
+      hasAttachment: false,
+      size: 100,
+      serverUid: 7,
+      messageId: "<m1@example.org>",
+      threadId: null,
+      sources: [{ mailboxId: "inbox", serverUid: 7 }],
+    };
+
+    await forwardAsAttachment(envelope);
+
+    expect(getMessageRaw).toHaveBeenCalledWith("inbox", 7);
+    const session = app.value.composerSessions[0];
+    expect(session.draft.subject).toBe("Fwd: Quarterly report");
+    expect(session.draft.html).toBe("<p></p>");
+    expect(session.attachments).toEqual([
+      {
+        name: "Quarterly report.eml",
+        mime: "message/rfc822",
+        size: expect.any(Number),
+        dataBase64: raw,
+      },
+    ]);
+    expect(session.threading.forwarded?.[0]).toMatchObject({
+      mailboxId: "inbox",
+      serverUid: 7,
+    });
+  });
+
+  it("adopts_a_server_draft_once_and_reopens_its_tab", async () => {
+    seedAccount();
+    adoptDraftApi.mockResolvedValue({
+      id: "remote-7",
+      draft: saved({ to: "a@example.org", subject: "Resume me", html: "<p>hello</p>" }),
+    });
+    const envelope: Envelope = {
+      id: "m1",
+      mailboxId: "drafts",
+      subject: "Resume me",
+      from: [{ name: "Me", addr: "me@example.org" }],
+      to: [{ name: null, addr: "a@example.org" }],
+      date: null,
+      receivedAt: null,
+      flags: ["Draft"],
+      keywords: [],
+      hasAttachment: false,
+      size: 100,
+      serverUid: 7,
+      messageId: "<m1@example.org>",
+      threadId: null,
+      sources: [{ mailboxId: "drafts", serverUid: 7 }],
+    };
+
+    await adoptServerDraft(envelope);
+
+    expect(adoptDraftApi).toHaveBeenCalledWith("drafts", 7);
+    expect(app.value.composerSessions).toHaveLength(1);
+    expect(app.value.composerSessions[0].id).toBe("remote-7");
+    expect(app.value.composerSessions[0].draft.subject).toBe("Resume me");
+    expect(app.value.activeComposerId).toBe("remote-7");
+
+    await adoptServerDraft(envelope);
+
+    expect(app.value.composerSessions).toHaveLength(1);
+    expect(app.value.activeComposerId).toBe("remote-7");
   });
 });

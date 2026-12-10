@@ -20,7 +20,7 @@ import type { Envelope } from "./types";
 import type { MessageDto } from "./api";
 import { app } from "./stores.svelte";
 import * as stores from "./stores.svelte";
-import { commandChordLabel, dispatchCommand, paletteItems } from "./commands";
+import { commandChordLabel, catalog, dispatchCommand, paletteItems } from "./commands";
 
 function stubLocalStorage() {
   const values = new Map<string, string>();
@@ -175,6 +175,81 @@ describe("dispatchCommand", () => {
     expect(move).toHaveBeenCalledWith("Junk");
   });
 
+  it("offers_edit_draft_only_for_drafts", () => {
+    const adopt = vi.spyOn(stores, "adoptServerDraft").mockResolvedValue(undefined);
+    const command = catalog.find((item) => item.id === "edit-draft");
+    expect(command).toBeDefined();
+
+    app.value.message = loadedMessage("m1");
+    expect(command?.when()).toBe(false);
+
+    app.value.message = {
+      ...loadedMessage("m1"),
+      envelope: { ...loadedMessage("m1").envelope, flags: ["Draft"] },
+    };
+    expect(command?.when()).toBe(true);
+    command?.run();
+    expect(adopt).toHaveBeenCalled();
+  });
+
+  it("forwards_as_attachment_with_shift_f", () => {
+    const attach = vi.spyOn(stores, "forwardAsAttachment").mockResolvedValue(undefined);
+    app.value.message = loadedMessage("m1");
+    expect(dispatchCommand(keyEvent({ key: "F", shiftKey: true }))).toBe(true);
+    expect(attach).toHaveBeenCalled();
+  });
+
+  it("marks_not_junk_from_the_junk_folder", () => {
+    const move = vi.spyOn(stores, "moveSelectedToRole").mockResolvedValue(undefined);
+    app.value.selectedFolderId = "junk";
+    app.value.folders = [{
+      id: "junk",
+      accountId: "db-1",
+      name: "Junk",
+      role: "Junk",
+      subscribed: true,
+      total: 1,
+      unread: 1,
+      sourceIds: [],
+    }];
+    expect(dispatchCommand(keyEvent({ key: "J", shiftKey: true }))).toBe(true);
+    expect(move).toHaveBeenCalledWith("Inbox");
+  });
+
+  it("offers_empty_trash_only_in_the_trash_folder", () => {
+    const empty = vi.spyOn(stores, "emptyTrash").mockImplementation(() => {});
+    const command = catalog.find((item) => item.id === "empty-trash");
+    expect(command).toBeDefined();
+
+    app.value.selectedFolderId = "trash";
+    app.value.folders = [{
+      id: "trash",
+      accountId: "db-1",
+      name: "Trash",
+      role: "Trash",
+      subscribed: true,
+      total: 1,
+      unread: 0,
+      sourceIds: [],
+    }];
+    expect(command?.when()).toBe(true);
+    command?.run();
+    expect(empty).toHaveBeenCalled();
+
+    app.value.selectedFolderId = "inbox";
+    app.value.folders = [{
+      id: "inbox",
+      accountId: "db-1",
+      name: "INBOX",
+      role: "Inbox",
+      subscribed: true,
+      total: 1,
+      unread: 1,
+      sourceIds: [],
+    }];
+    expect(command?.when()).toBe(false);
+  });
+
   it("reply_keys_require_loaded_matching_message", () => {
     const reply = vi.spyOn(stores, "openReplyComposer");
     const forward = vi.spyOn(stores, "forwardMessage").mockResolvedValue(undefined);
@@ -225,6 +300,15 @@ describe("dispatchCommand", () => {
     app.value.commandPaletteOpen = false;
     expect(dispatchCommand(keyEvent({ key: "k", ctrlKey: true, metaKey: true }))).toBe(false);
     expect(app.value.commandPaletteOpen).toBe(false);
+  });
+
+  it("toggles_sidebar_with_ctrl_b_or_meta_b_but_not_both", () => {
+    app.value.sidebarCollapsed = false;
+    expect(dispatchCommand(keyEvent({ key: "b", ctrlKey: true }))).toBe(true);
+    expect(app.value.sidebarCollapsed).toBe(true);
+    expect(dispatchCommand(keyEvent({ key: "b", metaKey: true }))).toBe(true);
+    expect(app.value.sidebarCollapsed).toBe(false);
+    expect(dispatchCommand(keyEvent({ key: "b", ctrlKey: true, metaKey: true }))).toBe(false);
   });
 
   it("opens_shortcuts_with_question_mark", () => {

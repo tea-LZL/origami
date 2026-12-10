@@ -17,7 +17,6 @@
     scheduleComposerSave,
     sendComposer,
     syncComposerNow,
-    undoSend,
   } from "./stores.svelte";
   import Select from "./Select.svelte";
   import RecipientInput from "./RecipientInput.svelte";
@@ -34,25 +33,6 @@
     app.value.composerSessions.find((item) => item.id === app.value.activeComposerId) ?? null,
   );
   const sending = $derived(session !== null && app.value.sendingComposerId === session.id);
-  const heldDeadline = $derived(
-    session ? app.value.heldSends[session.id] : undefined,
-  );
-  const held = $derived(heldDeadline !== undefined);
-  let heldRemaining = $state(0);
-
-  $effect(() => {
-    const deadline = heldDeadline;
-    if (deadline === undefined) {
-      heldRemaining = 0;
-      return;
-    }
-    const tick = () => {
-      heldRemaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-    };
-    tick();
-    const timer = setInterval(tick, 250);
-    return () => clearInterval(timer);
-  });
   const confirmingDiscard = $derived(
     session !== null && app.value.discardConfirmId === session.id,
   );
@@ -107,7 +87,7 @@
     );
     const instance = new Editor({
       element: node,
-      extensions: [StarterKit.configure({ link: { openOnClick: false } }), Image],
+      extensions: [StarterKit.configure({ link: { openOnClick: false } }), Image.configure({ allowBase64: true })],
       content: initial?.draft.html ?? "<p></p>",
       editorProps: {
         attributes: {
@@ -518,10 +498,7 @@
     {/if}
 
     <footer>
-      {#if held}
-        <span class="sr-only" aria-live="polite">Send held for {app.value.sendDelay} seconds; choose Undo send to cancel.</span>
-        <span class="draft-state">Sending in {heldRemaining}s</span>
-      {:else if session.syncState === "error"}
+      {#if session.syncState === "error"}
         <button
           type="button"
           class="sync-retry"
@@ -541,26 +518,20 @@
         type="button"
         class="cancel"
         onclick={() => requestDiscardComposer(session!.id)}
-        disabled={sending || held}
+        disabled={sending}
       >
         Discard
       </button>
-      {#if held}
-        <button type="button" class="cancel" onclick={() => undoSend(session!.id)}>
-          Undo send
-        </button>
-      {:else}
-        <button
-          type="button"
-          class="send"
-          title="Send (Ctrl/Cmd+Enter)"
-          onclick={() => void sendComposer(session!.id)}
-          disabled={sending}
-        >
-          {sending ? "Sending…" : "Send"}
-          <span class="send-fold" aria-hidden="true"></span>
-        </button>
-      {/if}
+      <button
+        type="button"
+        class="send"
+        title="Send (Ctrl/Cmd+Enter)"
+        onclick={() => void sendComposer(session!.id)}
+        disabled={sending}
+      >
+        {sending ? "Sending…" : "Send"}
+        <span class="send-fold" aria-hidden="true"></span>
+      </button>
     </footer>
     </div>
   </div>

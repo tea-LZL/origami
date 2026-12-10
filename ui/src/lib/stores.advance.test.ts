@@ -6,6 +6,7 @@ vi.mock("./api", () => ({
     getMessage: vi.fn(),
     storeFlags: vi.fn().mockResolvedValue(undefined),
     storeFlagsBatch: vi.fn().mockResolvedValue(undefined),
+    storeKeywordsBatch: vi.fn().mockResolvedValue(undefined),
     listFolders: vi.fn().mockResolvedValue([]),
     listEnvelopes: vi.fn().mockResolvedValue([]),
     listUnifiedInbox: vi.fn().mockResolvedValue([]),
@@ -14,6 +15,7 @@ vi.mock("./api", () => ({
     prefetchDisplay: vi.fn().mockResolvedValue(undefined),
     moveMessages: vi.fn().mockResolvedValue(undefined),
     deleteMessages: vi.fn().mockResolvedValue(undefined),
+    emptyTrash: vi.fn().mockResolvedValue(0),
     threadEnvelopes: vi.fn().mockResolvedValue([]),
   },
   onSyncEvent: vi.fn().mockResolvedValue(() => {}),
@@ -23,7 +25,9 @@ import { api } from "./api";
 import type { MessageDto } from "./api";
 import {
   app,
+  emptyTrash,
   moveEnvelopeToRole,
+  refreshAfterRules,
   moveSelectedToRole,
   openEnvelopeFullApp,
   selectEnvelopeExclusive,
@@ -299,5 +303,88 @@ describe("auto-advance after destructive actions", () => {
     toggleSidebar();
     expect(app.value.sidebarCollapsed).toBe(false);
     expect(app.value.listCollapsed).toBe(true);
+  });
+
+  it("junk_move_marks_the_keyword_before_moving", async () => {
+    app.value.folders = [folder("inbox", "Inbox"), folder("junk", "Junk")];
+    app.value.envelopes = [env("a")];
+    app.value.selectedEnvelope = app.value.envelopes[0]!;
+    app.value.selectedMessageIds = ["a"];
+
+    await moveSelectedToRole("Junk");
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(api.storeKeywordsBatch).toHaveBeenCalledWith("inbox", [
+      { serverUid: 1, flags: [], keywords: ["$Junk"] },
+    ]);
+    expect(api.moveMessages).toHaveBeenCalledWith("inbox", "junk", [1]);
+    expect(vi.mocked(api.storeKeywordsBatch).mock.invocationCallOrder[0]!)
+      .toBeLessThan(vi.mocked(api.moveMessages).mock.invocationCallOrder[0]!);
+  });
+
+  it("not_junk_marks_not_junk_and_moves_to_inbox", async () => {
+    app.value.folders = [folder("inbox", "Inbox"), folder("junk", "Junk")];
+    const junk = {
+      ...env("a"),
+      mailboxId: "junk",
+      sources: [{ mailboxId: "junk", serverUid: 1 }],
+      keywords: ["$Junk"],
+    };
+    app.value.envelopes = [junk];
+    app.value.selectedEnvelope = junk;
+    app.value.selectedMessageIds = ["a"];
+
+    await moveSelectedToRole("Inbox");
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(api.storeKeywordsBatch).toHaveBeenCalledWith("junk", [
+      { serverUid: 1, flags: [], keywords: ["$NotJunk"] },
+    ]);
+    expect(api.moveMessages).toHaveBeenCalledWith("junk", "inbox", [1]);
+    expect(vi.mocked(api.storeKeywordsBatch).mock.invocationCallOrder[0]!)
+      .toBeLessThan(vi.mocked(api.moveMessages).mock.invocationCallOrder[0]!);
+  });
+
+  it("empty_trash_runs_only_after_the_undo_window", async () => {
+    app.value.folders = [folder("inbox", "Inbox"), folder("trash", "Trash")];
+    app.value.selectedFolderId = "trash";
+    app.value.envelopes = [env("a"), env("b")];
+
+    emptyTrash();
+    expect(api.emptyTrash).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(api.emptyTrash).toHaveBeenCalledWith("trash");
+  });
+
+  it("empty_trash_failure_refreshes_folder_counts", async () => {
+    app.value.folders = [folder("inbox", "Inbox"), folder("trash", "Trash")];
+    app.value.selectedFolderId = "trash";
+    app.value.envelopes = [env("a")];
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    vi.mocked(api.emptyTrash).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(api.listEnvelopes).mockResolvedValueOnce([]);
+    vi.mocked(api.listFolders).mockResolvedValueOnce(app.value.folders);
+
+    emptyTrash();
+    await vi.advanceTimersByTimeAsync(6000);
+    await vi.waitFor(() => expect(api.listFolders).toHaveBeenCalled());
+
+    expect(api.emptyTrash).toHaveBeenCalledWith("trash");
+  });
+
+  it("refresh_after_rules_reloads_the_selected_folder", async () => {
+    app.value.folders = [folder("inbox", "Inbox")];
+    app.value.selectedFolderId = "inbox";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    vi.mocked(api.listFolders).mockResolvedValue(app.value.folders);
+    vi.mocked(api.listEnvelopes).mockResolvedValue([]);
+
+    await refreshAfterRules();
+
+    expect(api.listFolders).toHaveBeenCalled();
+    expect(api.listEnvelopes).toHaveBeenCalledWith("inbox", 1, 200, false);
   });
 });

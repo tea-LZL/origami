@@ -825,6 +825,7 @@ mod tests {
                     secret: Some(Secret::Raw { raw: "p".into() }),
                 }),
                 smtp: None,
+                sieve: None,
                 signature: None,
             },
         );

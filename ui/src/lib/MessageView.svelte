@@ -3,6 +3,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     app,
+    adoptServerDraft,
     clearMessageView,
     closeFullAppReader,
     forwardMessage,
@@ -38,6 +39,8 @@
   let allowedRemoteOrigins = $state<string[]>([]);
   let senderRemoteContentAllowed = $state(false);
   let forwarding = $state(false);
+  let replying = $state(false);
+  let adoptingDraft = $state(false);
   let emailFrame: HTMLIFrameElement | null = null;
   let bodyEl: HTMLDivElement | null = $state(null);
   let frameHeight = $state<number | null>(null);
@@ -53,6 +56,23 @@
   } | null>(null);
   let busyIndex = $state<number | null>(null);
   let busyMode = $state<"view" | "open" | null>(null);
+  let canvasColor = $state("#ffffff");
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const update = () => {
+      canvasColor = getComputedStyle(document.documentElement)
+        .getPropertyValue("--bg")
+        .trim() || "#ffffff";
+    };
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  });
 
   function focusNode(node: HTMLElement) {
     node.focus();
@@ -174,6 +194,7 @@
     return html ? sanitizeMessageHtml(html, {
       allowRemoteImages: remoteContentAllowed || senderRemoteContentAllowed,
       allowedOrigins: new Set(allowedRemoteOrigins),
+      canvasColor,
     }, app.value.message?.envelope.id) : {
       html: "",
       srcdoc: "",
@@ -271,6 +292,17 @@
     && app.value.searchQuery.trim() === "",
   );
 
+  const inJunkFolder = $derived(
+    app.value.folders.find((folder) => folder.id === app.value.selectedFolderId)?.role === "Junk"
+    && app.value.searchQuery.trim() === "",
+  );
+
+  const isDraftMessage = $derived(
+    ((app.value.message?.envelope ?? app.value.selectedEnvelope)?.flags.includes("Draft") ?? false)
+    || (app.value.searchQuery.trim() === ""
+      && app.value.folders.find((folder) => folder.id === app.value.selectedFolderId)?.role === "Drafts"),
+  );
+
   function headerEnvelope() {
     return app.value.message?.envelope ?? app.value.selectedEnvelope;
   }
@@ -320,6 +352,26 @@
       await forwardMessage();
     } finally {
       forwarding = false;
+    }
+  }
+
+  async function startReply(mode: "reply" | "replyAll") {
+    if (replying) return;
+    replying = true;
+    try {
+      await openReplyComposer(mode);
+    } finally {
+      replying = false;
+    }
+  }
+
+  async function editDraft() {
+    if (adoptingDraft) return;
+    adoptingDraft = true;
+    try {
+      await adoptServerDraft();
+    } finally {
+      adoptingDraft = false;
     }
   }
 
@@ -437,18 +489,38 @@
               >Text</button>
             </div>
           {/if}
+          <span class="sep" aria-hidden="true"></span>
+          {#if isDraftMessage}
+            <button
+              type="button"
+              class="icon"
+              aria-label="Edit draft"
+              title={titled("edit-draft", "Edit draft")}
+              disabled={adoptingDraft}
+              onclick={() => void editDraft()}
+            >
+              <ActionIcon name="drafts" />
+            </button>
+            <span class="sep" aria-hidden="true"></span>
+          {/if}
           <button
             type="button"
-            class:active={detailsOpen}
-            aria-expanded={detailsOpen}
-            aria-pressed={detailsOpen}
-            onclick={() => detailsOpen = !detailsOpen}
-          >Details</button>
-          <span class="sep" aria-hidden="true"></span>
-          <button type="button" class="icon" aria-label="Reply" title={titled("reply", "Reply")} onclick={() => openReplyComposer("reply")}>
+            class="icon"
+            aria-label="Reply"
+            title={replying ? "Preparing reply…" : titled("reply", "Reply")}
+            disabled={replying}
+            onclick={() => void startReply("reply")}
+          >
             <ActionIcon name="reply" />
           </button>
-          <button type="button" class="icon" aria-label="Reply all" title={titled("reply-all", "Reply all")} onclick={() => openReplyComposer("replyAll")}>
+          <button
+            type="button"
+            class="icon"
+            aria-label="Reply all"
+            title={replying ? "Preparing reply…" : titled("reply-all", "Reply all")}
+            disabled={replying}
+            onclick={() => void startReply("replyAll")}
+          >
             <ActionIcon name="reply-all" />
           </button>
           <button
@@ -474,7 +546,13 @@
           >
             <ActionIcon name="trash" />
           </button>
-          <button type="button" class="icon" aria-label="Junk" title={titled("junk", "Junk")} onclick={() => moveEnvelopeToRole(env, "Junk")}>
+          <button
+            type="button"
+            class="icon"
+            aria-label={inJunkFolder ? "Not junk" : "Junk"}
+            title={titled(inJunkFolder ? "not-junk" : "junk", inJunkFolder ? "Not junk" : "Junk")}
+            onclick={() => moveEnvelopeToRole(env, inJunkFolder ? "Inbox" : "Junk")}
+          >
             <ActionIcon name="junk" />
           </button>
           <span class="sep" aria-hidden="true"></span>
@@ -503,6 +581,22 @@
         {:else}
           <span>Stored locally</span>
         {/if}
+      </div>
+      <div class="recipients">
+        {#if env.to.length > 0}
+          <span class="to-label">to:</span>
+          <span class="to-value" title={addressText(env.to)}>{addressText(env.to)}</span>
+        {/if}
+        <button
+          type="button"
+          class="details-toggle"
+          class:active={detailsOpen}
+          aria-expanded={detailsOpen}
+          aria-pressed={detailsOpen}
+          aria-label="Details"
+          title="Message details"
+          onclick={() => detailsOpen = !detailsOpen}
+        ><span aria-hidden="true">▾</span></button>
       </div>
       {#if headers && detailsOpen}
         <dl class="details">
@@ -673,7 +767,7 @@
     flex-direction: column;
     background: transparent;
     overflow: hidden;
-    padding: 24px 32px;
+    padding: 12px 24px 0;
   }
   .message > header,
   .message > footer {
@@ -684,12 +778,7 @@
   }
   .message > header {
     position: relative;
-    padding: 24px 30px 16px;
-    border: 1px solid var(--glass-border);
-    border-bottom-color: var(--glass-border);
-    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-    background: var(--glass-strong);
-    box-shadow: var(--shadow-sheet), inset 0 1px var(--paper-highlight);
+    padding: 8px 16px 4px;
   }
   .message > .body {
     flex: 1;
@@ -701,12 +790,7 @@
     overflow: hidden;
     max-width: min(100%, var(--message-measure));
     margin-inline: auto;
-    padding: 18px 30px 28px;
-    border-inline: 1px solid var(--glass-border);
-    border-bottom: 1px solid var(--glass-border);
-    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
-    background: var(--glass-strong);
-    box-shadow: inset 0 1px var(--paper-highlight);
+    padding: 4px 16px 24px;
     animation: fade-in var(--transition-fast) both;
   }
   .message > .body.scrollable {
@@ -781,9 +865,9 @@
   .message-actions button {
     min-height: 30px;
     padding: 4px 9px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: color-mix(in oklab, var(--bg-sunken) 82%, var(--bg-raised));
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
     color: var(--fg-muted);
     font-size: var(--fs-11);
     font-weight: 600;
@@ -792,23 +876,24 @@
     width: 30px;
     min-height: 30px;
     padding: 0;
+    border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
-  .message-actions .sep { width: 1px; align-self: stretch; min-height: 16px; background: var(--border); margin: 0 1px; }
-  .message-actions button:hover { border-color: var(--accent); color: var(--accent); background: color-mix(in oklab, var(--accent) 7%, var(--bg-raised)); }
-  .message-actions button.active { border-color: var(--accent); color: var(--accent); background: color-mix(in oklab, var(--accent) 12%, var(--bg-raised)); }
+  .message-actions .sep { width: 1px; align-self: stretch; min-height: 16px; background: color-mix(in oklab, var(--border) 70%, transparent); margin: 0 1px; }
+  .message-actions button:hover { color: var(--fg); background: var(--bg-sunken); }
+  .message-actions button.active { color: var(--accent); background: color-mix(in oklab, var(--accent) 12%, transparent); }
   .content-mode {
     display: inline-flex;
-    border: 1px solid var(--border);
+    gap: 2px;
+    border: 0;
     border-radius: var(--radius-sm);
-    overflow: hidden;
-    background: var(--bg-sunken);
+    background: transparent;
   }
-  .content-mode button { border: 0; border-radius: 0; min-height: 28px; padding: 4px 10px; }
-  .content-mode button.active { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
-  .content-mode button.active:hover { background: var(--accent-hover); color: var(--accent-fg); }
+  .content-mode button { border: 0; border-radius: var(--radius-sm); min-height: 28px; padding: 4px 10px; }
+  .content-mode button.active { background: color-mix(in oklab, var(--accent) 14%, transparent); color: var(--accent); border-color: transparent; }
+  .content-mode button.active:hover { background: color-mix(in oklab, var(--accent) 20%, transparent); color: var(--accent); }
   .meta {
     color: var(--fg-muted);
     display: flex;
@@ -825,11 +910,46 @@
   }
   .meta .from { color: var(--fg); font-weight: 600; }
   .meta .address { color: var(--fg-subtle); overflow-wrap: anywhere; user-select: text; }
+  .meta .date { margin-left: auto; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+  .meta .date::before { content: none; }
   .meta [role="status"] { color: var(--fg-subtle); }
+  .recipients {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 24px;
+    margin: 0 0 10px;
+    color: var(--fg-muted);
+    font-size: var(--fs-12);
+  }
+  .recipients .to-label { color: var(--fg-subtle); }
+  .recipients .to-value {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+  }
+  .details-toggle {
+    flex: 0 0 auto;
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    border: 1px solid transparent;
+    border-radius: 50%;
+    color: var(--fg-muted);
+    font-size: 12px;
+    line-height: 1;
+  }
+  .details-toggle:hover { background: var(--bg-sunken); color: var(--fg); }
+  .details-toggle.active { background: color-mix(in oklab, var(--accent) 12%, transparent); color: var(--accent); }
+  .details-toggle span { transition: transform var(--transition-fast); }
+  .details-toggle.active span { transform: rotate(180deg); }
   .details {
     display: grid;
     gap: 5px;
-    margin: -6px 0 18px;
+    margin: 0 0 16px;
     padding: 10px 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
@@ -844,18 +964,15 @@
     flex-shrink: 0;
     width: 100%;
     max-width: min(100%, var(--message-measure));
-    margin: 0 auto;
-    padding: 9px 30px;
-    border: 0;
-    border-inline: 1px solid var(--glass-border);
-    border-bottom: 1px solid var(--glass-border);
-    border-radius: 0;
+    margin: 0 auto 10px;
+    padding: 8px 12px;
+    border: 1px solid color-mix(in oklab, var(--accent) 26%, var(--border));
+    border-radius: var(--radius-md);
     display: flex;
     flex-wrap: wrap;
     gap: 6px 12px;
     align-items: baseline;
-    background: color-mix(in oklab, var(--accent) 7%, var(--glass-strong));
-    box-shadow: inset 0 1px var(--paper-highlight);
+    background: color-mix(in oklab, var(--accent) 6%, transparent);
     color: var(--fg-muted);
     font-size: var(--fs-11);
   }
@@ -886,8 +1003,8 @@
     color: var(--warning);
   }
   .parse-warning {
-    background: color-mix(in oklab, var(--danger) 7%, var(--glass-strong));
-    border-bottom-color: color-mix(in oklab, var(--danger) 38%, var(--glass-border));
+    background: color-mix(in oklab, var(--danger) 6%, transparent);
+    border-color: color-mix(in oklab, var(--danger) 38%, var(--border));
   }
   .conversation {
     margin: 0 0 14px;
@@ -922,11 +1039,11 @@
     flex: 1 1 auto;
     min-height: 180px;
     width: 100%;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     overflow: hidden;
-    border: 1px solid var(--glass-border);
-    background: #ffffff;
-    box-shadow: var(--shadow-sheet);
+    border: 0;
+    background: transparent;
+    box-shadow: none;
   }
   .frame-wrap.measured { flex: 0 0 auto; max-height: 100%; }
   .email-frame {
@@ -935,14 +1052,14 @@
     width: 100%;
     height: 100%;
     border: 0;
-    background: #ffffff;
+    background: var(--bg);
   }
   .text {
     margin: 0 auto;
     max-width: min(100%, 78ch);
-    font-family: var(--font-mono);
+    font-family: var(--font-ui);
     font-size: var(--fs-14);
-    line-height: 1.6;
+    line-height: 1.65;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     padding-bottom: 18px;
@@ -955,12 +1072,8 @@
     color: var(--fg-subtle);
   }
   footer {
-    margin-top: 32px;
-    padding: 18px 30px 26px;
-    border: 1px solid var(--glass-border);
-    border-radius: var(--radius-lg);
-    background: var(--glass-strong);
-    box-shadow: var(--shadow-sheet), inset 0 1px var(--paper-highlight);
+    margin-top: 24px;
+    padding: 12px 16px 18px;
   }
   footer h2 { font-size: var(--fs-13); text-transform: uppercase; color: var(--fg-muted); margin: 0 0 8px; }
   footer ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; }

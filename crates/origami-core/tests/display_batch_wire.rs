@@ -385,6 +385,7 @@ async fn failed_batch_falls_back_to_per_message_fetches() {
         default: false,
         imap: Some(test_config(port)),
         smtp: None,
+        sieve: None,
         signature: None,
     };
     let cached = engine

@@ -2,10 +2,12 @@
 title: Local rules and auto-filing
 type: architecture
 status: current
-updated: 2026-12-06
+updated: 2026-12-10
 sources:
   - docs/superpowers/specs/2026-12-01-rules-design.md
   - crates/origami-core/src/rules.rs
+  - crates/origami-core/src/sieve.rs
+  - crates/origami-core/src/config.rs
   - crates/origami-core/src/store.rs
   - crates/origami-core/src/sync.rs
   - crates/origami-app/src/commands.rs
@@ -15,9 +17,12 @@ sources:
 
 # Local rules and auto-filing
 
-Ordered, local filters that file, label, and flag **newly arrived** mail. Conditions use
-the same query language as search; actions reuse the existing local store and offline
-outbox. There is no ManageSieve or server-side filtering ([[sync-engine]]).
+Ordered, local filters that file, label, and flag **newly arrived** mail. An
+explicit **Run on existing mail** action applies the enabled rules to cached
+mail on demand, and **Sync to server** mirrors the supported subset into a
+ManageSieve script. Conditions use the same query language as search; actions
+reuse the existing local store and offline outbox. Local evaluation remains the
+source of truth; server-side filtering is opt-in ([[sync-engine]]).
 
 ## Model
 
@@ -74,14 +79,48 @@ conditions that would match everything are refused at save time.
 7. The folder checkpoint advances to the highest UID **fetched** in the pass, not the
    highest surviving row, so filing the newest arrival cannot regress `last_uid`
    ([[sync-engine]]).
-6. Bulk passes skip messages older than seven days (`RULE_BACKFILL_WINDOW_SECS`), so
-   connecting a large account cannot reorganise its archive. Existing mail is never
-   backfilled; "run now" is not implemented.
+6. Bulk arrival passes skip messages older than seven days (`RULE_BACKFILL_WINDOW_SECS`), so
+   connecting a large account cannot reorganise its archive. Existing mail is only touched
+   by the explicit **Run on existing mail** action (`run_rules_now`), which evaluates every
+   cached folder with `since: None`; filing rules skip logical messages already recorded, so
+   repeated runs are idempotent. Non-filing actions (flags, labels) simply re-apply.
 
 A moved message emits no `NewEnvelope`, so desktop notifications cannot fire for mail
 that was filed away. A mark-read rule emits the final row, and the existing
 `should_notify` policy suppresses the notification. Rule failures surface through
 `SyncEvent::Error` and never abort the folder sync.
+
+## Server-side Sieve sync
+
+`crates/origami-core/src/sieve.rs` renders the enabled rules into a ManageSieve
+script named `origami`, uploads it (`PUTSCRIPT`) and activates it (`SETACTIVE`).
+The server compiles the script during upload, so a rejected script surfaces as an
+error. Only the `origami` script is ever touched.
+
+Connection details default to the account's IMAP host and credentials on port
+4190 with STARTTLS. An optional `[accounts.<name>.sieve]` block overrides `host`,
+`port`, `tls`, `starttls`, `auth`, `username`, and `secret`
+(`crates/origami-core/src/config.rs`). Cleartext authentication is refused unless
+both `tls` and `starttls` are explicitly false.
+
+The mapping is conservative and rule-atomic: each rule is either rendered
+completely or reported as skipped with a reason.
+
+- Conditions: `from:`/`to:`/`subject:` become `header :contains`; bare terms
+  match any of From/To/Subject; `is:unread`/`is:read`/`is:starred` use `hasflag`;
+  `folder:INBOX` is dropped (delivery runs at INBOX). `label:`/`tag:`,
+  `account:`, non-INBOX `folder:`, and `has:attachment` are unsupported.
+- Actions: `move` → `fileinto`; `junk` → `fileinto` plus `$Junk`/`- $NotJunk`;
+  mark read/unread/flag/unflag and labels → `addflag`/`removeflag`; `stop` → `stop`.
+- A filing rule (move or junk) always ends with `stop;`, matching the local engine,
+  which hides filed messages from later rules.
+- `junk` adds `$Junk`/`- $NotJunk` only when the server advertises `imap4flags`;
+  without it the rule still files to Junk and is reported as synced, with the
+  keyword steps omitted.
+- The server's `SIEVE` capability list gates extensions: `fileinto` for moves,
+  `imap4flags` for flag/label conditions and actions.
+- If no enabled rule maps, nothing is uploaded and the existing server script is
+  left untouched; the report carries `uploaded: false`.
 
 ## Authoring UI
 
@@ -90,11 +129,14 @@ stop badge, condition and action summary, move up/down, edit, delete; editor wit
 debounced rule-mode preview (count + five rows), folder and label pickers, and the
 same caps as the backend. The message context menu's **Create rule from sender…** opens
 the Rules tab with a `from:<address>` condition and the sender's name; the action starts
-as mark-read and can be changed to move, Junk, or labels. The list is a new-mail-only
-surface.
+as mark-read and can be changed to move, Junk, or labels. Arrival evaluation is
+new-mail-only; the header's **Run on existing mail** button applies the enabled rules
+to already-cached mail and reports how many messages matched. **Sync to server**
+uploads the enabled rules as the active `origami` Sieve script (account selector
+when there are several) and lists skipped rules with reasons.
 
-Commands: `list_rules`, `save_rule`, `delete_rule`, `reorder_rules`, `preview_rule`
-(`crates/origami-app/src/commands.rs`).
+Commands: `list_rules`, `save_rule`, `delete_rule`, `reorder_rules`, `preview_rule`,
+`run_rules_now`, `sync_sieve` (`crates/origami-app/src/commands.rs`).
 
 ## Tests
 

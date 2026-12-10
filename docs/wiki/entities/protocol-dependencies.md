@@ -2,9 +2,10 @@
 title: Protocol dependencies
 type: entity
 status: current
-updated: 2026-09-12
+updated: 2026-12-10
 sources:
   - crates/origami-core/Cargo.toml
+  - crates/origami-core/src/sieve.rs
   - docs/adr/0002-backend-trait.md
   - docs/PLAN.md
 ---
@@ -17,7 +18,14 @@ The pimalaya protocol stack, isolated behind Origami traits ([[adr-0002-backend-
 |---|---|---|
 | `io-imap` | git rev `f57418aebc1491cdc0aed4135d5627f3349370db` | `client`, `rustls-ring`, `scram`; IDLE, CONDSTORE/QRESYNC, UIDPLUS, MOVE, SORT/THREAD, OAUTHBEARER/XOAUTH2, SCRAM |
 | `io-smtp` | `0.2` | `client`, `rustls-ring`, `scram` |
-| `pimalaya-stream` | `0.1` | `std`, `rustls-ring`; TLS plumbing |
+| `io-managesieve` | `0.6` | `client`, `std`, `rustls-ring`; ManageSieve PUTSCRIPT/SETACTIVE for Sieve sync; pulls pimalaya-stream **0.4** |
+| `io-sasl` | `0.3` | `client`; ManageSieve SASL credentials |
+| `pimalaya-stream` | `0.1` | `std`, `rustls-ring`; TLS plumbing for io-imap/io-smtp |
+
+`io-managesieve` 0.6 needs pimalaya-stream 0.4 while the pinned io-imap/io-smtp
+stack stays on 0.1; both stream versions coexist. The 0.4 crate is aliased as
+`pimalaya-stream-04` only to name `Proxy::None`, matching IMAP/SMTP's direct
+connections instead of the environment proxy ([[rules]]).
 
 Supporting crates: `mail-parser` (0.11) and `mail-builder` (0.4) for MIME,
 `rfc2047-decoder` for headers, `imap-codec 2.0-alpha` under `io-imap`.

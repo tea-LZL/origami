@@ -85,6 +85,26 @@ describe("buildForward", () => {
     expect(result.skipped).toBe(0);
   });
 
+  it("drops newsletter styles, scripts, and hidden preheaders from the forward", async () => {
+    const result = await buildForward(
+      message({
+        html: '<style>.pre{display:none}</style>'
+          + '<div class="preheader">Hidden preview</div>'
+          + '<div style="display: none">Also hidden</div>'
+          + '<script>var sectionWidth = 624;</script>'
+          + '<p>Visible body</p>',
+      }),
+      fetcher({ 0: "aW1n", 1: "cGRm" }),
+    );
+
+    expect(result.html).not.toContain("Hidden preview");
+    expect(result.html).not.toContain("Also hidden");
+    expect(result.html).not.toContain("sectionWidth");
+    expect(result.html).not.toContain("display:none");
+    expect(result.html).toContain("Visible body");
+    expect(result.html).toContain('<div class="origami-forwarded-body">');
+  });
+
   it("keeps an oversized inline image as a file attachment", async () => {
     const oversized = { ...inlineImage, size: INLINE_IMAGE_MAX_BYTES + 1 };
     const result = await buildForward(

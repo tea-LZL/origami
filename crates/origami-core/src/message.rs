@@ -28,6 +28,10 @@ pub struct AttachmentMeta {
 #[serde(rename_all = "camelCase")]
 pub struct MessageHeaders {
     pub cc: Vec<Address>,
+    /// Blind-copy recipients. Usually empty on received mail (servers and
+    /// senders strip the header), but present on server-side drafts.
+    #[serde(default)]
+    pub bcc: Vec<Address>,
     pub reply_to: Vec<Address>,
     pub sender: Vec<Address>,
     pub message_id: Option<String>,
@@ -394,6 +398,7 @@ pub fn body_text_for_index(parsed: &ParsedMessage) -> String {
 fn message_headers(message: &mail_parser::Message<'_>) -> MessageHeaders {
     MessageHeaders {
         cc: address_list(message.cc()),
+        bcc: address_list(message.bcc()),
         reply_to: address_list(message.reply_to()),
         sender: address_list(message.sender()),
         message_id: message.message_id().map(normalize_header_id),
@@ -672,5 +677,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, b"hello");
+    }
+
+    #[test]
+    fn headers_without_bcc_deserialize_from_old_cache() {
+        // `bcc` was added after parsed-message caches existed; old JSON must
+        // keep loading instead of failing the whole message.
+        let headers: MessageHeaders = serde_json::from_str(
+            r#"{"cc":[],"replyTo":[],"sender":[],"messageId":null,"inReplyTo":[],"references":[],"listUnsubscribe":[],"authenticationResults":null}"#,
+        )
+        .expect("old cached headers");
+        assert!(headers.bcc.is_empty());
     }
 }

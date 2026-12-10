@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Envelope, Flag, Mailbox } from "./types";
+import type { ComposerOriginMessage, Envelope, Flag, Mailbox } from "./types";
 
 export interface AccountDto {
   id: string;
@@ -54,6 +54,7 @@ export interface AttachmentMeta {
 
 export interface MessageHeaders {
   cc: { name: string | null; addr: string }[];
+  bcc?: { name: string | null; addr: string }[];
   replyTo: { name: string | null; addr: string }[];
   sender: { name: string | null; addr: string }[];
   messageId: string | null;
@@ -127,6 +128,8 @@ export interface SavedComposerDraft {
   threading?: {
     inReplyTo: string | null;
     references: string[];
+    answered?: ComposerOriginMessage[];
+    forwarded?: ComposerOriginMessage[];
   };
 }
 
@@ -145,6 +148,8 @@ export interface Correspondent {
   name: string | null;
   addr: string;
   messageCount: number;
+  lastSeen?: number;
+  sentCount?: number;
 }
 
 export interface KeywordCount {
@@ -188,6 +193,20 @@ export interface RulePreview {
   rows: Envelope[];
 }
 
+export interface SkippedSieveRule {
+  rule: string;
+  reason: string;
+}
+
+export interface SieveSyncReport {
+  scriptName: string;
+  rulesTotal: number;
+  rulesSynced: number;
+  skipped: SkippedSieveRule[];
+  uploaded: boolean;
+  warnings: string | null;
+}
+
 export interface NotificationSettings {
   preview: "full" | "sender_only" | "hidden";
   folderScope: "all" | "inbox";
@@ -222,6 +241,8 @@ export const api = {
     invoke<MessageDto | null>("get_cached_message", { folderId, serverUid }),
   getMessage: (folderId: string, serverUid: number) =>
     invoke<MessageDto>("get_message", { folderId, serverUid }),
+  getMessageRaw: (folderId: string, serverUid: number) =>
+    invoke<string>("get_message_raw", { folderId, serverUid }),
   getAttachment: (folderId: string, serverUid: number, index: number) =>
     invoke<string>("get_attachment", { folderId, serverUid, index }),
   openAttachment: (folderId: string, serverUid: number, index: number) =>
@@ -234,6 +255,7 @@ export const api = {
     enabled: boolean,
     updates: { serverUid: number; flags: Flag[] }[],
   ) => invoke<void>("store_flags_batch", { folderId, flag, enabled, updates }),
+  markFolderRead: (folderId: string) => invoke<number>("mark_folder_read", { folderId }),
   storeKeywordsBatch: (
     folderId: string,
     updates: { serverUid: number; flags: Flag[]; keywords: string[] }[],
@@ -242,6 +264,7 @@ export const api = {
     invoke<void>("move_messages", { folderId, destinationFolderId, serverUids }),
   deleteMessages: (folderId: string, serverUids: number[]) =>
     invoke<void>("delete_messages", { folderId, serverUids }),
+  emptyTrash: (folderId: string) => invoke<number>("empty_trash", { folderId }),
   syncNow: (accountId?: string) => invoke<void>("sync_now", { accountId: accountId ?? null }),
   search: (query: string, limit = 50) => invoke<Envelope[]>("search", { query, limit }),
   searchCount: (query: string) => invoke<number>("search_count", { query }),
@@ -255,6 +278,10 @@ export const api = {
   reorderRules: (ids: string[]) => invoke<void>("reorder_rules", { ids }),
   previewRule: (query: string, limit = 20) =>
     invoke<RulePreview>("preview_rule", { query, limit }),
+  runRulesNow: (accountId?: string) =>
+    invoke<number>("run_rules_now", { accountId: accountId ?? null }),
+  syncSieve: (accountId: string) =>
+    invoke<SieveSyncReport>("sync_sieve", { accountId }),
   listSavedSearches: () => invoke<SavedSearch[]>("list_saved_searches"),
   saveSearch: (name: string, query: string) =>
     invoke<SavedSearch>("save_search", { name, query }),
@@ -264,6 +291,8 @@ export const api = {
   saveComposerDraft: (id: string, draft: SavedComposerDraft) =>
     invoke<void>("save_composer_draft", { id, draft }),
   listComposerDrafts: () => invoke<StoredComposerDraft[]>("list_composer_drafts"),
+  adoptServerDraft: (folderId: string, serverUid: number) =>
+    invoke<StoredComposerDraft>("adopt_server_draft", { folderId, serverUid }),
   syncComposerDraft: (id: string) => invoke<void>("sync_composer_draft", { id }),
   deleteComposerDraft: (id: string) => invoke<void>("delete_composer_draft", { id }),
   sendMessage: (draft: Draft) => invoke<{ accepted: boolean }>("send_message", { draft }),

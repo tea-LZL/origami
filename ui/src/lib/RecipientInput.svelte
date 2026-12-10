@@ -12,6 +12,8 @@
   let { value, label, correspondents = [], onChange, focusOnMount = false }: Props = $props();
 
   let typed = $state("");
+  let open = $state(false);
+  let active = $state(-1);
 
   function parseRecipients(raw: string): string[] {
     return raw
@@ -22,6 +24,24 @@
 
   const recipients = $derived(parseRecipients(value));
   const listId = $derived(`recipients-${label.toLowerCase()}`);
+  const suggestions = $derived.by(() => {
+    if (!open) return [];
+    const query = typed.trim().toLowerCase();
+    return correspondents
+      .filter((contact) => !recipients.some(
+        (recipient) => recipient.toLowerCase() === contact.addr.toLowerCase(),
+      ))
+      .filter((contact) => !query
+        || contact.addr.toLowerCase().includes(query)
+        || (contact.name ?? "").toLowerCase().includes(query))
+      .sort((a, b) =>
+        (b.sentCount ?? 0) - (a.sentCount ?? 0)
+        || (b.lastSeen ?? 0) - (a.lastSeen ?? 0)
+        || b.messageCount - a.messageCount
+        || a.addr.localeCompare(b.addr)
+      )
+      .slice(0, 8);
+  });
 
   function isAddress(candidate: string): boolean {
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate);
@@ -30,9 +50,19 @@
   function commit(): void {
     const candidate = typed.trim();
     typed = "";
+    open = false;
+    active = -1;
     if (!candidate) return;
     if (recipients.some((item) => item.toLowerCase() === candidate.toLowerCase())) return;
     onChange?.([...recipients, candidate].join(", "));
+  }
+
+  function pick(contact: Correspondent): void {
+    typed = "";
+    open = false;
+    active = -1;
+    if (recipients.some((item) => item.toLowerCase() === contact.addr.toLowerCase())) return;
+    onChange?.([...recipients, contact.addr].join(", "));
   }
 
   function remove(recipient: string): void {
@@ -45,13 +75,36 @@
   }
 
   function onKeydown(event: KeyboardEvent): void {
-    if (event.key === "Enter" || event.key === ",") {
+    if (event.key === "ArrowDown" && suggestions.length > 0) {
+      event.preventDefault();
+      active = (active + 1) % suggestions.length;
+    } else if (event.key === "ArrowUp" && suggestions.length > 0) {
+      event.preventDefault();
+      active = active <= 0 ? suggestions.length - 1 : active - 1;
+    } else if (event.key === "Escape") {
+      if (open && suggestions.length > 0) {
+        // Claim Escape so the composer does not also minimize.
+        event.preventDefault();
+        event.stopPropagation();
+        open = false;
+        active = -1;
+      }
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const picked = suggestions[active];
+      if (open && picked) pick(picked);
+      else commit();
+    } else if (event.key === ",") {
       event.preventDefault();
       commit();
     } else if (event.key === "Backspace" && typed === "") {
       event.preventDefault();
       removeLast();
     }
+  }
+
+  function optionId(index: number): string {
+    return `${listId}-option-${index}`;
   }
 
   function autofocusAction(node: HTMLInputElement) {
@@ -61,7 +114,7 @@
   }
 </script>
 
-<label class="recipients">
+<div class="recipients">
   <span class="recipients-label">{label}</span>
   <span class="chips" role="group" aria-label={`${label} recipients`}>
     {#each recipients as recipient (recipient)}
@@ -83,21 +136,51 @@
     <input
       use:autofocusAction
       type="text"
+      role="combobox"
       aria-label={label}
-      list={listId}
+      aria-autocomplete="list"
+      aria-expanded={open && suggestions.length > 0}
+      aria-controls={listId}
+      aria-activedescendant={active >= 0 && suggestions[active] ? optionId(active) : undefined}
       bind:value={typed}
+      oninput={() => {
+        open = true;
+        active = -1;
+      }}
+      onfocus={() => {
+        open = true;
+        active = -1;
+      }}
+      onblur={() => {
+        if (typed.trim()) commit();
+        else open = false;
+      }}
       onkeydown={onKeydown}
-      onblur={commit}
       placeholder={recipients.length === 0 ? `Add ${label.toLowerCase()} recipient` : ""}
     />
+    {#if open && suggestions.length > 0}
+      <div class="suggestions" role="listbox" id={listId} aria-label={`${label} suggestions`}>
+        {#each suggestions as contact, index (contact.addr)}
+          <button
+            type="button"
+            role="option"
+            tabindex="-1"
+            id={optionId(index)}
+            aria-selected={index === active}
+            class:active={index === active}
+            onmousedown={(event) => event.preventDefault()}
+            onclick={() => pick(contact)}
+          >
+            <span class="suggestion-name">{contact.name ?? contact.addr}</span>
+            {#if contact.name}
+              <span class="suggestion-addr">{contact.addr}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
   </span>
-</label>
-
-<datalist id={listId}>
-  {#each correspondents as contact (contact.addr)}
-    <option value={contact.addr}>{contact.name ?? contact.addr}</option>
-  {/each}
-</datalist>
+</div>
 
 <style>
   .recipients {
@@ -117,6 +200,7 @@
     text-transform: uppercase;
   }
   .chips {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -163,4 +247,35 @@
     font-size: var(--fs-12);
     outline: none;
   }
+  .suggestions {
+    position: absolute;
+    top: calc(100% - 2px);
+    left: 0;
+    right: 0;
+    z-index: 50;
+    display: grid;
+    gap: 1px;
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-raised);
+    box-shadow: var(--shadow-float);
+  }
+  .suggestions button {
+    display: grid;
+    gap: 1px;
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    text-align: left;
+    color: var(--fg);
+  }
+  .suggestions button:hover,
+  .suggestions button.active {
+    background: color-mix(in oklab, var(--accent) 10%, var(--bg-sunken));
+  }
+  .suggestion-name { font-size: var(--fs-12); font-weight: 600; }
+  .suggestion-addr { font-size: var(--fs-10); color: var(--fg-muted); }
 </style>

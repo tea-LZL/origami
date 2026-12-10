@@ -13,6 +13,14 @@ export interface EnvelopeSource {
   serverUid: number;
 }
 
+/** Original message a reply or forward should mark once it is sent. */
+export interface ComposerOriginMessage {
+  mailboxId: string;
+  serverUid: number;
+  flags: Flag[];
+  keywords: string[];
+}
+
 export interface Mailbox {
   subscribed: boolean;
   id: string;

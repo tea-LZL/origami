@@ -29,7 +29,9 @@ vi.mock("@tiptap/core", () => ({
   },
 }));
 vi.mock("@tiptap/starter-kit", () => ({ default: { configure: () => ({}) } }));
-vi.mock("@tiptap/extension-image", () => ({ default: {} }));
+vi.mock("@tiptap/extension-image", () => ({
+  default: { configure: () => ({ name: "image" }) },
+}));
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({
     onDragDropEvent: async (handler: (event: { payload: Record<string, unknown> }) => void) => {

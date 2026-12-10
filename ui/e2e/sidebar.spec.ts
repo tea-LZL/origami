@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { account } from "./fixtures";
-import { installTauri } from "./tauri";
+import { installTauri, lastCall } from "./tauri";
 import type { Mailbox } from "../src/lib/types";
 
 const folder = (id: string, role: Mailbox["role"], total: number, unread = 0): Mailbox => ({
@@ -44,4 +44,39 @@ test("nested folders expand from a chevron and gain the folder glyph", async ({ 
   await tree.getByRole("button", { name: "Expand Projects" }).click();
   await expect(tree).toContainText("Origami");
   await expect(page.locator(".folder-glyph svg")).toHaveCount(7);
+});
+
+test("right clicking a folder marks all of its mail read", async ({ page }) => {
+  await sidebarWithFolders(page);
+  await page.locator(".folder-select").filter({ hasText: "Inbox" }).click({ button: "right" });
+  const menu = page.getByRole("menu");
+  await menu.getByRole("menuitem", { name: "Mark all as read" }).click();
+
+  await expect(menu).toBeHidden();
+  await expect.poll(async () => (await lastCall(page, "mark_folder_read"))?.args)
+    .toMatchObject({ folderId: "inbox" });
+});
+
+test("folder context menu opens at the pointer", async ({ page }) => {
+  await sidebarWithFolders(page);
+  const row = page.locator(".folder-select").filter({ hasText: "Inbox" });
+  const box = await row.boundingBox();
+  if (!box) throw new Error("Inbox row has no box");
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+
+  await page.mouse.click(x, y, { button: "right" });
+
+  // The menu entry animation settles to an identity transform; until then
+  // bounding box reflects the 7px slide, so poll.
+  await expect.poll(async () => {
+    const menu = await page.getByRole("menu").boundingBox();
+    return menu ? Math.max(Math.abs(menu.x - x), Math.abs(menu.y - y)) : Infinity;
+  }).toBeLessThan(2);
+});
+
+test("a read special folder offers no context menu", async ({ page }) => {
+  await sidebarWithFolders(page);
+  await page.locator(".folder-select").filter({ hasText: "Trash" }).click({ button: "right" });
+  await expect(page.getByRole("menu")).toHaveCount(0);
 });

@@ -9,6 +9,9 @@ use serde::Deserialize;
 
 use crate::{Error, Result};
 
+/// Matches the composer's inline-image limit (`ui/src/lib/inlineImage.ts`).
+const MAX_INLINE_CID_BYTES: usize = 5 * 1024 * 1024;
+
 /// A draft coming from the composer UI.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +44,144 @@ pub struct DraftAttachment {
     pub name: String,
     pub mime: String,
     pub data_base64: String,
+}
+
+/// A server-side draft converted into composer fields.
+#[derive(Debug, Clone)]
+pub struct AdoptedDraft {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    /// The body is plain text (no usable HTML part).
+    pub plain: bool,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub attachments: Vec<AdoptedDraftAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdoptedDraftAttachment {
+    pub name: String,
+    pub mime: String,
+    pub size: usize,
+    pub data_base64: String,
+}
+
+/// Convert a parsed server draft into composer fields. The envelope supplies
+/// the recipients and subject; the raw message supplies the body, Bcc header,
+/// threading, and attachment bytes, so the UI never rebuilds MIME.
+pub fn adopt_from_message(
+    raw: &[u8],
+    parsed: &crate::message::ParsedMessage,
+    to: Vec<String>,
+    subject: String,
+) -> AdoptedDraft {
+    // `ParsedMessage.html` also carries mail-parser's text-to-HTML fallback,
+    // so only trust it when a real text/html part exists.
+    let real_html = parsed.parts.iter().any(|part| part.html);
+    let html = parsed
+        .html
+        .as_deref()
+        .filter(|_| real_html)
+        .filter(|body| !body.trim().is_empty());
+    let (mut body, plain) = match html {
+        Some(html) => (html.to_string(), false),
+        None => (parsed.text.clone().unwrap_or_default(), true),
+    };
+    // Inline any part referenced by `cid:` in the HTML, whether or not the
+    // sender marked it Content-Disposition: inline. The composer carries
+    // images as data URLs, and only parts up to the app's inline-image cap.
+    let mut inlined = std::collections::HashSet::new();
+    if !plain {
+        let lower = body.to_ascii_lowercase();
+        for attachment in &parsed.attachments {
+            let Some(cid) = attachment.cid.as_deref() else {
+                continue;
+            };
+            let cid = cid.trim().trim_start_matches('<').trim_end_matches('>');
+            if cid.is_empty() {
+                continue;
+            }
+            let cid = cid.to_ascii_lowercase();
+            if !lower.contains(&format!("cid:{cid}")) {
+                continue;
+            }
+            let bytes = crate::message::attachment_bytes_at_path(raw, &attachment.part_path)
+                .or_else(|| crate::message::attachment_bytes(raw, attachment.index));
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            if bytes.len() > MAX_INLINE_CID_BYTES {
+                continue;
+            }
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let url = format!("data:{};base64,{data}", attachment.mime);
+            body = replace_cid_reference(&body, &cid, &url);
+            inlined.insert(attachment.index);
+        }
+    }
+    let mut attachments = Vec::new();
+    for attachment in parsed
+        .attachments
+        .iter()
+        .filter(|item| !inlined.contains(&item.index))
+    {
+        let bytes = crate::message::attachment_bytes_at_path(raw, &attachment.part_path)
+            .or_else(|| crate::message::attachment_bytes(raw, attachment.index));
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        let name = attachment
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("attachment-{}", attachment.index));
+        attachments.push(AdoptedDraftAttachment {
+            name,
+            mime: attachment.mime.clone(),
+            size: bytes.len(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        });
+    }
+    AdoptedDraft {
+        to,
+        cc: parsed
+            .headers
+            .cc
+            .iter()
+            .map(|address| address.addr.clone())
+            .collect(),
+        bcc: parsed
+            .headers
+            .bcc
+            .iter()
+            .map(|address| address.addr.clone())
+            .collect(),
+        subject,
+        body,
+        plain,
+        in_reply_to: parsed.headers.in_reply_to.first().cloned(),
+        references: parsed.headers.references.clone(),
+        attachments,
+    }
+}
+
+/// Replace every `cid:<id>` reference with a data URL. Matching is
+/// case-insensitive because MIME Content-IDs are not case-sensitive.
+fn replace_cid_reference(html: &str, cid: &str, url: &str) -> String {
+    let needle = format!("cid:{cid}");
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() + url.len());
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].find(&needle) {
+        let start = cursor + offset;
+        out.push_str(&html[cursor..start]);
+        out.push_str(url);
+        cursor = start + needle.len();
+    }
+    out.push_str(&html[cursor..]);
+    out
 }
 
 /// Build a raw RFC 822 message from a draft.
@@ -271,5 +412,106 @@ mod tests {
         let raw = String::from_utf8(build_message(&draft).unwrap()).unwrap();
         assert!(raw.contains("In-Reply-To: <parent@example.org>"));
         assert!(raw.contains("References: <root@example.org> <parent@example.org>"));
+    }
+
+    #[test]
+    fn adopts_a_server_draft_with_bcc_and_attachment() {
+        let raw = b"From: me@example.org\r\n\
+To: a@example.org\r\n\
+Cc: c@example.org\r\n\
+Bcc: b@example.org\r\n\
+Subject: Draft\r\n\
+In-Reply-To: <orig@example.org>\r\n\
+References: <root@example.org> <orig@example.org>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"X\"\r\n\
+\r\n\
+--X\r\n\
+Content-Type: multipart/alternative; boundary=\"Y\"\r\n\
+\r\n\
+--Y\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+plain body\r\n\
+--Y\r\n\
+Content-Type: text/html\r\n\
+\r\n\
+<p>html body</p>\r\n\
+--Y--\r\n\
+--X\r\n\
+Content-Type: application/pdf; name=\"file.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"file.pdf\"\r\n\
+\r\n\
+PDFDATA\r\n\
+--X--\r\n";
+        let parsed = crate::message::parse(raw).expect("parse draft");
+        let adopted = adopt_from_message(
+            raw,
+            &parsed,
+            vec!["a@example.org".to_string()],
+            "Draft".to_string(),
+        );
+
+        assert_eq!(adopted.to, ["a@example.org"]);
+        assert_eq!(adopted.cc, ["c@example.org"]);
+        assert_eq!(adopted.bcc, ["b@example.org"]);
+        assert_eq!(adopted.body, "<p>html body</p>");
+        assert!(!adopted.plain);
+        assert_eq!(adopted.in_reply_to.as_deref(), Some("orig@example.org"));
+        assert_eq!(adopted.references, ["root@example.org", "orig@example.org"]);
+        assert_eq!(adopted.attachments.len(), 1);
+        assert_eq!(adopted.attachments[0].name, "file.pdf");
+        assert_eq!(adopted.attachments[0].mime, "application/pdf");
+        assert_eq!(adopted.attachments[0].size, 7);
+    }
+
+    #[test]
+    fn cid_references_are_replaced_case_insensitively() {
+        let html = r#"<img src="CID:Logo@Example.com"><img src="cid:other@example.com">"#;
+        let replaced =
+            replace_cid_reference(html, "logo@example.com", "data:image/png;base64,AA==");
+
+        assert!(replaced.contains(r#"src="data:image/png;base64,AA==""#));
+        assert!(replaced.contains("cid:other@example.com"));
+        assert!(!replaced
+            .to_ascii_lowercase()
+            .contains("cid:logo@example.com"));
+    }
+
+    #[test]
+    fn adopts_a_plain_text_draft_as_plain() {
+        let raw = b"From: me@example.org\r\nSubject: Plain\r\n\r\nHello\r\nsecond line\r\n";
+        let parsed = crate::message::parse(raw).expect("parse plain draft");
+        let adopted = adopt_from_message(raw, &parsed, Vec::new(), "Plain".to_string());
+
+        assert!(adopted.plain);
+        assert!(adopted.body.contains("Hello"));
+        assert!(adopted.body.contains("second line"));
+        assert!(!adopted.body.contains("<html>"));
+    }
+
+    #[test]
+    fn inlines_a_cid_part_without_content_disposition() {
+        let raw = b"From: me@example.org\r\nSubject: Related\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/related; boundary=\"R\"\r\n\
+\r\n\
+--R\r\n\
+Content-Type: text/html\r\n\
+\r\n\
+<p>Logo <img src=\"cid:logo@example.org\"></p>\r\n\
+--R\r\n\
+Content-Type: image/png\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-ID: <logo@example.org>\r\n\
+\r\n\
+aGVsbG8=\r\n\
+--R--\r\n";
+        let parsed = crate::message::parse(raw).expect("parse related draft");
+        let adopted = adopt_from_message(raw, &parsed, Vec::new(), "Related".to_string());
+
+        assert!(adopted.body.contains("data:image/png;base64,aGVsbG8="));
+        assert!(!adopted.body.contains("cid:logo@example.org"));
+        assert!(adopted.attachments.is_empty());
     }
 }

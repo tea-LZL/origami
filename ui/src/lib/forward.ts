@@ -68,11 +68,14 @@ function forwardedHeaderBlock(message: MessageDto): string {
   return `<p></p><p>---------- Forwarded message ----------</p><p>${lines}</p>`;
 }
 
-async function buildHtmlBody(
+export async function buildHtmlBody(
   message: MessageDto,
   fetchAttachment: AttachmentFetcher,
+  options: { allowRemoteImages?: boolean } = {},
 ): Promise<{ body: string; inlined: Set<number>; skipped: number }> {
-  const safe = sanitizeMessageHtml(message.html ?? "", { allowRemoteImages: true }).html;
+  const safe = sanitizeMessageHtml(message.html ?? "", {
+    allowRemoteImages: options.allowRemoteImages ?? true,
+  }).html;
   const document = new DOMParser().parseFromString(`<body>${safe}</body>`, "text/html");
   const container = document.body;
 
@@ -80,6 +83,22 @@ async function buildHtmlBody(
   for (const attachment of message.attachments) {
     if (attachment.inline && attachment.cid) {
       byCid.set(normalizeCid(attachment.cid), attachment);
+    }
+  }
+
+  // Presentational CSS cannot survive the composer's rich-text schema, and
+  // its hidden preheader/preview nodes would become visible text. Drop both
+  // instead of leaking newsletter scaffolding into the forwarded draft.
+  for (const node of container.querySelectorAll(
+    "style, link, meta, title, script, noscript",
+  )) node.remove();
+  for (const node of container.querySelectorAll<HTMLElement>(
+    "[hidden], [class*='preheader' i], [id*='preheader' i], [class*='preview-text' i]",
+  )) node.remove();
+  for (const node of [...container.querySelectorAll<HTMLElement>("[style]")]) {
+    const style = node.getAttribute("style") ?? "";
+    if (/(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:[;\s]|$)|mso-hide\s*:\s*all)/i.test(style)) {
+      node.remove();
     }
   }
 
@@ -163,7 +182,11 @@ async function buildForward(
       await buildHtmlBody(message, fetchAttachment);
     const { attachments, skipped: fileSkipped } =
       await collectAttachments(message, fetchAttachment, inlined);
-    return { html: `${header}<p></p>${body}`, attachments, skipped: inlineSkipped + fileSkipped };
+    return {
+      html: `${header}<div class="origami-forwarded-body">${body}</div>`,
+      attachments,
+      skipped: inlineSkipped + fileSkipped,
+    };
   }
   const { attachments, skipped } =
     await collectAttachments(message, fetchAttachment, new Set());

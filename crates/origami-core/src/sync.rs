@@ -97,6 +97,13 @@ struct ArrivalRules<'a> {
     since: Option<i64>,
 }
 
+/// One rules pass over a folder chunk: rule applications plus the distinct
+/// logical messages acted on, so label copies count once.
+struct RulesOutcome {
+    applied: u32,
+    messages: HashSet<String>,
+}
+
 /// What to do with a folder, decided purely from stored vs. selected
 /// state (ADR-0003 §1–2). Unit- and property-tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +126,9 @@ type BodyLockMap = Mutex<HashMap<(String, u32), Arc<tokio::sync::Mutex<()>>>>;
 
 const PREFETCH_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PREFETCH_MAX_MESSAGES: u32 = 500;
+/// Bound the `IN (?...)` list that `rule_matching_ids` compiles; SQLite caps
+/// the number of bound variables per statement.
+const RULE_CANDIDATE_CHUNK: usize = 500;
 pub const PREFETCH_MAX_MESSAGE_SIZE: u32 = 8 * 1024 * 1024;
 /// UIDs per batched display FETCH. One BODYSTRUCTURE/HEADER FETCH covers the
 /// whole chunk, then one section FETCH per distinct display-path signature
@@ -400,7 +410,11 @@ impl SyncEngine {
     /// position order; non-filing actions are combined into one outbox write
     /// per message, and filing is applied last. A broken rule never aborts the
     /// folder sync.
-    fn apply_arrival_rules(&self, arrival: ArrivalRules<'_>, candidates: &[(u32, String)]) -> u32 {
+    fn apply_arrival_rules(
+        &self,
+        arrival: ArrivalRules<'_>,
+        candidates: &[(u32, String)],
+    ) -> RulesOutcome {
         let ArrivalRules {
             account_config_id,
             account_db_id,
@@ -409,8 +423,12 @@ impl SyncEngine {
             rules,
             since,
         } = arrival;
+        let mut outcome = RulesOutcome {
+            applied: 0,
+            messages: HashSet::new(),
+        };
         if candidates.is_empty() || rules.is_empty() {
-            return 0;
+            return outcome;
         }
         let source_role = self
             .store
@@ -420,7 +438,6 @@ impl SyncEngine {
             .map(|(_, _, role)| role)
             .unwrap_or(MailboxRole::Other);
         let mut remaining: Vec<(u32, String)> = candidates.to_vec();
-        let mut applied = 0u32;
         for rule in rules.iter().filter(|rule| rule.enabled) {
             if matches!(
                 source_role,
@@ -494,7 +511,20 @@ impl SyncEngine {
             }
             match self.apply_rule_actions(account_db_id, folder_db_id, mailbox, rule, &actionable) {
                 Ok(filed) => {
-                    applied = applied.saturating_add(actionable.len() as u32);
+                    outcome.applied = outcome.applied.saturating_add(actionable.len() as u32);
+                    for (uid, id) in &actionable {
+                        // Copies of one message in different folders share a
+                        // logical id; the run-now count is per message, not
+                        // per folder row.
+                        let logical = self
+                            .store
+                            .get_envelope(folder_db_id, *uid)
+                            .ok()
+                            .flatten()
+                            .map(|envelope| envelope.logical_id(account_config_id))
+                            .unwrap_or_else(|| format!("{folder_db_id}\u{0}{id}"));
+                        outcome.messages.insert(logical);
+                    }
                     if filing && filed {
                         for key in &application_keys {
                             if let Err(error) = self.store.record_rule_application(&rule.id, key) {
@@ -525,14 +555,45 @@ impl SyncEngine {
                 }
             }
         }
-        if applied > 0 {
+        if outcome.applied > 0 {
             self.emit(SyncEvent::RulesApplied {
                 account_id: account_config_id.to_string(),
                 folder: folder_db_id.to_string(),
-                applied,
+                applied: outcome.applied,
             });
         }
-        applied
+        outcome
+    }
+
+    /// Apply every enabled rule to the account's cached mail. Explicit user
+    /// action, so it ignores the arrival backfill window; filing rules skip
+    /// logical messages already recorded, making repeated runs idempotent.
+    pub fn run_rules_now(&self, account_config_id: &str, account_db_id: &str) -> Result<u32> {
+        let rules = self.store.list_rules()?;
+        if rules.is_empty() {
+            return Ok(0);
+        }
+        let mut messages = HashSet::new();
+        let mut folders = self.store.list_folders(account_db_id)?;
+        sort_inbox_first(&mut folders);
+        for folder in folders {
+            let candidates = self.store.folder_message_ids(&folder.id)?;
+            for chunk in candidates.chunks(RULE_CANDIDATE_CHUNK) {
+                let outcome = self.apply_arrival_rules(
+                    ArrivalRules {
+                        account_config_id,
+                        account_db_id,
+                        folder_db_id: &folder.id,
+                        mailbox: &folder.name,
+                        rules: &rules,
+                        since: None,
+                    },
+                    chunk,
+                );
+                messages.extend(outcome.messages);
+            }
+        }
+        Ok(messages.len() as u32)
     }
 
     /// Apply one rule's actions. Flags/labels are written once per message,
@@ -659,6 +720,38 @@ impl SyncEngine {
                 .collect();
             if uids.is_empty() {
                 continue;
+            }
+            if matches!(action, RuleAction::Junk) {
+                // Set $Junk before the MOVE so the keyword travels with the
+                // copy (IMAP preserves keywords across COPY/MOVE).
+                for uid in &uids {
+                    let Some(envelope) = self.store.get_envelope(folder_db_id, *uid)? else {
+                        continue;
+                    };
+                    let mut keywords = envelope.keywords.clone();
+                    let had_junk = keywords
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case("$Junk"));
+                    let had_not_junk = keywords
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case("$NotJunk"));
+                    if had_junk && !had_not_junk {
+                        continue;
+                    }
+                    keywords.retain(|item| !item.eq_ignore_ascii_case("$NotJunk"));
+                    if !had_junk {
+                        keywords.push("$Junk".to_string());
+                    }
+                    self.store.update_flags_with_outbox(
+                        account_db_id,
+                        folder_db_id,
+                        mailbox,
+                        *uid,
+                        &envelope.flags,
+                        Some(&keywords),
+                    )?;
+                }
+                self.emit_outbox_changed(account_db_id);
             }
             self.queue_move_messages(account_db_id, mailbox, &target_name, &uids)?;
             self.store.delete_messages_by_uids(folder_db_id, &uids)?;
@@ -1161,6 +1254,23 @@ impl SyncEngine {
             SyncAction::Noop => {}
 
             SyncAction::FullResync => {
+                // UIDVALIDITY changed, so old UIDs may now name different
+                // messages. Detach links from other generations instead of
+                // ever deleting a stale UID; links recorded under the current
+                // generation stay valid (the composer already uploaded them).
+                let detached = self.store.detach_remote_drafts(
+                    account_id,
+                    mailbox_name,
+                    selected.uid_validity,
+                )?;
+                if detached > 0 {
+                    tracing::debug!(
+                        account = %account_id,
+                        folder = %mailbox_name,
+                        detached,
+                        "detached drafts after UIDVALIDITY reset"
+                    );
+                }
                 stats.removed = self.store.clear_folder_messages(folder_db_id)? as u32;
                 let (added, max_uid) = self
                     .initial_sync(
@@ -1295,6 +1405,33 @@ impl SyncEngine {
                         && self.store.delete_message_by_uid(folder_db_id, uid)?
                     {
                         stats.removed += 1;
+                        // The UID was local and is now absent from the
+                        // server. A concurrent APPEND not yet fetched is not
+                        // in this set, so it can never be reconciled here.
+                        match self
+                            .store
+                            .reconcile_vanished_draft(account_id, mailbox_name, uid)
+                        {
+                            Ok(reconciled) if reconciled.deleted + reconciled.detached > 0 => {
+                                tracing::debug!(
+                                    account = %account_id,
+                                    folder = %mailbox_name,
+                                    uid,
+                                    deleted = reconciled.deleted,
+                                    detached = reconciled.detached,
+                                    "reconciled vanished draft"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    account = %account_id,
+                                    uid,
+                                    %error,
+                                    "draft reconciliation failed"
+                                );
+                            }
+                        }
                     }
                 }
                 vanished_ms = vanished_started.elapsed().as_millis() as u64;
@@ -1543,6 +1680,19 @@ impl SyncEngine {
         Ok(())
     }
 
+    pub fn queue_store_flags_batch(
+        &self,
+        account_db_id: &str,
+        folder_db_id: &str,
+        mailbox: &str,
+        updates: &[(u32, Vec<Flag>)],
+    ) -> Result<()> {
+        self.store
+            .update_flags_batch_with_outbox(account_db_id, folder_db_id, mailbox, updates)?;
+        self.emit_outbox_changed(account_db_id);
+        Ok(())
+    }
+
     pub fn queue_store_keywords(
         &self,
         account_db_id: &str,
@@ -1732,6 +1882,9 @@ impl SyncEngine {
                     mailbox,
                     server_uids,
                 } => with_network_timeout(backend.delete_messages(mailbox, server_uids)).await,
+                OutboxOp::EmptyMailbox { mailbox } => {
+                    with_network_timeout(backend.empty_mailbox(mailbox)).await
+                }
                 OutboxOp::SendMessage { raw_base64 } => {
                     // The background flush may have delivered this entry
                     // already; serialize on the send lock and re-check.
@@ -2955,6 +3108,7 @@ mod smtp_crash_tests {
                     raw: "origami".into(),
                 }),
             }),
+            sieve: None,
             signature: None,
         }
     }
@@ -3279,7 +3433,7 @@ mod rule_tests {
             },
             &[(1, id)],
         );
-        assert_eq!(applied, 1);
+        assert_eq!(applied.applied, 1);
         let saved = engine.store().get_envelope(&inbox, 1).unwrap().unwrap();
         assert!(saved.flags.contains(&Flag::Seen));
         assert_eq!(saved.keywords, vec!["tax"]);
@@ -3319,7 +3473,7 @@ mod rule_tests {
             },
             &[(1, id)],
         );
-        assert_eq!(applied, 1);
+        assert_eq!(applied.applied, 1);
         assert!(engine.store().get_envelope(&inbox, 1).unwrap().is_none());
         let entries = engine.store().outbox_list(&account).unwrap();
         assert_eq!(entries.len(), 1);
@@ -3388,7 +3542,7 @@ mod rule_tests {
             },
             &[(1, id.clone())],
         );
-        assert_eq!(applied, 0);
+        assert_eq!(applied.applied, 0);
         assert!(!engine
             .store()
             .get_envelope(&drafts, 1)
@@ -3417,7 +3571,7 @@ mod rule_tests {
             },
             &[(1, id)],
         );
-        assert_eq!(applied, 1);
+        assert_eq!(applied.applied, 1);
         assert!(engine
             .store()
             .get_envelope(&drafts, 1)
@@ -3448,6 +3602,96 @@ mod rule_tests {
         );
         assert!(engine.store().get_envelope(&inbox, 1).unwrap().is_some());
         assert!(!engine.store().outbox_has_pending(&account).unwrap());
+    }
+
+    #[test]
+    fn junk_rule_marks_the_junk_keyword_before_filing() {
+        let (engine, _dir, account, inbox) = setup();
+        engine
+            .store()
+            .upsert_folder(&account, "Junk", MailboxRole::Junk)
+            .unwrap();
+        let id = seed(&engine, &inbox, 1, "Junk me");
+        engine
+            .store()
+            .update_keywords_batch(&inbox, &[(1, vec!["$NotJunk".to_string()])])
+            .unwrap();
+        engine
+            .store()
+            .save_rule(&rule("junk", 0, "from:alice", vec![RuleAction::Junk]))
+            .unwrap();
+
+        let applied = engine.apply_arrival_rules(
+            ArrivalRules {
+                account_config_id: "test",
+                account_db_id: &account,
+                folder_db_id: &inbox,
+                mailbox: "INBOX",
+                rules: &engine.store().list_rules().unwrap(),
+                since: None,
+            },
+            &[(1, id)],
+        );
+        assert_eq!(applied.applied, 1);
+
+        let entries = engine.store().outbox_list(&account).unwrap();
+        let keyword_at = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.op,
+                    OutboxOp::StoreFlags {
+                        keywords: Some(keywords),
+                        ..
+                    } if keywords == &vec!["$Junk".to_string()]
+                )
+            })
+            .expect("keyword op queued before the move");
+        let move_at = entries
+            .iter()
+            .position(|entry| matches!(entry.op, OutboxOp::MoveMessages { .. }))
+            .expect("move queued");
+        assert!(keyword_at < move_at, "keyword must be set before the move");
+        assert!(engine.store().get_envelope(&inbox, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn run_now_applies_rules_to_existing_mail() {
+        let (engine, _dir, account, inbox) = setup();
+        let _id = seed(&engine, &inbox, 1, "Old mail");
+        engine
+            .store()
+            .save_rule(&rule("read", 0, "from:alice", vec![RuleAction::MarkRead]))
+            .unwrap();
+
+        let applied = engine.run_rules_now("test", &account).unwrap();
+
+        assert_eq!(applied, 1);
+        let envelope = engine.store().get_envelope(&inbox, 1).unwrap().unwrap();
+        assert!(envelope.flags.contains(&Flag::Seen));
+    }
+
+    #[test]
+    fn run_now_handles_a_folder_larger_than_one_candidate_chunk() {
+        let (engine, _dir, account, inbox) = setup();
+        for uid in 1..=1001u32 {
+            engine
+                .store()
+                .upsert_envelope(&inbox, &envelope(uid, "Bulk"))
+                .unwrap();
+        }
+        engine
+            .store()
+            .save_rule(&rule("read", 0, "from:alice", vec![RuleAction::MarkRead]))
+            .unwrap();
+
+        let applied = engine.run_rules_now("test", &account).unwrap();
+
+        assert_eq!(applied, 1001);
+        for uid in [1u32, 500, 501, 1001] {
+            let envelope = engine.store().get_envelope(&inbox, uid).unwrap().unwrap();
+            assert!(envelope.flags.contains(&Flag::Seen), "uid {uid} not marked");
+        }
     }
 
     #[test]

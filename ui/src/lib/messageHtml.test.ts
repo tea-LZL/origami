@@ -51,16 +51,57 @@ describe("sanitizeMessageHtml", () => {
     expect(result.html).toContain('style="font-size:16px"');
   });
 
-  it("keeps a white email surface readable when its stylesheet sets white body text", () => {
-    const result = sanitizeMessageHtml(
-      '<style>body{color:#fff;background:#fff}</style><p>Message body</p>',
-    );
-    const readableBaseline = "color:#141d33 !important;background-color:#fff !important";
+  it("blends the email canvas into the app while keeping readable text", () => {
+    const result = sanitizeMessageHtml("<p>Message body</p>", { canvasColor: "#101827" });
+    const canvas = ":root{background-color:#101827 !important;color-scheme:light}";
+    const transparentBody = ":root body{background-color:transparent !important}";
 
-    expect(result.srcdoc).toContain(readableBaseline);
-    expect(result.srcdoc.lastIndexOf(readableBaseline)).toBeGreaterThan(
+    expect(result.srcdoc).toContain("color:#e8e3d8 !important");
+    expect(result.srcdoc).toContain(canvas);
+    expect(result.srcdoc).toContain(transparentBody);
+    expect(result.srcdoc).not.toContain(
+      ":root body > center,:root body > center > table,:root body > table",
+    );
+    expect(result.srcdoc.lastIndexOf(canvas)).toBeGreaterThan(
       result.srcdoc.indexOf("<p>Message body</p>"),
     );
+  });
+
+  it("keeps an opaque sheet with dark text when the mail paints a background", () => {
+    const result = sanitizeMessageHtml(
+      '<style>body{color:#fff;background:#292929}</style>'
+        + '<table style="background:#fff"><tr><td>Your receipt</td></tr></table>',
+      { canvasColor: "#101827" },
+    );
+
+    expect(result.srcdoc).toContain("background-color:#ffffff !important");
+    expect(result.srcdoc).toContain("color:#141d33 !important");
+    expect(result.srcdoc).not.toContain("background-color:transparent !important");
+    expect(result.srcdoc).not.toContain("#101827");
+  });
+
+  it("keeps dark fallback text on a light canvas", () => {
+    const result = sanitizeMessageHtml("<p>Message body</p>", { canvasColor: "#ffffff" });
+
+    expect(result.srcdoc).toContain("color:#141d33 !important");
+  });
+
+  it("drops provable 1x1 blocked tracking pixels", () => {
+    const result = sanitizeMessageHtml(
+      '<img src="https://t.example/pixel" width="1" height="1"><p>Body</p>',
+    );
+
+    expect(result.blockedResources).toBe(1);
+    expect(result.html).not.toContain("<img");
+  });
+
+  it("keeps a blocked CSS-sized content image as a placeholder", () => {
+    const result = sanitizeMessageHtml('<img class="hero" src="https://cdn.example/hero.png">');
+
+    expect(result.blockedResources).toBe(1);
+    expect(result.html).toContain("<img");
+    expect(result.html).not.toContain("cdn.example/hero.png");
+    expect(result.html).toContain("Remote image blocked");
   });
 
   it("keeps wide email layouts horizontally reachable instead of clipping them", () => {

@@ -10,6 +10,7 @@ function menuProps(overrides: Record<string, unknown> = {}) {
     selectionCount: 1,
     onMarkSeen: vi.fn(),
     onMove: vi.fn(),
+    onForwardAttachment: vi.fn(),
     onCreateRule: vi.fn(),
     onClose: vi.fn(),
     ...overrides,
@@ -57,5 +58,18 @@ describe("MessageContextMenu", () => {
     render(MessageContextMenu, { props: menuProps({ selectionCount: 3 }) });
 
     expect(screen.getByRole("menu", { name: "3 message actions" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Forward as attachment…" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("forwards a single message as an attachment", async () => {
+    const props = menuProps();
+    render(MessageContextMenu, { props });
+
+    await fireEvent.click(
+      screen.getByRole("menuitem", { name: "Forward as attachment…" }),
+    );
+    expect(props.onForwardAttachment).toHaveBeenCalled();
   });
 });

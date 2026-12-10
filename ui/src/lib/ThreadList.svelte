@@ -3,6 +3,7 @@
     app,
     clearMessageSelection,
     deleteSelectedPermanently,
+    forwardAsAttachment,
     loadMoreEnvelopes,
     moveEnvelopeToRole,
     moveSelectedToFolder,
@@ -94,6 +95,12 @@
       event.clientY,
       event.currentTarget as HTMLElement,
     );
+  }
+
+  function forwardAttachmentFromMenu() {
+    const envelope = messageMenu?.envelope;
+    closeMessageMenu();
+    if (envelope) void forwardAsAttachment(envelope);
   }
 
   function createRuleFromMenu() {
@@ -527,6 +534,7 @@
         selectionCount={menuBulk ? app.value.selectedMessageIds.length : 1}
         onMarkSeen={markMenuSeen}
         onMove={moveMenuTarget}
+        onForwardAttachment={forwardAttachmentFromMenu}
         onCreateRule={createRuleFromMenu}
         onClose={closeMessageMenu}
       />

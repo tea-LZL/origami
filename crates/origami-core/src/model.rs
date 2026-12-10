@@ -237,6 +237,10 @@ pub enum OutboxOp {
         mailbox: String,
         server_uids: Vec<u32>,
     },
+    /// Expunge every message in the mailbox (Empty Trash).
+    EmptyMailbox {
+        mailbox: String,
+    },
     SendMessage {
         raw_base64: String,
     },
@@ -272,6 +276,12 @@ pub struct Correspondent {
     pub name: Option<String>,
     pub addr: String,
     pub message_count: u32,
+    /// Newest message timestamp for this address, so recent contacts rank
+    /// above high-volume newsletters.
+    pub last_seen: i64,
+    /// Times this address appeared in a Sent message's To field. Outgoing
+    /// contacts rank before addresses that only send mail to the user.
+    pub sent_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

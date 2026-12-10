@@ -3,7 +3,7 @@
 use origami_core::message::ParsedMessage;
 use origami_core::model::{Address, Envelope, Flag, MailboxRole, OutboxOp, SyncState};
 use origami_core::rules::{Rule, RuleAction};
-use origami_core::store::Store;
+use origami_core::store::{DraftRemote, Store};
 
 fn envelope(uid: u32, subject: &str) -> Envelope {
     Envelope {
@@ -931,14 +931,201 @@ fn composer_draft_roundtrip() {
         Some(r#"{"subject":"updated"}"#)
     );
     store
-        .set_draft_remote("composer", "account", "Drafts", 42)
+        .set_draft_remote("composer", "account", "Drafts", 42, None, Some(7))
         .unwrap();
     assert_eq!(
         store.draft_remote("composer").unwrap(),
-        Some(("account".to_string(), "Drafts".to_string(), 42))
+        Some(DraftRemote {
+            account_id: "account".to_string(),
+            mailbox: "Drafts".to_string(),
+            uid: 42,
+            uid_validity: Some(7),
+        })
     );
     store.delete_draft("composer").unwrap();
     assert!(store.load_draft("composer").unwrap().is_none());
+}
+
+#[test]
+fn draft_clean_orphans_are_deleted_and_dirty_ones_detached() {
+    let store = Store::open_in_memory().unwrap();
+    let clean = r#"{"subject":"clean"}"#;
+    let dirty = r#"{"subject":"dirty"}"#;
+    let present = r#"{"subject":"present"}"#;
+    let clean_hash = origami_core::blob::hex_sha256(clean.as_bytes());
+    let stale_hash = origami_core::blob::hex_sha256(br#"{"subject":"older"}"#);
+
+    store.save_draft("clean", clean).unwrap();
+    store.save_draft("dirty", dirty).unwrap();
+    store.save_draft("present", present).unwrap();
+    store
+        .set_draft_remote("clean", "account", "Drafts", 1, Some(&clean_hash), Some(1))
+        .unwrap();
+    store
+        .set_draft_remote("dirty", "account", "Drafts", 2, Some(&stale_hash), Some(1))
+        .unwrap();
+    store
+        .set_draft_remote(
+            "present",
+            "account",
+            "Drafts",
+            3,
+            Some(&stale_hash),
+            Some(1),
+        )
+        .unwrap();
+
+    // UIDs 1 and 2 vanished from the server; UID 3 is still present and is
+    // never passed to reconciliation.
+    let clean_result = store
+        .reconcile_vanished_draft("account", "Drafts", 1)
+        .unwrap();
+    let dirty_result = store
+        .reconcile_vanished_draft("account", "Drafts", 2)
+        .unwrap();
+
+    assert_eq!(clean_result.deleted, 1);
+    assert_eq!(dirty_result.detached, 1);
+    assert!(store.load_draft("clean").unwrap().is_none());
+    assert_eq!(store.load_draft("dirty").unwrap().as_deref(), Some(dirty));
+    assert_eq!(store.draft_remote("dirty").unwrap(), None);
+    assert_eq!(
+        store.load_draft("present").unwrap().as_deref(),
+        Some(present)
+    );
+    assert_eq!(
+        store.draft_remote("present").unwrap(),
+        Some(DraftRemote {
+            account_id: "account".to_string(),
+            mailbox: "Drafts".to_string(),
+            uid: 3,
+            uid_validity: Some(1),
+        })
+    );
+}
+
+#[test]
+fn uid_validity_reset_detaches_linked_drafts() {
+    let store = Store::open_in_memory().unwrap();
+    store.save_draft("a", "{}").unwrap();
+    store.save_draft("b", "{}").unwrap();
+    store.save_draft("c", "{}").unwrap();
+    store
+        .set_draft_remote("a", "account", "Drafts", 1, Some("h"), Some(1))
+        .unwrap();
+    store
+        .set_draft_remote("b", "account", "Drafts", 2, Some("h"), Some(1))
+        .unwrap();
+    store
+        .set_draft_remote("c", "account", "Other", 3, Some("h"), Some(1))
+        .unwrap();
+
+    assert_eq!(
+        store
+            .detach_remote_drafts("account", "Drafts", Some(2))
+            .unwrap(),
+        2
+    );
+
+    // Local rows survive; only their remote links are cleared.
+    assert_eq!(store.load_draft("a").unwrap().as_deref(), Some("{}"));
+    assert_eq!(store.load_draft("b").unwrap().as_deref(), Some("{}"));
+    assert_eq!(store.draft_remote("a").unwrap(), None);
+    assert_eq!(store.draft_remote("b").unwrap(), None);
+    assert_eq!(
+        store.draft_remote("c").unwrap(),
+        Some(DraftRemote {
+            account_id: "account".to_string(),
+            mailbox: "Other".to_string(),
+            uid: 3,
+            uid_validity: Some(1),
+        })
+    );
+}
+
+#[test]
+fn detach_keeps_links_from_the_current_generation() {
+    let store = Store::open_in_memory().unwrap();
+    for id in ["same", "old", "unknown"] {
+        store.save_draft(id, "{}").unwrap();
+    }
+    store
+        .set_draft_remote("same", "account", "Drafts", 1, Some("h"), Some(5))
+        .unwrap();
+    store
+        .set_draft_remote("old", "account", "Drafts", 2, Some("h"), Some(4))
+        .unwrap();
+    store
+        .set_draft_remote("unknown", "account", "Drafts", 3, Some("h"), None)
+        .unwrap();
+
+    assert_eq!(
+        store
+            .detach_remote_drafts("account", "Drafts", Some(5))
+            .unwrap(),
+        2
+    );
+    assert!(store.draft_remote("same").unwrap().is_some());
+    assert!(store.draft_remote("old").unwrap().is_none());
+    assert!(store.draft_remote("unknown").unwrap().is_none());
+
+    // Without a server generation, everything remains conservatively detached.
+    assert_eq!(
+        store
+            .detach_remote_drafts("account", "Drafts", None)
+            .unwrap(),
+        1
+    );
+    assert!(store.draft_remote("same").unwrap().is_none());
+}
+
+#[test]
+fn one_server_draft_links_to_one_composer_row() {
+    let store = Store::open_in_memory().unwrap();
+    store.save_draft("first", "{}").unwrap();
+    store.save_draft("second", "{}").unwrap();
+    store
+        .set_draft_remote("first", "account", "Drafts", 7, Some("h"), Some(1))
+        .unwrap();
+
+    assert!(store
+        .set_draft_remote("second", "account", "Drafts", 7, Some("h"), Some(1))
+        .is_err());
+    assert!(store.draft_remote("second").unwrap().is_none());
+}
+
+#[test]
+fn migrating_a_v15_drafts_table_adds_remote_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite3");
+    drop(Store::open(&path).unwrap());
+
+    // Simulate a database written by schema v15, before `remote_hash` and
+    // `remote_uid_validity`.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE drafts DROP COLUMN remote_hash;
+             ALTER TABLE drafts DROP COLUMN remote_uid_validity;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 15).unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    store.save_draft("d", "{}").unwrap();
+    store
+        .set_draft_remote("d", "account", "Drafts", 1, Some("hash"), Some(9))
+        .unwrap();
+    assert_eq!(
+        store.draft_remote("d").unwrap(),
+        Some(DraftRemote {
+            account_id: "account".to_string(),
+            mailbox: "Drafts".to_string(),
+            uid: 1,
+            uid_validity: Some(9),
+        })
+    );
 }
 
 #[test]
@@ -959,6 +1146,65 @@ fn correspondents_are_ranked_from_message_history() {
     assert_eq!(contacts[0].addr, "alice@example.org");
     assert_eq!(contacts[0].name.as_deref(), Some("Alice"));
     assert_eq!(contacts[0].message_count, 2);
+}
+
+#[test]
+fn correspondents_rank_recent_contacts_above_frequent_ones() {
+    let (store, _account, folder) = setup();
+    let mut old = envelope(1, "old");
+    old.received_at = Some(100);
+    let mut recent = envelope(2, "recent");
+    recent.from = vec![Address {
+        name: None,
+        addr: "tea@tealzl.com".to_string(),
+    }];
+    recent.received_at = Some(2_000);
+    store.upsert_envelope(&folder, &old).unwrap();
+    store.upsert_envelope(&folder, &recent).unwrap();
+
+    let contacts = store.list_correspondents(10).unwrap();
+    assert_eq!(contacts[0].addr, "tea@tealzl.com");
+    assert_eq!(contacts[0].last_seen, 2_000);
+    let alice = contacts
+        .iter()
+        .find(|contact| contact.addr == "alice@example.org")
+        .unwrap();
+    assert_eq!(alice.last_seen, 100);
+}
+
+#[test]
+fn correspondents_rank_sent_to_contacts_above_recent_senders() {
+    let (store, account, inbox) = setup();
+    let sent = store
+        .upsert_folder(&account, "Sent", MailboxRole::Sent)
+        .unwrap();
+    let mut outgoing = envelope(1, "sent to tea");
+    outgoing.from = vec![Address {
+        name: None,
+        addr: "me@example.org".to_string(),
+    }];
+    outgoing.to = vec![Address {
+        name: None,
+        addr: "tea@tealzl.com".to_string(),
+    }];
+    outgoing.received_at = Some(100);
+    let mut newsletter = envelope(2, "newsletter");
+    newsletter.from = vec![Address {
+        name: None,
+        addr: "news@example.org".to_string(),
+    }];
+    newsletter.received_at = Some(2_000);
+    store.upsert_envelope(&sent, &outgoing).unwrap();
+    store.upsert_envelope(&inbox, &newsletter).unwrap();
+
+    let contacts = store.list_correspondents(10).unwrap();
+    assert_eq!(contacts[0].addr, "tea@tealzl.com");
+    assert_eq!(contacts[0].sent_count, 1);
+    let news = contacts
+        .iter()
+        .find(|contact| contact.addr == "news@example.org")
+        .unwrap();
+    assert_eq!(news.sent_count, 0);
 }
 
 #[test]
@@ -1309,6 +1555,49 @@ fn unread_only_list_skips_seen_and_paginates_unread() {
             .len(),
         2
     );
+}
+
+#[test]
+fn unseen_flags_lists_only_unread_messages_in_uid_order() {
+    let (store, _account, folder) = setup();
+    let mut unread_high = envelope(20, "unread high");
+    unread_high.flags.clear();
+    let mut unread_flagged = envelope(15, "unread flagged");
+    unread_flagged.flags = vec![Flag::Flagged];
+    let read = envelope(10, "read");
+    store.upsert_envelope(&folder, &unread_high).unwrap();
+    store.upsert_envelope(&folder, &unread_flagged).unwrap();
+    store.upsert_envelope(&folder, &read).unwrap();
+
+    assert_eq!(
+        store.unseen_flags(&folder).unwrap(),
+        vec![(15, vec![Flag::Flagged]), (20, vec![])]
+    );
+}
+
+#[test]
+fn batch_flag_outbox_writes_one_entry_per_message() {
+    let (store, account, folder) = setup();
+    let mut unread = envelope(7, "unread");
+    unread.flags.clear();
+    store.upsert_envelope(&folder, &unread).unwrap();
+
+    store
+        .update_flags_batch_with_outbox(
+            &account,
+            &folder,
+            "INBOX",
+            &[(7, vec![Flag::Seen]), (8, vec![Flag::Seen, Flag::Flagged])],
+        )
+        .unwrap();
+
+    assert!(store
+        .get_envelope(&folder, 7)
+        .unwrap()
+        .unwrap()
+        .flags
+        .contains(&Flag::Seen));
+    assert_eq!(store.outbox_list(&account).unwrap().len(), 2);
 }
 
 #[test]

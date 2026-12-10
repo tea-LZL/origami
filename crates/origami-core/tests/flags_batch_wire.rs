@@ -17,10 +17,18 @@ use origami_core::model::Flag;
 #[derive(Default)]
 struct WireState {
     commands: Vec<String>,
+    raw_commands: Vec<String>,
     seen: HashSet<u32>,
 }
 
 fn spawn_server(message_count: u32) -> (u16, Arc<Mutex<WireState>>) {
+    spawn_server_with(message_count, "IMAP4rev1 AUTH=PLAIN AUTH=LOGIN")
+}
+
+fn spawn_server_with(
+    message_count: u32,
+    capabilities: &'static str,
+) -> (u16, Arc<Mutex<WireState>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test IMAP");
     let port = listener.local_addr().expect("local addr").port();
     let state = Arc::new(Mutex::new(WireState::default()));
@@ -28,7 +36,7 @@ fn spawn_server(message_count: u32) -> (u16, Arc<Mutex<WireState>>) {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
-            if !serve(stream, message_count, &server_state) {
+            if !serve(stream, message_count, capabilities, &server_state) {
                 break;
             }
         }
@@ -51,7 +59,12 @@ fn test_config(port: u16) -> ImapConfig {
 }
 
 /// Serve one session; returns false when the listener should stop.
-fn serve(stream: std::net::TcpStream, message_count: u32, state: &Arc<Mutex<WireState>>) -> bool {
+fn serve(
+    stream: std::net::TcpStream,
+    message_count: u32,
+    capabilities: &str,
+    state: &Arc<Mutex<WireState>>,
+) -> bool {
     let mut writer = stream.try_clone().expect("clone stream");
     let mut reader = BufReader::new(stream);
     let mut reply = |line: &str| {
@@ -60,7 +73,7 @@ fn serve(stream: std::net::TcpStream, message_count: u32, state: &Arc<Mutex<Wire
         let _ = writer.flush();
     };
 
-    reply("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN] test ready");
+    reply(&format!("* OK [CAPABILITY {capabilities}] test ready"));
 
     let mut line = String::new();
     loop {
@@ -88,12 +101,17 @@ fn serve(stream: std::net::TcpStream, message_count: u32, state: &Arc<Mutex<Wire
         state
             .lock()
             .expect("wire state")
+            .raw_commands
+            .push(command.clone());
+        state
+            .lock()
+            .expect("wire state")
             .commands
             .push(format!("{verb} {}", args.join(" ")));
 
         match verb.as_str() {
             "CAPABILITY" => {
-                reply("* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN");
+                reply(&format!("* CAPABILITY {capabilities}"));
                 reply(&format!("{tag} OK CAPABILITY completed"));
             }
             "LOGIN" | "AUTHENTICATE" => reply(&format!("{tag} OK LOGIN completed")),
@@ -257,6 +275,43 @@ async fn bulk_read_intent_is_one_store_and_no_fetch() {
 }
 
 #[tokio::test]
+async fn folder_mark_read_stores_every_message_without_uids() {
+    const MESSAGES: u32 = 5000;
+    let (port, state) = spawn_server(MESSAGES);
+    let backend = ImapBackend::connect("wire", &test_config(port))
+        .await
+        .expect("connect");
+
+    backend
+        .store_flag_all("INBOX", Flag::Seen, true)
+        .await
+        .expect("folder mark read");
+
+    let stores = store_commands(&state);
+    assert_eq!(
+        stores.len(),
+        1,
+        "one STORE for the whole mailbox: {stores:?}"
+    );
+    assert!(
+        stores[0].starts_with("STORE 1:* "),
+        "targets every sequence position instead of enumerating UIDs: {}",
+        stores[0]
+    );
+    assert!(
+        stores[0].to_ascii_uppercase().contains("+FLAGS")
+            && stores[0].to_ascii_uppercase().contains("\\SEEN"),
+        "adds Seen: {}",
+        stores[0]
+    );
+    assert_eq!(
+        state.lock().expect("wire state").seen.len(),
+        MESSAGES as usize,
+        "messages the client never listed are read too"
+    );
+}
+
+#[tokio::test]
 async fn bulk_mark_read_is_one_fetch_and_one_store() {
     const MESSAGES: u32 = 208;
     let (port, state) = spawn_server(MESSAGES);
@@ -374,6 +429,7 @@ async fn queued_bulk_flags_replay_as_one_store() {
         default: true,
         imap: Some(test_config(port)),
         smtp: None,
+        sieve: None,
         signature: None,
     };
     state.lock().expect("wire state").commands.clear();
@@ -401,5 +457,34 @@ async fn queued_bulk_flags_replay_as_one_store() {
         state.lock().expect("wire state").seen.len(),
         MESSAGES as usize,
         "every queued message is read upstream"
+    );
+}
+
+/// UIDPLUS servers get targeted `UID EXPUNGE`, so only the deleted snapshot is
+/// expunged instead of every `\Deleted` message in the mailbox.
+#[tokio::test]
+async fn delete_messages_uses_uid_expunge_when_supported() {
+    let (port, state) = spawn_server_with(4, "IMAP4rev1 UIDPLUS AUTH=PLAIN AUTH=LOGIN");
+    let backend = ImapBackend::connect("wire", &test_config(port))
+        .await
+        .expect("connect");
+
+    backend
+        .delete_messages("INBOX", &[1, 3])
+        .await
+        .expect("delete snapshot");
+
+    let raw = state.lock().expect("wire state").raw_commands.clone();
+    assert!(
+        raw.iter().any(
+            |command| command.ends_with("UID STORE 1,3 +FLAGS (\\Deleted)")
+                || (command.ends_with("+FLAGS (\\Deleted)") && command.contains("UID STORE"))
+        ),
+        "marks only the snapshot deleted with UID STORE: {raw:?}"
+    );
+    assert!(
+        raw.iter()
+            .any(|command| command.ends_with("UID EXPUNGE 1,3")),
+        "targeted UID EXPUNGE set: {raw:?}"
     );
 }

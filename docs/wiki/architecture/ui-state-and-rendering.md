@@ -2,11 +2,12 @@
 title: UI state and rendering
 type: architecture
 status: current
-updated: 2026-12-05
+updated: 2026-12-10
 sources:
   - ui/src/lib/ComposePane.svelte
   - ui/src/lib/ComposeTabs.svelte
   - ui/src/lib/ActionIcon.svelte
+  - ui/src/lib/reply.ts
   - ui/src/lib/messageHtml.ts
   - ui/src/lib/messageHtml.test.ts
   - ui/src/lib/stores.composer.test.ts
@@ -133,8 +134,12 @@ Collapsed parents roll unread/total up from children. Expand state is per-accoun
 Important, or Starred (Gmail namespace stripped) are hidden from the tree; they remain
 in the store.
 
-Account context menu: Sync now, Create folder, Settings, Remove account. Folder context
-menu applies to **Other-role** folders only (Rename, Delete). Dialogs use `trapFocus`.
+Account context menu: Sync now, Create folder, Settings, Remove account. Folder
+context menu offers **Mark all as read** on any folder with unread mail; **Other-role**
+folders add Rename, Delete, and Subscribe/Unsubscribe. A read special-role folder opens
+no menu. Mark-all-read runs `mark_folder_read`, which sends one mailbox-wide
+`STORE 1:* +FLAGS (\Seen)` per physical source (covering messages not yet cached)
+and falls back to one batched outbox write offline. Dialogs use `trapFocus`.
 
 The tag catalog lists `app.value.keywords` alphabetically (`list_keywords` orders by
 name, not count, so the list does not jump as counts change) with hashed palette colors
@@ -207,17 +212,56 @@ are migrated once, and blank ghosts are deleted). Restore runs beside the first
 folder load and merges into the current session list, so a composer opened while
 drafts are still loading survives. Send and discard delete the row and its remote copy.
 
+**Server drafts.** A message in the Drafts mailbox (or carrying `\Draft`) can be
+resumed with **Edit draft** (reader button, command palette, `adopt_server_draft`).
+The command parses the raw message and converts To/Cc/Bcc, subject, the HTML or
+plain-text body, `In-Reply-To`/`References`, and non-inline attachments into a
+composer snapshot, then links the row to the remote UID. `draft_by_remote` makes
+re-adoption return the existing tab instead of creating duplicates. Deleting the
+server draft from the Drafts folder removes the linked local row; a composer tab
+still open re-saves its own snapshot and re-uploads it. When a Drafts delta sync
+detects a UID that was local and is now absent from the server, it reconciles
+that one linked row (`reconcile_vanished_draft`): a snapshot hash matching the
+last upload (`remote_hash`, schema v16) deletes it, while local edits detach it
+from the dead remote and re-upload it on the next composer sync. Uploads set
+the new mapping before deleting the old remote, so a concurrent expunge sync
+can never reconcile the row against the stale UID. A UIDVALIDITY change forces
+a full resync; before refetching, `detach_remote_drafts` clears the account,
+mailbox, UID, and hash on every linked row for that mailbox (local snapshots
+are kept) so the next composer sync uploads fresh copies instead of deleting a
+renumbered UID. Every mapping also records the UID's UIDVALIDITY generation
+(`remote_uid_validity`, schema v17); draft uploads and discards delete the old
+UID only while that generation still matches the server, so even an autosave
+that runs before a folder sync observes a reset cannot remove an unrelated
+message. Schema v18 adds a partial unique index on the remote link, so one
+server draft maps to one composer row even if adoption is triggered twice.
+
 **Forward** (`ui/src/lib/forward.ts`, `stores.svelte.ts forwardMessage`) builds a real
 forwarded message before opening the composer: original `From`/`Date`/`Subject`/`To`/`Cc`
 header block, sanitized original HTML (remote `http(s)` images preserved, inline `cid:`
 images fetched and inlined as `data:` URLs up to 5 MB), and copied non-inline attachments.
 Parts that cannot be fetched are reported and skipped.
 
-**Undo send, then background delivery.** Send first holds the message for the configured
-window (`State.sendDelay`, Off/5/10/20/30 s, default 5): the footer counts down and offers
-**Undo send**, and the session stays editable. Recipients are validated before the hold and
-again at delivery, so edits inside the window are honoured; quitting during the hold cancels
-it and leaves the autosaved draft. After the window `send_message` builds the raw message,
+**Forward as attachment** (`stores.svelte.ts forwardAsAttachment`) attaches the
+original raw message as `message/rfc822` (fetched via `get_message_raw`, which
+reuses the body blob or fetches it once) with a sanitized `<subject>.eml`
+filename and an empty body. The same `$Forwarded` origin is recorded. Available
+from Shift+F, the command palette, and the single-message context menu.
+
+**Reply** (`ui/src/lib/reply.ts`, `stores.svelte.ts openReplyComposer`) quotes the
+original HTML through the same sanitizer: formatting survives, while scripts, styles,
+hidden preheaders, and tracking scaffolding are dropped. Inline `cid:` images are fetched
+and inlined as `data:` URLs under the same 5 MB cap; parts that cannot be fetched are
+reported and removed. Plain-text-only mail falls back to the escaped text body. The
+attribution line (`On <date>, <author> wrote:`) uses the same localized date as the
+reader, and the Reply/Reply all buttons show a brief **Preparing reply…** state while
+inline parts are fetched.
+
+**Undo send, then background delivery.** Send closes the composer on the click (the tab
+is hidden while sending and returns only on failure). With a hold configured, the message
+stays queued behind a countdown **Undo** pill beside Compose; the composer is already gone,
+and only **Undo send** reopens the saved draft. Recipients are validated before the hold and
+again at delivery; quitting during the hold cancels it and leaves the autosaved draft. After the window `send_message` builds the raw message,
 durably queues it (`queue_send_message`), and returns immediately
 (`SendResultDto { accepted }`), and the composer closes. `SyncEngine::spawn_send_flush`
 delivers it in the background
@@ -236,14 +280,21 @@ paper editor with a margin rule, and folded-corner attachment chips. Formatting 
 undo/redo, image) with constant accessible names; Rich/Plain remains text mode chrome.
 Recipient chips flag invalid addresses, Cc/Bcc collapse, attachments support drag-and-drop
 with image thumbnails, and the footer reports local save and server-sync state per session.
-The server Drafts copy is replaced via APPENDUID per draft; server-side draft rows remain
-read-only messages (reopening them into a session is not built).
+Recipient completion uses a themed combobox over the local address book. Outgoing
+contacts rank first (`Correspondent.sent_count`, addresses in Sent To fields), then recency
+(`last_seen`), then message count, so a personal address outranks high-volume newsletters.
+Sending merges the To/Cc/Bcc recipients into the in-memory list until the Sent copy syncs;
+the store scan runs in `spawn_blocking` and is refreshed at most once a minute.
+The server Drafts copy is replaced via APPENDUID per draft. A linked server draft can be
+reopened in the composer with **Edit draft** (`adopt_server_draft`): the row is deduped by
+mailbox/UID, mapped back to composer fields, and reused until it is sent or discarded.
 
 ## Keyboard commands
 
 `ui/src/lib/commands.ts` is the single catalog for triage, compose, folder, and help
 commands (id, title, group, chords, availability predicate, action). `Ctrl`/`Cmd`+`K` opens
-the command palette; `?` opens the **Keyboard shortcuts** sheet
+the command palette; `Ctrl`/`Cmd`+`B` toggles the sidebar (the chord is inert while a
+composer is open, so TipTap keeps it for bold); `?` opens the **Keyboard shortcuts** sheet
 (`ShortcutsDialog.svelte`), which renders the catalog's chords plus list navigation (`j`/`k`,
 Enter, Space, `t`, Alt+1/2/3, Esc). Both are focus-trapped dialogs; the palette adds folder
 jumps and moves to the catalog.
@@ -286,8 +337,8 @@ The window keeps the original paper-grain backdrop (two dot layers over `--bg`);
 earlier coloured radial lights were removed because they read as a bright synthetic
 wallpaper. Surfaces are near-opaque frosted glass: `--glass-bg` / `--glass-strong` mix the
 raised colour at 98%, so only a hint of the backdrop shows. Only the static titlebar keeps
-`backdrop-filter: var(--glass-blur)` (blur 22 px, saturate 160 %); the message sheet,
-attachment card, scrolling panes, and dialogs rely on the 98% tint alone. Blurring a
+`backdrop-filter: var(--glass-blur)` (blur 22 px, saturate 160 %); the sidebar, thread
+list, dialogs, menus, and outbox rely on the 98% tint alone. Blurring a
 scrolling or hovered surface costs WebKitGTK a repaint per frame, and at 98% opacity the
 blur is invisible anyway. Hover fills are instant - interactive surfaces transition only
 `border-color`, `opacity`, and `transform`, never `background-color`/`color`. `VirtualList`
@@ -296,13 +347,23 @@ prefetch for 200 ms after a scroll because WebKit re-reports hover as rows slide
 stationary pointer. Geometry is Apple-like:
 `--radius-sm/md/lg/xl` are 6/10/18/28 px.
 
-The reading sheet is one continuous panel: the head keeps its top radius, the body always
-rounds its bottom (`border-bottom` + `0 0 var(--radius-lg) var(--radius-lg)`), the
-attachments footer is a separate rounded card below it, and the email HTML lives in a
-`.frame-wrap` card (`overflow: hidden`, `--radius-md`, sheet shadow) so the paper is clipped
-on all four corners. The blocked-remote-content band is not a floating card: it takes the
-sheet's side borders, no radius, and sits flush between the head and the body, so the three
-segments read as one surface.
+The reader is deliberately flat rather than a floating sheet: the message header, body,
+and attachments sit directly on the app background with no card border, radius, or
+shadow. The subject, sender/address line, and a one-line `to:` summary are compact, the
+date sits at the right edge, and the details chevron beside recipients opens the full
+header table. Message actions are borderless icon buttons that gain a soft fill on hover.
+Email HTML keeps its own colours (no theme recoloring filter, because inverting
+newsletter art distorted brand colours). When the mail paints no background of its own, the
+sanitizer blends it: `:root` gets the active theme `--bg`, `body` is transparent, and the
+fallback text colour is derived from the canvas luminance so it stays readable on dark and
+light themes. Authored wrapper and card fills are preserved; a message that paints any page
+background instead keeps an opaque white sheet with a dark fallback colour, because a
+canvas-derived text colour would land on its own light card. Blocked images keep a
+`Remote image blocked` placeholder unless they are provably 1x1 beacons (width/height
+attributes or inline 1px pairs), which are dropped instead of painting white boxes. The blocked-remote-content and parse-warning bands
+are compact rounded notice strips above the body. Wheel scrolling is immediate:
+`html` has no `scroll-behavior: smooth`, HTML bodies scroll with `behavior: "auto"`, and
+list-row hover fills have no background transition, so neither trails the pointer.
 
 Tokens live in `ui/src/app.css`: surfaces, text, borders, accent scales, status hues
 (`--success` / `--warning` / `--info` / `--danger` with `-fg` pairs), and twelve

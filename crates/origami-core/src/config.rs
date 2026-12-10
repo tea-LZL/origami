@@ -29,6 +29,10 @@
 //!
 //! [accounts.work.smtp.secret]
 //! command = "pass show mail/work"
+//!
+//! # Optional ManageSieve overrides (defaults: IMAP host, port 4190, STARTTLS):
+//! # [accounts.work.sieve]
+//! # port = 4190
 //! ```
 
 use std::collections::BTreeMap;
@@ -142,6 +146,10 @@ pub struct AccountConfig {
     pub default: bool,
     pub imap: Option<ImapConfig>,
     pub smtp: Option<SmtpConfig>,
+    /// Optional ManageSieve overrides. Unset fields fall back to the IMAP
+    /// host/credentials and the standard port (4190) with STARTTLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sieve: Option<SieveConfig>,
     /// Plain-text signature appended to new compositions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -188,6 +196,27 @@ pub struct SmtpConfig {
     pub auth: AuthMechanism,
     pub username: String,
     #[serde(default)]
+    pub secret: Option<Secret>,
+}
+
+/// Optional ManageSieve connection overrides. Unset fields fall back to the
+/// IMAP host/credentials and the standard port (4190) with STARTTLS.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SieveConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Implicit TLS (`sieves://`). Defaults to false (cleartext + STARTTLS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starttls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthMechanism>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<Secret>,
 }
 

@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
       message: null as unknown,
       messageLoading: false,
       messageZoom: 100,
+      theme: "light" as string,
       threadCrossFolder: [] as unknown[],
       envelopes: [],
       selectedEnvelope: null as unknown,
@@ -29,6 +30,7 @@ const mocks = vi.hoisted(() => ({
     },
   },
   clearMessageView: vi.fn(),
+  adoptServerDraft: vi.fn(),
   moveEnvelopeToRole: vi.fn(),
   deleteEnvelopePermanently: vi.fn(),
   openReplyComposer: vi.fn(),
@@ -116,6 +118,7 @@ describe("MessageView", () => {
       message,
       messageLoading: false,
       messageZoom: 100,
+      theme: "light",
       threadCrossFolder: [] as unknown[],
       envelopes: [],
       selectedEnvelope: message.envelope,
@@ -177,7 +180,7 @@ describe("MessageView", () => {
 
     await fireEvent.wheel(container.querySelector(".message")!, { deltaY: 120 });
 
-    expect(scrollBy).toHaveBeenCalledWith({ top: 120, left: 0 });
+    expect(scrollBy).toHaveBeenCalledWith({ top: 120, left: 0, behavior: "auto" });
   });
 
   it("opens a clicked mail link through the system handler", async () => {
@@ -316,6 +319,37 @@ describe("MessageView", () => {
     expect(mocks.moveEnvelopeToRole).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: message.envelope.id }),
       "Junk",
+    );
+  });
+
+  it("offers_edit_draft_for_a_draft_message", async () => {
+    mocks.app.value.message = {
+      ...message,
+      envelope: { ...message.envelope, flags: ["Draft"] },
+    };
+    render(MessageView);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Edit draft" }));
+    expect(mocks.adoptServerDraft).toHaveBeenCalled();
+  });
+
+  it("offers_not_junk_inside_the_junk_folder", async () => {
+    mocks.app.value.folders = [{
+      id: "folder-1",
+      role: "Junk",
+      accountId: "db-1",
+      name: "Junk",
+      subscribed: true,
+      total: 0,
+      unread: 0,
+      sourceIds: [],
+    }];
+    render(MessageView);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Not junk" }));
+    expect(mocks.moveEnvelopeToRole).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: message.envelope.id }),
+      "Inbox",
     );
   });
 

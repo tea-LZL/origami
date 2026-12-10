@@ -300,6 +300,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "base64-codec"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8c21fac036871f0cc54f32f04486210962fea0b2450233906c1b5b957be5262"
+dependencies = [
+ "simd-cpu",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2123,12 +2138,53 @@ dependencies = [
  "imap-codec",
  "log",
  "pbkdf2",
- "pimalaya-stream",
+ "pimalaya-stream 0.1.0",
  "rand 0.10.2",
  "secrecy",
  "sha2 0.11.0",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "io-managesieve"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6840834c87705b95aa4b1009c663fc0c08e4a89a7c6bcde33012d554842629d4"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "io-sasl",
+ "log",
+ "pimalaya-stream 0.4.1",
+ "rand 0.10.2",
+ "secrecy",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "io-proxy"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08d43e8139aa88f8248928a607a60767b93fc4bebf1e1d36ce761554b7397b3c"
+dependencies = [
+ "base64-codec",
+ "log",
+ "secrecy",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "io-sasl"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
+dependencies = [
+ "log",
+ "secrecy",
+ "thiserror 2.0.21",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2145,7 +2201,7 @@ dependencies = [
  "hmac",
  "log",
  "pbkdf2",
- "pimalaya-stream",
+ "pimalaya-stream 0.1.0",
  "rand 0.10.2",
  "secrecy",
  "sha2 0.11.0",
@@ -2958,6 +3014,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "uuid",
 ]
 
 [[package]]
@@ -2977,11 +3034,14 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "io-imap",
+ "io-managesieve",
+ "io-sasl",
  "io-smtp",
  "keyring",
  "mail-builder",
  "mail-parser",
- "pimalaya-stream",
+ "pimalaya-stream 0.1.0",
+ "pimalaya-stream 0.4.1",
  "proptest",
  "rand 0.8.7",
  "reqwest 0.12.28",
@@ -3131,6 +3191,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c2d8d3db56f71dc69095d6de94c4231fec970be8e86e8c84fd9c49cde782128"
 dependencies = [
  "anyhow",
+ "log",
+ "rustls",
+ "rustls-platform-verifier",
+ "secrecy",
+ "uds_windows",
+ "url",
+]
+
+[[package]]
+name = "pimalaya-stream"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "696292f67a3d82d113a279435d4cf6088c5cf2632e166662f28b91268d959e4a"
+dependencies = [
+ "anyhow",
+ "io-proxy",
  "log",
  "rustls",
  "rustls-platform-verifier",
@@ -4233,6 +4309,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "simd-cpu"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d362f934351780e3ec67adf32bcb5bc341f23a393076d17a600a699c0c93b726"
+
+[[package]]
 name = "simd_cesu8"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5307,6 +5389,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

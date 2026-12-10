@@ -33,6 +33,24 @@ describe("RecipientInput", () => {
     expect(onChange).toHaveBeenCalledWith("carol@example.org");
   });
 
+  it("suggests correspondents and picks one with the keyboard", async () => {
+    const onChange = vi.fn();
+    render(RecipientInput, {
+      props: { value: "", label: "To", correspondents, onChange },
+    });
+
+    const input = screen.getByRole("combobox", { name: "To" });
+    await fireEvent.focus(input);
+    expect(screen.getByRole("listbox", { name: "To suggestions" })).toBeInTheDocument();
+    await fireEvent.input(input, { target: { value: "ali" } });
+    expect(screen.getByRole("option", { name: /alice@example.org/i })).toBeInTheDocument();
+
+    await fireEvent.keyDown(input, { key: "ArrowDown" });
+    await fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(onChange).toHaveBeenCalledWith("alice@example.org");
+  });
+
   it("remove_button_clears_one_recipient", async () => {
     const onChange = vi.fn();
     render(RecipientInput, {

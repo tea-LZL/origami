@@ -9,6 +9,7 @@
     commitPaneWidth,
     minimizeComposer,
     openComposer,
+    undoSend,
     updatePaneWidth,
     undoLastMessageAction,
   } from "./lib/stores.svelte";
@@ -40,6 +41,29 @@
     app.value.composerSessions.find((session) => session.id === app.value.activeComposerId)
       ?? null,
   );
+  let now = $state(Date.now());
+  const heldSends = $derived(
+    Object.entries(app.value.heldSends).map(([id, deadline]) => ({
+      id,
+      remaining: Math.max(0, Math.ceil((deadline - now) / 1000)),
+    })),
+  );
+
+  $effect(() => {
+    if (Object.keys(app.value.heldSends).length === 0) return;
+    now = Date.now();
+    const timer = setInterval(() => (now = Date.now()), 250);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    const notice = app.value.lastNotice;
+    if (!notice) return;
+    const timer = setTimeout(() => {
+      if (app.value.lastNotice === notice) app.value.lastNotice = null;
+    }, 5000);
+    return () => clearTimeout(timer);
+  });
 
   $effect(() => {
     if (app.value.composerSessions.length > 0 && !ComposePaneComponent) {
@@ -177,15 +201,29 @@
     {/if}
   </main>
 
-  {#if info && app.value.ready && app.value.accounts.length > 0 && activeComposer === null}
-    <button
-      class="fab"
-      type="button"
-      onclick={() => openComposer()}
-      aria-label="Compose new message"
-      aria-keyshortcuts="N"
-      title="Compose new message (N)"
-    >Compose</button>
+  {#if info && app.value.ready && app.value.accounts.length > 0
+    && activeComposer === null}
+    <div class="compose-dock">
+      {#if heldSends.length > 0}
+        <div class="send-holds">
+          {#each heldSends as send (send.id)}
+            <div class="send-hold">
+              <span aria-hidden="true">Sending in {send.remaining}s</span>
+              <span class="sr-only" role="status">Message held before sending. Use Undo to cancel.</span>
+              <button type="button" onclick={() => undoSend(send.id)}>Undo</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <button
+        class="fab"
+        type="button"
+        onclick={() => openComposer()}
+        aria-label="Compose new message"
+        aria-keyshortcuts="N"
+        title="Compose new message (N)"
+      >Compose</button>
+    </div>
   {/if}
   <AddAccount bind:this={addAccount} />
   <Preferences />
@@ -214,9 +252,16 @@
 <style>
    .shell { height: 100%; display: flex; flex-direction: column; background: transparent; }
   .content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .pane-row { flex: 1; display: flex; min-height: 0; animation: surface-in var(--transition-med) both; }
+  /* Opacity only: a filled transform animation would keep `.pane-row` as the
+     containing block for `position: fixed` context menus, offsetting them by
+     the titlebar height. */
+  .pane-row { flex: 1; display: flex; min-height: 0; animation: pane-in var(--transition-med) both; }
   .read-column { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   .pane-row.reading :global(.message) { animation: reader-in var(--transition-med) both; }
+  @keyframes pane-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
   @keyframes reader-in {
     from { opacity: 0; transform: translateY(6px) scale(0.995); }
     to { opacity: 1; transform: translateY(0) scale(1); }
@@ -234,10 +279,39 @@
    :global(.hero-art) { width: min(220px, 52vw); margin-bottom: 6px; }
    .empty h2 { margin: 4px 0 0; color: var(--fg); font: 400 clamp(26px, 4vw, 36px)/1.06 var(--font-display); letter-spacing: -0.025em; }
    .empty p { max-width: 420px; margin: 0; line-height: 1.6; }
-  .fab {
+  .compose-dock {
     position: fixed;
     right: 24px;
     bottom: 24px;
+    z-index: 10;
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+  .send-holds { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .send-hold {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 6px 5px 12px;
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    background: var(--glass-strong);
+    box-shadow: var(--shadow-sheet);
+    color: var(--fg-muted);
+    font-size: var(--fs-11);
+    animation: surface-in var(--transition-fast) both;
+  }
+  .send-hold button {
+    min-height: 26px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--accent) 14%, transparent);
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .send-hold button:hover { background: color-mix(in oklab, var(--accent) 22%, transparent); }
+  .fab {
     min-width: 56px;
     height: 44px;
     padding: 0 16px;

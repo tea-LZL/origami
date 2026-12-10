@@ -6,6 +6,7 @@ vi.mock("./api", () => ({
     getMessage: vi.fn(),
     storeFlags: vi.fn(),
     storeFlagsBatch: vi.fn().mockResolvedValue(undefined),
+    markFolderRead: vi.fn().mockResolvedValue(0),
     listFolders: vi.fn().mockResolvedValue([]),
     searchPage: vi.fn().mockResolvedValue([]),
     searchCount: vi.fn().mockResolvedValue(0),
@@ -15,9 +16,9 @@ vi.mock("./api", () => ({
 }));
 
 import { api } from "./api";
-import { app, applyFontScale, selectEnvelope, setPreferences, setSelectedFlag } from "./stores.svelte";
+import { app, applyFontScale, markFolderAsRead, selectEnvelope, setPreferences, setSelectedFlag } from "./stores.svelte";
 import type { MessageDto } from "./api";
-import type { Envelope } from "./types";
+import type { Envelope, Mailbox } from "./types";
 
 const cached = vi.mocked(api.getCachedMessage);
 const storeFlags = vi.mocked(api.storeFlags);
@@ -151,6 +152,59 @@ describe("delayed mark as read", () => {
     await setSelectedFlag("Seen", false);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(app.value.envelopes[0].flags).not.toContain("Seen");
+  });
+});
+
+describe("folder mark read", () => {
+  const inbox: Mailbox = {
+    id: "folder-1",
+    accountId: "db-1",
+    name: "INBOX",
+    role: "Inbox",
+    subscribed: true,
+    total: 2,
+    unread: 2,
+    sourceIds: ["folder-1"],
+  };
+  const markFolderRead = vi.mocked(api.markFolderRead);
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    stubLocalStorage();
+    vi.clearAllMocks();
+    markFolderRead.mockResolvedValue(2);
+    vi.mocked(api.listFolders).mockResolvedValue([{ ...inbox, unread: 0 }]);
+    app.value.selectedFolderId = "folder-1";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.unreadOnly = false;
+    app.value.folders = [inbox];
+    app.value.envelopes = [envelope("row-1"), envelope("row-2")];
+    app.value.selectedMessageIds = [];
+    app.value.selectedEnvelope = null;
+    app.value.message = null;
+  });
+
+  it("unread_only_drops_rows_after_marking_the_folder_read", async () => {
+    app.value.unreadOnly = true;
+
+    await markFolderAsRead(inbox);
+
+    expect(markFolderRead).toHaveBeenCalledWith("folder-1");
+    expect(app.value.envelopes).toHaveLength(0);
+    expect(app.value.folders[0]?.unread).toBe(0);
+  });
+
+  it("failed mark read reloads the active search", async () => {
+    markFolderRead.mockRejectedValueOnce(new Error("busy"));
+    app.value.searchQuery = "hello";
+    vi.mocked(api.searchPage).mockResolvedValue([]);
+    vi.mocked(api.searchCount).mockResolvedValue(0);
+
+    await markFolderAsRead(inbox);
+
+    expect(markFolderRead).toHaveBeenCalledWith("folder-1");
+    expect(api.searchPage).toHaveBeenCalled();
   });
 });
 

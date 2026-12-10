@@ -7,6 +7,7 @@
     syncNow,
     removeAccount,
     reconnectAccount,
+    markFolderAsRead,
   } from "./stores.svelte";
   import { api } from "./api";
   import type { Mailbox } from "./types";
@@ -140,7 +141,7 @@
   }
 
   function openFolderMenu(event: MouseEvent, folder: Mailbox) {
-    if (folder.role !== "Other") return;
+    if (folder.unread === 0 && folder.role !== "Other") return;
     event.preventDefault();
     event.stopPropagation();
     folderMenu = { x: event.clientX, y: event.clientY, folder };
@@ -375,22 +376,31 @@
 
 {#if folderMenu}
   <div class="context-menu" style:left="{folderMenu.x}px" style:top="{folderMenu.y}px" role="menu">
-    <button type="button" role="menuitem" onclick={() => {
-      const folder = folderMenu!.folder;
-      folderMenu = null;
-      void toggleFolderSubscription(folder);
-    }}>
-      {folderMenu!.folder.subscribed ? "Unsubscribe" : "Subscribe"}
-    </button>
-    <button type="button" role="menuitem" onclick={() => {
-      folderName = folderMenu!.folder.name;
-      folderDialog = { mode: "rename", accountId: "", folderId: folderMenu!.folder.id };
-      folderMenu = null;
-    }}>Rename…</button>
-    <button type="button" role="menuitem" class="danger" onclick={() => {
-      folderDelete = folderMenu!.folder;
-      folderMenu = null;
-    }}>Delete folder</button>
+    {#if folderMenu.folder.unread > 0}
+      <button type="button" role="menuitem" onclick={() => {
+        const folder = folderMenu!.folder;
+        folderMenu = null;
+        void markFolderAsRead(folder);
+      }}>Mark all as read</button>
+    {/if}
+    {#if folderMenu.folder.role === "Other"}
+      <button type="button" role="menuitem" onclick={() => {
+        const folder = folderMenu!.folder;
+        folderMenu = null;
+        void toggleFolderSubscription(folder);
+      }}>
+        {folderMenu!.folder.subscribed ? "Unsubscribe" : "Subscribe"}
+      </button>
+      <button type="button" role="menuitem" onclick={() => {
+        folderName = folderMenu!.folder.name;
+        folderDialog = { mode: "rename", accountId: "", folderId: folderMenu!.folder.id };
+        folderMenu = null;
+      }}>Rename…</button>
+      <button type="button" role="menuitem" class="danger" onclick={() => {
+        folderDelete = folderMenu!.folder;
+        folderMenu = null;
+      }}>Delete folder</button>
+    {/if}
   </div>
 {/if}
 
@@ -468,7 +478,7 @@
     font-size: var(--fs-12);
     font-weight: 750;
     min-height: 36px;
-    transition: transform var(--transition-fast);
+    transition: none;
   }
   .unified:hover { background: color-mix(in oklab, var(--bg-sunken) 86%, var(--accent)); color: var(--fg); }
   .unified.selected {
@@ -713,6 +723,7 @@
     background: var(--tag-swatch);
     flex: 0 0 8px;
   }
+  .tag-row { transition: none; }
   .tag-row:hover { background: color-mix(in oklab, var(--bg-sunken) 88%, var(--accent)); }
   .tag-row.selected {
     background: color-mix(in oklab, var(--accent) 10%, var(--bg-raised));

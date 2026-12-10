@@ -42,6 +42,7 @@ test("composes a message and hands it to the shell", async ({ page }) => {
   const html = typeof draft === "object" && draft !== null && "html" in draft ? draft.html : undefined;
   expect(String(html)).toContain("Body typed by the end-to-end test.");
   await expect(page.getByText("Sending message…")).toBeVisible();
+  await expect(page.getByText("Sending message…")).toBeHidden({ timeout: 8_000 });
 });
 
 test("undo send holds the message before delivery", async ({ page }) => {
@@ -52,11 +53,14 @@ test("undo send holds the message before delivery", async ({ page }) => {
   const pane = await compose(page, "Held subject");
   await pane.getByRole("button", { name: "Send", exact: true }).click();
 
-  await expect(page.getByText(/Sending in \d+s/)).toBeVisible();
-  await pane.getByRole("button", { name: "Undo send" }).click();
+  await expect(pane).toHaveCount(0);
+  const hold = page.locator(".send-hold");
+  await expect(hold).toContainText(/Sending in \d+s/);
+  await hold.getByRole("button", { name: "Undo" }).click();
 
-  await expect(pane.getByRole("button", { name: "Undo send" })).toHaveCount(0);
-  await expect(pane.getByLabel("Subject")).toHaveValue("Held subject");
+  const restored = page.getByRole("region", { name: "Compose message" });
+  await expect(restored).toBeVisible();
+  await expect(restored.getByLabel("Subject")).toHaveValue("Held subject");
   const calls = await tauriCalls(page);
   expect(calls.some((call) => call.cmd === "send_message")).toBe(false);
 });

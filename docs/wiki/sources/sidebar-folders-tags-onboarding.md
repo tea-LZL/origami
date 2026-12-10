@@ -2,7 +2,7 @@
 title: "Source: sidebar folders, tags, and onboarding"
 type: source
 status: current
-updated: 2026-09-19
+updated: 2026-12-07
 sources:
   - ui/src/lib/folderNav.ts
   - ui/src/lib/Sidebar.svelte
@@ -41,8 +41,11 @@ buttons on expandable rows.
 ## Context menus
 
 Account menu (header `•••` or right-click): Sync now, Create folder…,
-Settings…, Remove account. Folder menu is **Other-role only**: Rename…,
-Delete folder. Create/rename/delete talk to `api.createFolder` /
+Settings…, Remove account. Folder menu offers **Mark all as read** whenever the
+folder has unread mail; **Other-role** folders also get Subscribe/Unsubscribe,
+Rename…, and Delete folder, and a read special-role folder opens no menu.
+Mark-all-read calls `api.markFolderRead`, clears the badge optimistically, then
+refreshes folder counts. Create/rename/delete talk to `api.createFolder` /
 `renameFolder` / `deleteFolder`. Delete warns that the server folder and its
 messages are permanently removed. Remove-account deletes saved credentials
 and does not clear the local database.

@@ -25,8 +25,10 @@ import {
   unreadKeepIds,
 } from "./unreadList";
 import type { Envelope, EnvelopeSource, Flag, Mailbox, MailboxRole } from "./types";
+import type { ComposerOriginMessage } from "./types";
 import { formatMessageDate } from "./formatDate";
 import { buildForward, type ForwardAttachment } from "./forward";
+import { buildReplyQuote } from "./reply";
 
 /// Shared display-prefetch scheduler (hover/keyboard predicted, viewport later).
 export const prefetcher = createPrefetcher();
@@ -113,7 +115,14 @@ export interface ComposerSession {
     composeMode: "rich" | "plain";
   };
   attachments: ComposerAttachment[];
-  threading: { inReplyTo: string | null; references: string[] };
+  threading: {
+    inReplyTo: string | null;
+    references: string[];
+    /** Original message to mark \Answered once the reply is sent. */
+    answered?: ComposerOriginMessage[];
+    /** Original message to mark $Forwarded once the forward is sent. */
+    forwarded?: ComposerOriginMessage[];
+  };
   saveState: "idle" | "saving" | "saved" | "error";
   syncState: "local" | "syncing" | "synced" | "error";
   lastSavedAt: number | null;
@@ -628,14 +637,57 @@ function refreshFoldersSoon(refreshCatalog = false) {
   }, 100);
 }
 
+function mergeCorrespondentLists(
+  primary: Correspondent[],
+  secondary: Correspondent[],
+): Correspondent[] {
+  const byAddr = new Map<string, Correspondent>();
+  for (const contact of [...primary, ...secondary]) {
+    const key = contact.addr.toLowerCase();
+    const existing = byAddr.get(key);
+    if (!existing) {
+      byAddr.set(key, { ...contact });
+      continue;
+    }
+    existing.messageCount = Math.max(existing.messageCount, contact.messageCount);
+    existing.lastSeen = Math.max(existing.lastSeen ?? 0, contact.lastSeen ?? 0);
+    existing.sentCount = Math.max(existing.sentCount ?? 0, contact.sentCount ?? 0);
+    existing.name ??= contact.name;
+  }
+  return [...byAddr.values()].sort((a, b) =>
+    (b.sentCount ?? 0) - (a.sentCount ?? 0)
+    || (b.lastSeen ?? 0) - (a.lastSeen ?? 0)
+    || b.messageCount - a.messageCount
+    || a.addr.localeCompare(b.addr)
+  );
+}
+
+/** Refresh the address book without dropping recipients merged in from a
+    just-sent message that the server copy has not reached yet. */
+let correspondentsRefreshedAt = 0;
+
+export function refreshCorrespondents(): void {
+  const now = Date.now();
+  if (now - correspondentsRefreshedAt < 60_000) return;
+  correspondentsRefreshedAt = now;
+  try {
+    void api.listCorrespondents(500).then((fresh) => {
+      patch({ correspondents: mergeCorrespondentLists(fresh, app.value.correspondents) });
+    }).catch(() => {});
+  } catch {
+    // Contact refresh is best-effort; composing must not depend on it.
+  }
+}
+
 async function loadSecondaryData() {
   try {
     const [savedSearches, correspondents, keywords] = await Promise.all([
       api.listSavedSearches(),
-      api.listCorrespondents(),
+      api.listCorrespondents(500),
       api.listKeywords(),
     ]);
     patch({ savedSearches, correspondents, keywords });
+    correspondentsRefreshedAt = Date.now();
   } catch (error) {
     // Best-effort: compose autocomplete and the tag catalog can load later.
     patch({ lastError: `Could not load saved searches, contacts, and labels: ${String(error)}` });
@@ -1306,6 +1358,70 @@ export async function setEnvelopeFlag(envelope: Envelope, flag: Flag, enabled: b
   return applyFlag([envelope], flag, enabled);
 }
 
+/** Mark every message in a folder read, optimistically clearing its badges. */
+export async function markFolderAsRead(folder: Mailbox) {
+  const sourceIds = new Set([folder.id, ...folder.sourceIds]);
+  patch({
+    folders: app.value.folders.map((item) =>
+      (item.id === folder.id || item.sourceIds.some((id) => sourceIds.has(id)))
+        && item.unread > 0
+        ? { ...item, unread: 0 }
+        : item
+    ),
+    envelopes: retainForUnreadFilter(app.value.envelopes.map((envelope) =>
+      envelopeSources(envelope).some((source) => sourceIds.has(source.mailboxId))
+        && !envelope.flags.includes("Seen")
+        ? { ...envelope, flags: [...envelope.flags, "Seen"] }
+        : envelope
+    )),
+    message: app.value.message
+      && envelopeSources(app.value.message.envelope)
+        .some((source) => sourceIds.has(source.mailboxId))
+      && !app.value.message.envelope.flags.includes("Seen")
+      ? {
+          ...app.value.message,
+          envelope: {
+            ...app.value.message.envelope,
+            flags: [...app.value.message.envelope.flags, "Seen"],
+          },
+        }
+      : app.value.message,
+  });
+
+  let marked: number | null = null;
+  try {
+    marked = await api.markFolderRead(folder.id);
+  } catch (error) {
+    patch({ lastError: String(error) });
+    try {
+      patch({ folders: await api.listFolders() });
+    } catch {
+      // The next folder refresh reconciles the optimistic counts.
+    }
+    try {
+      if (app.value.searchQuery.trim()) {
+        await searchMessages(app.value.searchQuery);
+      } else if (app.value.unifiedInbox) {
+        await loadUnifiedInbox();
+      } else if (app.value.selectedFolderId === folder.id) {
+        await loadEnvelopes(folder.id);
+      }
+    } catch {
+      // The next sync-driven reload reconciles the optimistic flags.
+    }
+    return;
+  }
+
+  if (typeof marked === "number" && marked > 0) {
+    patch({ lastNotice: `Marked ${marked} message${marked === 1 ? "" : "s"} as read` });
+  }
+  try {
+    patch({ folders: await api.listFolders() });
+  } catch {
+    // The optimistic counts remain until the next folder refresh.
+  }
+}
+
 export async function setSelectedKeyword(rawKeyword: string, enabled: boolean) {
   const keyword = rawKeyword.trim().replaceAll(/\s+/g, "-");
   const selected = new Set(app.value.selectedMessageIds);
@@ -1404,7 +1520,12 @@ function nextAfterRemoval(envelopes: Envelope[], removed: Set<string>): Envelope
   return null;
 }
 
-function scheduleMessageAction(message: string, targets: Envelope[], execute: () => Promise<void>) {
+function scheduleMessageAction(
+  message: string,
+  targets: Envelope[],
+  execute: () => Promise<void>,
+  options: { refill?: boolean } = {},
+) {
   if (pendingUndo) {
     clearTimeout(pendingUndo.timer);
     void pendingUndo.execute();
@@ -1449,7 +1570,9 @@ function scheduleMessageAction(message: string, targets: Envelope[], execute: ()
   removeSelectedLocally(targets);
   if (next && app.value.envelopes.some((envelope) => envelope.id === next.id)) {
     void selectEnvelopeExclusive(next);
-  } else if (app.value.envelopes.length === 0 && app.value.hasMoreEnvelopes) {
+  } else if (options.refill !== false
+    && app.value.envelopes.length === 0
+    && app.value.hasMoreEnvelopes) {
     const request = envelopeRequest;
     void loadMoreEnvelopes().then(() => {
       if (request !== envelopeRequest) return;
@@ -1491,6 +1614,22 @@ async function refreshAfterMessageAction() {
   }
 }
 
+/** Reload folders and the current view after a rule pass mutated rows. */
+export async function refreshAfterRules() {
+  try {
+    patch({ folders: await api.listFolders() });
+  } catch {
+    // The next sync reconciles folder counts.
+  }
+  if (app.value.searchQuery.trim()) {
+    await searchMessages(app.value.searchQuery);
+  } else if (app.value.unifiedInbox) {
+    await loadUnifiedInbox();
+  } else if (app.value.selectedFolderId) {
+    await loadEnvelopes(app.value.selectedFolderId);
+  }
+}
+
 export async function moveSelectedToFolder(destinationFolderId: string) {
   if (!destinationFolderId) return;
   const targets = selectedTargets();
@@ -1529,16 +1668,45 @@ export async function moveSelectedToFolder(destinationFolderId: string) {
   });
 }
 
-type DestructiveRole = Extract<MailboxRole, "Archive" | "Trash" | "Junk">;
+type MoveRole = Extract<MailboxRole, "Archive" | "Trash" | "Junk" | "Inbox">;
 
-async function moveTargetsToRole(targets: Envelope[], role: DestructiveRole) {
+/** Keywords that follow a role change so other clients agree on the state. */
+function roleKeywords(role: MoveRole): { add: string; remove: string[] } | null {
+  if (role === "Junk") return { add: "$Junk", remove: ["$NotJunk"] };
+  if (role === "Inbox") return { add: "$NotJunk", remove: ["$Junk"] };
+  return null;
+}
+
+async function moveTargetsToRole(targets: Envelope[], role: MoveRole) {
   if (targets.length === 0) return;
   const byFolder = new Map<string, Set<number>>();
+  const keywordUpdates = new Map<
+    string,
+    { serverUid: number; flags: Flag[]; keywords: string[] }[]
+  >();
+  const marks = roleKeywords(role);
   for (const target of targets) {
+    let keywords: string[] | null = null;
+    if (marks) {
+      const kept = target.keywords.filter(
+        (keyword) => !marks.remove.some((remove) => remove.toLowerCase() === keyword.toLowerCase()),
+      );
+      const hasMark = kept.some((keyword) => keyword.toLowerCase() === marks.add.toLowerCase());
+      keywords = hasMark ? kept : [...kept, marks.add];
+    }
     for (const source of envelopeSources(target)) {
       const group = byFolder.get(source.mailboxId) ?? new Set<number>();
       group.add(source.serverUid);
       byFolder.set(source.mailboxId, group);
+      if (keywords) {
+        const updates = keywordUpdates.get(source.mailboxId) ?? [];
+        updates.push({
+          serverUid: source.serverUid,
+          flags: [...target.flags],
+          keywords: [...keywords],
+        });
+        keywordUpdates.set(source.mailboxId, updates);
+      }
     }
   }
   const moves: { sourceId: string; destinationId: string; serverUids: number[] }[] = [];
@@ -1558,6 +1726,14 @@ async function moveTargetsToRole(targets: Envelope[], role: DestructiveRole) {
   if (moves.length === 0) return;
 
   scheduleMessageAction(`${role} ${targets.length} message${targets.length === 1 ? "" : "s"}`, targets, async () => {
+    // Keywords are set before the MOVE so the copy carries them.
+    try {
+      await Promise.all([...keywordUpdates].map(([folderId, updates]) =>
+        api.storeKeywordsBatch(folderId, updates)
+      ));
+    } catch (error) {
+      patch({ lastError: String(error) });
+    }
     try {
       await Promise.all(moves.map((move) => api.moveMessages(
         move.sourceId,
@@ -1573,13 +1749,32 @@ async function moveTargetsToRole(targets: Envelope[], role: DestructiveRole) {
   });
 }
 
-export async function moveSelectedToRole(role: DestructiveRole) {
+export async function moveSelectedToRole(role: MoveRole) {
   return moveTargetsToRole(selectedTargets(), role);
 }
 
 /** Header actions act on the open message even when other rows are checked. */
-export async function moveEnvelopeToRole(envelope: Envelope, role: DestructiveRole) {
+export async function moveEnvelopeToRole(envelope: Envelope, role: MoveRole) {
   return moveTargetsToRole([envelope], role);
+}
+
+/** Empty the selected Trash folder behind the same undo window as triage. */
+export function emptyTrash() {
+  const folderId = app.value.selectedFolderId;
+  const folder = app.value.folders.find((item) => item.id === folderId);
+  if (!folder || folder.role !== "Trash") return;
+  const targets = [...app.value.envelopes];
+  scheduleMessageAction("Emptied Trash", targets, async () => {
+    try {
+      await api.emptyTrash(folder.id);
+      await loadEnvelopes(folder.id);
+      await refreshAfterMessageAction();
+    } catch (error) {
+      patch({ lastError: String(error) });
+      await loadEnvelopes(folder.id);
+      await refreshAfterMessageAction();
+    }
+  }, { refill: false });
 }
 
 async function deleteTargetsPermanently(targets: Envelope[]) {
@@ -1669,6 +1864,12 @@ function composerSnapshot(session: ComposerSession): SavedComposerDraft {
     threading: {
       inReplyTo: session.threading.inReplyTo,
       references: [...session.threading.references],
+      ...(session.threading.answered?.length
+        ? { answered: session.threading.answered }
+        : {}),
+      ...(session.threading.forwarded?.length
+        ? { forwarded: session.threading.forwarded }
+        : {}),
     },
   };
 }
@@ -1826,6 +2027,7 @@ export function openComposer(
     activeComposerId: session.id,
     discardConfirmId: null,
   });
+  refreshCorrespondents();
 }
 
 export function activateComposer(id: string) {
@@ -1902,7 +2104,7 @@ function htmlEscape(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-export function openReplyComposer(mode: "reply" | "replyAll") {
+export async function openReplyComposer(mode: "reply" | "replyAll") {
   const message = app.value.message;
   if (!message) return;
   const accountEmails = new Set(app.value.accounts.map((account) => account.email.toLowerCase()));
@@ -1917,18 +2119,33 @@ export function openReplyComposer(mode: "reply" | "replyAll") {
   const subject = /^Re:/i.test(message.envelope.subject)
     ? message.envelope.subject
     : `Re: ${message.envelope.subject}`;
-  const quoted = htmlEscape(message.text ?? message.envelope.subject);
-  const author = htmlEscape((message.envelope.from[0]?.name ?? sender) || "the sender");
-  const when = formatMessageDate(message.envelope.date) || "an earlier date";
-  const attribution = htmlEscape(`On ${when}, ${author} wrote:`);
+  const origin: ComposerOriginMessage[] = envelopeSources(message.envelope).map((source) => ({
+    mailboxId: source.mailboxId,
+    serverUid: source.serverUid,
+    flags: [...message.envelope.flags],
+    keywords: [...message.envelope.keywords],
+  }));
+  const folderId = message.envelope.mailboxId;
+  const serverUid = message.envelope.serverUid;
+  const fetchAttachment = (index: number) => {
+    if (serverUid == null) return Promise.reject(new Error("message has no server copy"));
+    return api.getAttachment(folderId, serverUid, index);
+  };
+  const quote = await buildReplyQuote(message, fetchAttachment);
   openComposer({
     to: recipients.join(", "),
     subject,
-    html: `<p></p><p>${attribution}</p><blockquote><p>${quoted.replaceAll("\n", "<br>")}</p></blockquote>`,
+    html: quote.html,
   }, {
     inReplyTo: message.headers.messageId,
     references: [...message.headers.references, ...(message.headers.messageId ? [message.headers.messageId] : [])],
+    answered: origin,
   });
+  if (quote.skipped > 0) {
+    patch({
+      lastNotice: `${quote.skipped} inline part${quote.skipped === 1 ? "" : "s"} could not be quoted`,
+    });
+  }
 }
 
 /**
@@ -1950,7 +2167,13 @@ export async function forwardMessage(): Promise<void> {
   };
   try {
     const { html, attachments, skipped } = await buildForward(message, fetchAttachment);
-    openComposer({ subject, html }, undefined, attachments as ForwardAttachment[]);
+    const origin: ComposerOriginMessage[] = envelopeSources(message.envelope).map((source) => ({
+      mailboxId: source.mailboxId,
+      serverUid: source.serverUid,
+      flags: [...message.envelope.flags],
+      keywords: [...message.envelope.keywords],
+    }));
+    openComposer({ subject, html }, { forwarded: origin }, attachments as ForwardAttachment[]);
     if (skipped > 0) {
       patch({
         lastNotice: `${skipped} part${skipped === 1 ? "" : "s"} could not be included in the forward`,
@@ -1958,6 +2181,79 @@ export async function forwardMessage(): Promise<void> {
     }
   } catch (error) {
     patch({ lastError: `Could not forward: ${String(error)}` });
+  }
+}
+
+/** Attach the original message as `message/rfc822` (forward as attachment). */
+export async function forwardAsAttachment(envelope?: Envelope): Promise<void> {
+  const target = envelope ?? app.value.message?.envelope ?? app.value.selectedEnvelope;
+  if (!target) return;
+  const [source] = envelopeSources(target);
+  if (!source) {
+    patch({ lastError: "This message has no server copy to attach." });
+    return;
+  }
+  const subject = /^Fwd:/i.test(target.subject) ? target.subject : `Fwd: ${target.subject}`;
+  try {
+    const dataBase64 = await api.getMessageRaw(source.mailboxId, source.serverUid);
+    const origin: ComposerOriginMessage[] = envelopeSources(target).map((item) => ({
+      mailboxId: item.mailboxId,
+      serverUid: item.serverUid,
+      flags: [...target.flags],
+      keywords: [...target.keywords],
+    }));
+    const attachment: ComposerAttachment = {
+      name: forwardedEmlName(target.subject),
+      mime: "message/rfc822",
+      size: base64ByteLength(dataBase64),
+      dataBase64,
+    };
+    openComposer({ subject }, { forwarded: origin }, [attachment]);
+  } catch (error) {
+    patch({ lastError: `Could not attach the message: ${String(error)}` });
+  }
+}
+
+function forwardedEmlName(subject: string): string {
+  const cleaned = subject
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120)
+    .trim();
+  const base = cleaned || "message";
+  return /\.eml$/i.test(base) ? base : `${base}.eml`;
+}
+
+function base64ByteLength(value: string): number {
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((value.length * 3) / 4) - padding);
+}
+
+/** Open a server-stored draft as a composer tab, adopting it once. */
+export async function adoptServerDraft(envelope?: Envelope): Promise<void> {
+  const target = envelope ?? app.value.message?.envelope ?? app.value.selectedEnvelope;
+  if (!target) return;
+  const [source] = envelopeSources(target);
+  if (!source) {
+    patch({ lastError: "This draft has no server copy." });
+    return;
+  }
+  try {
+    const saved = await api.adoptServerDraft(source.mailboxId, source.serverUid);
+    if (app.value.composerSessions.some((session) => session.id === saved.id)) {
+      activateComposer(saved.id);
+      return;
+    }
+    const session = composerSessionFromSaved(saved.id, saved.draft);
+    patch({
+      composerSessions: [...app.value.composerSessions, session],
+      activeComposerId: session.id,
+      discardConfirmId: null,
+    });
+    refreshCorrespondents();
+  } catch (error) {
+    patch({ lastError: `Could not open the draft: ${String(error)}` });
   }
 }
 
@@ -2083,6 +2379,60 @@ function composerRecipients(
   return { to, cc, bcc };
 }
 
+/**
+ * Mark the replied or forwarded original once the send is queued.
+ *
+ * `\Answered` goes through the flag-delta store so flags another device
+ * changed after the composer opened are not stripped. `$Forwarded` has no
+ * keyword-delta path, so it uses the freshest cached envelope before
+ * replacing the keyword list. Both markers are advisory: a failure here never
+ * fails the send.
+ */
+async function markOrigin(threading: ComposerSession["threading"]): Promise<void> {
+  const answered = new Map<string, { serverUid: number; flags: Flag[] }[]>();
+  for (const source of threading.answered ?? []) {
+    const fresh = await freshestOrigin(source);
+    if (fresh.flags.includes("Answered")) continue;
+    const updates = answered.get(source.mailboxId) ?? [];
+    updates.push({
+      serverUid: source.serverUid,
+      flags: Array.from(new Set<Flag>([...fresh.flags, "Answered"])),
+    });
+    answered.set(source.mailboxId, updates);
+  }
+  const updates: Promise<void>[] = [...answered].map(([folderId, batch]) =>
+    api.storeFlagsBatch(folderId, "Answered", true, batch)
+  );
+  for (const source of threading.forwarded ?? []) {
+    const fresh = await freshestOrigin(source);
+    if (fresh.keywords.some((keyword) => keyword.toLowerCase() === "$forwarded")) continue;
+    updates.push(api.storeKeywordsBatch(source.mailboxId, [{
+      serverUid: source.serverUid,
+      flags: [...fresh.flags],
+      keywords: [...fresh.keywords, "$Forwarded"],
+    }]));
+  }
+  await Promise.all(updates);
+}
+
+/** Prefer the local store's envelope at send time over the open-time copy. */
+async function freshestOrigin(source: ComposerOriginMessage): Promise<ComposerOriginMessage> {
+  try {
+    const cached = await api.getCachedMessage(source.mailboxId, source.serverUid);
+    if (cached?.envelope) {
+      return {
+        mailboxId: source.mailboxId,
+        serverUid: source.serverUid,
+        flags: cached.envelope.flags,
+        keywords: cached.envelope.keywords,
+      };
+    }
+  } catch {
+    // Fall back to the snapshot captured when the composer opened.
+  }
+  return source;
+}
+
 /** Send the composer as it stands now (after the undo window, if any). */
 async function deliverComposer(id: string) {
   clearHeldSend(id);
@@ -2091,12 +2441,12 @@ async function deliverComposer(id: string) {
   const account = app.value.accounts.find((item) => item.id === session.accountId)
     ?? app.value.accounts[0];
   if (!account) {
-    patch({ lastError: "no account configured" });
+    patch({ lastError: "no account configured", activeComposerId: id });
     return;
   }
   const recipients = composerRecipients(session);
   if (typeof recipients === "string") {
-    patch({ lastError: recipients });
+    patch({ lastError: recipients, activeComposerId: id });
     return;
   }
   const { to, cc, bcc } = recipients;
@@ -2120,18 +2470,38 @@ async function deliverComposer(id: string) {
         dataBase64,
       })),
     });
+    // The message is durably queued; mark the original as answered or
+    // forwarded in the background, like the Sent copy, without delaying the
+    // composer close.
+    void markOrigin(session.threading).catch(() => {
+      patch({ lastNotice: "Message sent, but the original could not be marked" });
+    });
     // Delivery now runs in the background; close the composer immediately and
     // let SendFinished report the outcome.
     const index = app.value.composerSessions.findIndex((item) => item.id === id);
     // A sent composer closes without activating another draft tab; the user
     // sent this window and expects it gone, not replaced by the next draft.
     removeComposerSession(id, Math.max(index, 0), false);
-    patch({ lastError: null, lastNotice: "Sending message…" });
+    const sentAt = Math.floor(Date.now() / 1000);
+    patch({
+      lastError: null,
+      lastNotice: "Sending message…",
+      correspondents: mergeCorrespondentLists(
+        [...to, ...cc, ...bcc].map((addr) => ({
+          name: null,
+          addr,
+          messageCount: 1,
+          lastSeen: sentAt,
+          sentCount: 1,
+        })),
+        app.value.correspondents,
+      ),
+    });
     api.deleteComposerDraft(id).catch(() => {
       patch({ lastNotice: "Draft removed locally; server copy may remain" });
     });
   } catch (e) {
-    patch({ lastError: String(e) });
+    patch({ lastError: String(e), activeComposerId: id });
   } finally {
     if (app.value.sendingComposerId === id) patch({ sendingComposerId: null });
   }
@@ -2152,8 +2522,12 @@ export async function sendComposer(id: string) {
   }
   if (app.value.sendDelay > 0) {
     const delayMs = app.value.sendDelay * 1000;
+    // The composer leaves the screen immediately; the message is held behind
+    // an Undo control next to Compose until the countdown expires. Sending a
+    // draft never activates another one.
     patch({
       heldSends: { ...app.value.heldSends, [id]: Date.now() + delayMs },
+      activeComposerId: null,
       lastError: null,
     });
     pendingSendTimers.set(id, setTimeout(() => {
@@ -2161,6 +2535,9 @@ export async function sendComposer(id: string) {
     }, delayMs));
     return;
   }
+  // Close the composer on the click, not when SMTP finishes; the tab stays
+  // hidden while `sendingComposerId` is set and returns only if sending fails.
+  patch({ activeComposerId: null });
   await deliverComposer(id);
 }
 
@@ -2168,7 +2545,7 @@ export async function sendComposer(id: string) {
 export function undoSend(id: string) {
   if (app.value.heldSends[id] === undefined) return;
   clearHeldSend(id);
-  patch({ lastNotice: "Send undone" });
+  patch({ activeComposerId: id, lastNotice: "Send undone" });
 }
 
 export async function syncNow(accountId?: string) {

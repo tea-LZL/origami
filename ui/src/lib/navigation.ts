@@ -74,7 +74,7 @@ export const handleSidebarKeydown: KeyboardAction = (event, node) => {
 export function scrollMessageBody(node: HTMLElement, delta: number): boolean {
   const contentWindow = node.querySelector("iframe")?.contentWindow;
   if (contentWindow) {
-    contentWindow.scrollBy({ top: delta, left: 0 });
+    contentWindow.scrollBy({ top: delta, left: 0, behavior: "auto" });
     return true;
   }
   node.scrollTop = Math.max(0, node.scrollTop + delta);

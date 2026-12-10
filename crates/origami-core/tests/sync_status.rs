@@ -17,6 +17,7 @@ async fn failed_sync_emits_started_and_terminal_error() {
         default: true,
         imap: None,
         smtp: None,
+        sieve: None,
         signature: None,
     };
 

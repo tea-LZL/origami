@@ -11,6 +11,8 @@ export interface SanitizedMessageHtml {
 export interface MessageHtmlPolicy {
   allowRemoteImages?: boolean;
   allowedOrigins?: ReadonlySet<string>;
+  /** App background painted behind transparent email regions. */
+  canvasColor?: string;
 }
 
 const sanitizationOptions = {
@@ -52,7 +54,120 @@ let sanitizedCacheBytes = 0;
 
 function policyFingerprint(policy: MessageHtmlPolicy): string {
   const origins = [...(policy.allowedOrigins ?? [])].sort();
-  return `${policy.allowRemoteImages ? "remote" : "blocked"}|${origins.join("\u0000")}`;
+  return `${policy.allowRemoteImages ? "remote" : "blocked"}|${origins.join("\u0000")}|${safeCanvasColor(policy.canvasColor)}`;
+}
+
+/** Only a literal CSS color reaches the srcdoc; anything else falls back. */
+function safeCanvasColor(value: string | undefined): string {
+  const candidate = value?.trim() ?? "";
+  return /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|hsla?\([\d\s.,%deg]+\))$/i.test(candidate)
+    ? candidate
+    : "#ffffff";
+}
+
+/** Fallback text that stays readable on the resolved canvas. */
+function canvasTextColor(canvas: string): string {
+  const luminance = colorLuminance(canvas);
+  return luminance !== null && luminance > 0.5 ? "#141d33" : "#e8e3d8";
+}
+
+function colorLuminance(color: string): number | null {
+  const rgb = parseRgb(color);
+  if (!rgb) return null;
+  const [r, g, b] = rgb.map((channel) => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function parseRgb(color: string): [number, number, number] | null {
+  const value = color.trim();
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(value);
+  if (hex) {
+    let digits = hex[1];
+    if (digits.length === 3 || digits.length === 4) {
+      digits = [...digits].map((digit) => digit + digit).join("");
+    }
+    if (digits.length !== 6 && digits.length !== 8) return null;
+    return [
+      parseInt(digits.slice(0, 2), 16),
+      parseInt(digits.slice(2, 4), 16),
+      parseInt(digits.slice(4, 6), 16),
+    ];
+  }
+  const rgb = /^rgba?\(([^)]+)\)$/i.exec(value);
+  if (rgb) {
+    const parts = rgb[1].split(/[\s,/]+/).filter(Boolean).slice(0, 3);
+    const channels = parts.map((part) =>
+      part.endsWith("%") ? Math.round(Number.parseFloat(part) * 2.55) : Number.parseFloat(part)
+    );
+    if (channels.length === 3 && channels.every(Number.isFinite)) {
+      return [channels[0], channels[1], channels[2]];
+    }
+  }
+  const hsl = /^hsla?\(([^)]+)\)$/i.exec(value);
+  if (hsl) {
+    const [hue, saturation, lightness] = hsl[1]
+      .split(/[\s,/]+/)
+      .filter(Boolean)
+      .map(Number.parseFloat);
+    if ([hue, saturation, lightness].every(Number.isFinite)) {
+      return hslToRgb(hue, saturation / 100, lightness / 100);
+    }
+  }
+  return null;
+}
+
+function hslToRgb(hue: number, saturation: number, lightness: number): [number, number, number] {
+  const h = (((hue % 360) + 360) % 360) / 360;
+  const s = Math.min(Math.max(saturation, 0), 1);
+  const l = Math.min(Math.max(lightness, 0), 1);
+  if (s === 0) {
+    const channel = Math.round(l * 255);
+    return [channel, channel, channel];
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const channel = (t: number) => {
+    let value = t;
+    if (value < 0) value += 1;
+    if (value > 1) value -= 1;
+    if (value < 1 / 6) return p + (q - p) * 6 * value;
+    if (value < 1 / 2) return q;
+    if (value < 2 / 3) return p + (q - p) * (2 / 3 - value) * 6;
+    return p;
+  };
+  return [
+    Math.round(channel(h + 1 / 3) * 255),
+    Math.round(channel(h) * 255),
+    Math.round(channel(h - 1 / 3) * 255),
+  ];
+}
+
+/** Whether the message paints any of its own page/card background. */
+function hasAuthoredBackground(root: ParentNode): boolean {
+  if (root.querySelector("[bgcolor], [background]")) return true;
+  for (const node of root.querySelectorAll<HTMLElement>("[style]")) {
+    if (/(?:^|;)\s*background(?:-color|-image)?\s*:/i.test(node.getAttribute("style") ?? "")) {
+      return true;
+    }
+  }
+  for (const style of root.querySelectorAll("style")) {
+    if (/background(?:-color|-image)?\s*:/i.test(style.textContent ?? "")) return true;
+  }
+  return false;
+}
+
+/** Beacons are explicitly 1x1; CSS-sized content must keep its placeholder. */
+function isTrackingPixel(image: HTMLImageElement): boolean {
+  const width = image.getAttribute("width")?.trim().toLowerCase();
+  const height = image.getAttribute("height")?.trim().toLowerCase();
+  if (width === "1" && height === "1") return true;
+  const style = image.getAttribute("style")?.toLowerCase() ?? "";
+  const hasOnePixel = (property: "width" | "height") =>
+    new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*1px\\s*(?:;|$)`).test(style);
+  return hasOnePixel("width") && hasOnePixel("height");
 }
 
 function sanitizedCacheKey(
@@ -130,7 +245,12 @@ export function sanitizeMessageHtml(
     // empty, fully sandboxed document instead of touching a null node.
     return {
       html: "",
-      srcdoc: emailDocument("", new Set(["data:", "cid:"])),
+      srcdoc: emailDocument(
+        "",
+        new Set(["data:", "cid:"]),
+        safeCanvasColor(policy.canvasColor),
+        true,
+      ),
       blockedResources: 0,
       blockedHosts: [],
       blockedOrigins: [],
@@ -163,9 +283,15 @@ export function sanitizeMessageHtml(
     try {
       url = new URL(source, "https://origami.invalid");
     } catch {
-      image.removeAttribute("src");
-      image.alt ||= "Blocked image";
       blockedResources += 1;
+      // Only a provable 1x1 beacon is deleted; a dimension-less content image
+      // keeps a placeholder so the layout and the "blocked" affordance stay.
+      if (isTrackingPixel(image)) {
+        image.remove();
+      } else {
+        image.removeAttribute("src");
+        image.alt ||= "Blocked image";
+      }
       continue;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
@@ -179,6 +305,11 @@ export function sanitizeMessageHtml(
     blockedResources += 1;
     if (url.hostname) blockedHosts.add(url.hostname);
     blockedOrigins.add(origin);
+    if (isTrackingPixel(image)) {
+      // An empty broken-image box would paint a white strip.
+      image.remove();
+      continue;
+    }
     image.removeAttribute("src");
     image.alt ||= "Remote image blocked";
     image.classList.add("remote-image-blocked");
@@ -206,9 +337,10 @@ export function sanitizeMessageHtml(
   }
 
   const html = container.innerHTML;
+  const blend = !hasAuthoredBackground(container);
   const result: SanitizedMessageHtml = {
     html,
-    srcdoc: emailDocument(html, imageSources),
+    srcdoc: emailDocument(html, imageSources, safeCanvasColor(policy.canvasColor), blend),
     blockedResources,
     blockedHosts: [...blockedHosts].sort(),
     blockedOrigins: [...blockedOrigins].sort(),
@@ -217,7 +349,12 @@ export function sanitizeMessageHtml(
   return result;
 }
 
-function emailDocument(html: string, imageSources: ReadonlySet<string>): string {
+function emailDocument(
+  html: string,
+  imageSources: ReadonlySet<string>,
+  canvasColor: string,
+  blend: boolean,
+): string {
   const contentSecurityPolicy = [
     "default-src 'none'",
     "base-uri 'none'",
@@ -232,6 +369,18 @@ function emailDocument(html: string, imageSources: ReadonlySet<string>): string 
     "style-src 'unsafe-inline'",
   ].join("; ");
 
+  // Blending is only safe for mail with no authored page background: a
+  // canvas-derived fallback color would otherwise land on the message's own
+  // light card. Mail that paints a background keeps the opaque sheet.
+  const textColor = blend ? canvasTextColor(canvasColor) : "#141d33";
+  const defaults = blend
+    ? `color:${textColor} !important}`
+    : "color:#141d33 !important;background-color:#ffffff !important}";
+  const canvas = blend
+    ? `:root{background-color:${canvasColor} !important;color-scheme:light}`
+      + ":root body{background-color:transparent !important}"
+    : ":root{color-scheme:light}";
+
   return '<!doctype html><html><head><meta charset="utf-8">'
     + `<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(contentSecurityPolicy)}">`
     + "<style>html,body{margin:0;padding:0}</style>"
@@ -241,8 +390,8 @@ function emailDocument(html: string, imageSources: ReadonlySet<string>): string 
     + `</head><body>${html}`
     + '<style id="origami-email-defaults">'
     + "html,body{margin:0;padding:0;overflow-x:auto !important;"
-    + "color:#141d33 !important;"
-    + "background-color:#fff !important;color-scheme:light}"
+    + defaults
+    + canvas
     + "</style></body></html>";
 }
 

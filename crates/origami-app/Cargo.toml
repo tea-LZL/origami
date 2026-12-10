@@ -33,6 +33,7 @@ url = "2"
 urlencoding = "2"
 serde.workspace = true
 serde_json.workspace = true
+uuid = { version = "1", features = ["v7"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

@@ -7,10 +7,11 @@
     type Rule,
     type RuleAction,
     type RulePreview,
+    type SieveSyncReport,
   } from "./api";
   import Select from "./Select.svelte";
   import type { Mailbox } from "./types";
-  import { app } from "./stores.svelte";
+  import { app, refreshAfterRules } from "./stores.svelte";
 
   type ActionKind = RuleAction["kind"];
   type RuleEdit = {
@@ -48,6 +49,12 @@
   let previewError = $state("");
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
   let previewSeq = 0;
+  let running = $state(false);
+  let runNotice = $state("");
+  let sieveAccountId = $state("");
+  let syncing = $state(false);
+  let sieveNotice = $state("");
+  let sieveSkipped = $state<SieveSyncReport["skipped"]>([]);
 
   const draftValid = $derived(
     !!draft &&
@@ -73,6 +80,13 @@
     }),
   );
 
+  const sieveAccountOptions = $derived(
+    accounts.map((account) => ({
+      value: account.id,
+      label: `${account.name} · ${account.email}`,
+    })),
+  );
+
   onMount(load);
   onDestroy(() => {
     if (previewTimer) clearTimeout(previewTimer);
@@ -88,11 +102,56 @@
         api.listAccounts(),
         api.listKeywords(),
       ]);
+      if (!sieveAccountId || !accounts.some((account) => account.id === sieveAccountId)) {
+        sieveAccountId = accounts[0]?.id ?? "";
+      }
     } catch (cause) {
       error = String(cause);
     } finally {
       loading = false;
       consumeRuleSeed();
+    }
+  }
+
+  async function runNow() {
+    if (running) return;
+    running = true;
+    runNotice = "";
+    try {
+      const applied = await api.runRulesNow();
+      await refreshAfterRules();
+      runNotice = applied > 0
+        ? `Applied rules to ${applied} message${applied === 1 ? "" : "s"}.`
+        : "No existing messages matched the rules.";
+    } catch (cause) {
+      runNotice = String(cause);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function syncToServer() {
+    const accountId = sieveAccountId || accounts[0]?.id;
+    if (!accountId) {
+      sieveNotice = "Add an account before syncing to the server.";
+      return;
+    }
+    syncing = true;
+    sieveNotice = "";
+    sieveSkipped = [];
+    try {
+      const report = await api.syncSieve(accountId);
+      sieveNotice = report.uploaded
+        ? `Synced ${report.rulesSynced} of ${report.rulesTotal} rules to “${report.scriptName}” (active).`
+        : report.rulesTotal === 0
+          ? "No enabled rules; the server script was left unchanged."
+          : `No mappable rules (${report.skipped.length} skipped); the server script was left unchanged.`;
+      if (report.warnings) sieveNotice += ` ${report.warnings}`;
+      sieveSkipped = report.skipped;
+    } catch (cause) {
+      sieveNotice = String(cause);
+    } finally {
+      syncing = false;
     }
   }
 
@@ -379,13 +438,47 @@
       <h3 id="rules-title">Rules</h3>
       <p class="help">Filter new mail on arrival.</p>
     </div>
+    <div class="rules-actions">
+      <button
+        type="button"
+        class="ghost"
+        disabled={loading || running}
+        onclick={runNow}
+      >{running ? "Running…" : "Run on existing mail"}</button>
+      <button
+        type="button"
+        class="primary"
+        disabled={loading || rules.length >= MAX_RULES}
+        onclick={createRule}
+      >New rule</button>
+    </div>
+  </div>
+
+  {#if runNotice}<p class="help" role="status">{runNotice}</p>{/if}
+
+  <div class="sieve-actions">
+    {#if accounts.length > 1}
+      <Select
+        value={sieveAccountId}
+        options={sieveAccountOptions}
+        ariaLabel="Account for Sieve sync"
+        onValueChange={(value) => sieveAccountId = value}
+      />
+    {/if}
     <button
       type="button"
-      class="primary"
-      disabled={loading || rules.length >= MAX_RULES}
-      onclick={createRule}
-    >New rule</button>
+      class="ghost"
+      disabled={loading || syncing || accounts.length === 0}
+      onclick={syncToServer}
+    >{syncing ? "Syncing…" : "Sync to server"}</button>
+    <p class="help">Uploads the enabled rules as the “origami” Sieve script and activates it.</p>
   </div>
+  {#if sieveNotice}<p class="help" role="status">{sieveNotice}</p>{/if}
+  {#if sieveSkipped.length > 0}
+    <ul class="sieve-skipped">
+      {#each sieveSkipped as item}<li><strong>{item.rule}</strong>: {item.reason}</li>{/each}
+    </ul>
+  {/if}
 
   {#if loading}
     <p>Loading rules…</p>
@@ -597,6 +690,17 @@
   section { display: grid; gap: 12px; min-width: 0; }
   .rules-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
   .rules-head > div { min-width: 0; }
+  .rules-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .sieve-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sieve-actions .help { margin: 0; }
+  .sieve-skipped {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--fg-muted);
+    font-size: var(--fs-11);
+    display: grid;
+    gap: 2px;
+  }
   .rules-head .primary {
     flex-shrink: 0;
     white-space: nowrap;

@@ -93,7 +93,7 @@ describe("focusNavigationTarget", () => {
     handleMessageBodyKeydown(down, node);
 
     expect(down.defaultPrevented).toBe(true);
-    expect(scrollBy).toHaveBeenCalledWith({ top: 400, left: 0 });
+    expect(scrollBy).toHaveBeenCalledWith({ top: 400, left: 0, behavior: "auto" });
     expect(node.scrollTop).toBe(100);
   });
 
@@ -104,7 +104,7 @@ describe("focusNavigationTarget", () => {
       querySelector: (selector: string) => (selector === "iframe" ? frame : null),
     } as unknown as HTMLElement;
     expect(scrollMessageBody(withFrame, 240)).toBe(true);
-    expect(scrollBy).toHaveBeenCalledWith({ top: 240, left: 0 });
+    expect(scrollBy).toHaveBeenCalledWith({ top: 240, left: 0, behavior: "auto" });
 
     const node = document.createElement("div");
     node.scrollTop = 30;

@@ -119,7 +119,27 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 15;
+const SCHEMA_VERSION: u32 = 18;
+
+/// A composer draft's link to its server copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRemote {
+    pub account_id: String,
+    pub mailbox: String,
+    pub uid: u32,
+    /// UIDVALIDITY generation the UID belongs to; deleting a UID from another
+    /// generation can remove an unrelated message.
+    pub uid_validity: Option<u32>,
+}
+
+/// Outcome of reconciling server-linked composer drafts after a Drafts sync.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DraftReconcile {
+    /// Clean local rows deleted because their server draft vanished.
+    pub deleted: u32,
+    /// Rows with local edits detached from the dead remote (kept locally).
+    pub detached: u32,
+}
 
 /// Whether a previous process left committed WAL frames (unclean shutdown).
 fn wal_is_dirty(path: &Path) -> bool {
@@ -392,7 +412,9 @@ impl Store {
                 "CREATE TABLE IF NOT EXISTS drafts (
                     id         TEXT PRIMARY KEY,
                     draft_json TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    remote_hash TEXT,
+                    remote_uid_validity INTEGER
                 );",
             )?;
             conn.pragma_update(None, "user_version", 3)?;
@@ -597,6 +619,62 @@ impl Store {
                      ON rule_applications(applied_at);"#,
             )?;
             conn.pragma_update(None, "user_version", 15)?;
+        }
+        if version < 16 {
+            // Hash of the snapshot last uploaded for a linked server draft:
+            // reconciliation deletes clean orphans and detaches dirty ones.
+            let has_col: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('drafts') WHERE name = 'remote_hash'")?
+                .exists([])?;
+            if !has_col {
+                conn.execute("ALTER TABLE drafts ADD COLUMN remote_hash TEXT", [])?;
+            }
+            conn.pragma_update(None, "user_version", 16)?;
+        }
+        if version < 17 {
+            // UIDVALIDITY generation of a linked draft's remote UID. A UID is
+            // only safe to delete while this still matches the server's
+            // current generation; a renumbering makes the old UID ambiguous.
+            let has_col: bool = conn
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('drafts')
+                      WHERE name = 'remote_uid_validity'",
+                )?
+                .exists([])?;
+            if !has_col {
+                conn.execute(
+                    "ALTER TABLE drafts ADD COLUMN remote_uid_validity INTEGER",
+                    [],
+                )?;
+            }
+            conn.pragma_update(None, "user_version", 17)?;
+        }
+        if version < 18 {
+            // One composer row per server draft: two concurrent adoptions must
+            // not both link the same (account, mailbox, UID). Detach duplicate
+            // links first (keeping the oldest row) so existing databases can
+            // build the partial unique index.
+            conn.execute_batch(
+                "UPDATE drafts SET account_id = NULL, remote_mailbox = NULL,
+                     remote_uid = NULL, remote_hash = NULL,
+                     remote_uid_validity = NULL
+                  WHERE account_id IS NOT NULL
+                    AND remote_mailbox IS NOT NULL
+                    AND remote_uid IS NOT NULL
+                    AND rowid NOT IN (
+                        SELECT MIN(rowid) FROM drafts
+                         WHERE account_id IS NOT NULL
+                           AND remote_mailbox IS NOT NULL
+                           AND remote_uid IS NOT NULL
+                         GROUP BY account_id, remote_mailbox, remote_uid
+                    );
+                 CREATE UNIQUE INDEX IF NOT EXISTS drafts_remote_link
+                     ON drafts(account_id, remote_mailbox, remote_uid)
+                  WHERE account_id IS NOT NULL
+                    AND remote_mailbox IS NOT NULL
+                    AND remote_uid IS NOT NULL;",
+            )?;
+            conn.pragma_update(None, "user_version", 18)?;
         }
         Ok(())
     }
@@ -1196,6 +1274,29 @@ impl Store {
         Ok(())
     }
 
+    /// Flag sets of the messages in a folder that are not `\Seen`, oldest
+    /// server UID first. Feeds a folder-wide mark-read without paging.
+    pub fn unseen_flags(&self, folder_id: &str) -> Result<Vec<(u32, Vec<Flag>)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT server_uid, flags_json FROM messages
+              WHERE folder_id = ?1 AND flags_json NOT LIKE '%\"Seen\"%'
+              ORDER BY server_uid ASC",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |row| {
+            Ok((row.get::<_, i64>(0)? as u32, row.get::<_, String>(1)?))
+        })?;
+        let mut unseen = Vec::new();
+        for row in rows {
+            let (server_uid, flags_json) = row?;
+            unseen.push((
+                server_uid,
+                serde_json::from_str(&flags_json).unwrap_or_default(),
+            ));
+        }
+        Ok(unseen)
+    }
+
     /// Apply a same-folder keyword batch in one transaction: partial batches
     /// are never visible.
     pub fn update_keywords_batch(
@@ -1265,6 +1366,44 @@ impl Store {
         crate::crash_point("flags-outbox-before-commit");
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Apply flag changes for many messages and queue their outbox replays in
+    /// one transaction, so a folder-wide offline action cannot leave changed
+    /// messages without replay entries or emit one event per message.
+    pub fn update_flags_batch_with_outbox(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        mailbox: &str,
+        updates: &[(u32, Vec<Flag>)],
+    ) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        for (server_uid, flags) in updates {
+            let flags_json = serde_json::to_string(flags)
+                .map_err(|e| Error::Backend(format!("flags json: {e}")))?;
+            tx.execute(
+                "UPDATE messages SET flags_json = ?3
+                 WHERE folder_id = ?1 AND server_uid = ?2",
+                params![folder_id, *server_uid as i64, flags_json],
+            )?;
+            let op = OutboxOp::StoreFlags {
+                mailbox: mailbox.to_string(),
+                server_uid: *server_uid,
+                flags: flags.clone(),
+                keywords: None,
+            };
+            let op_json = serde_json::to_string(&op)
+                .map_err(|e| Error::Backend(format!("outbox op json: {e}")))?;
+            tx.execute(
+                "INSERT INTO outbox (account_id, op_json, created_at)
+                 VALUES (?1, ?2, unixepoch())",
+                params![account_id, op_json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Replace user-defined IMAP keywords for one message.
@@ -1350,6 +1489,24 @@ impl Store {
         let rows = stmt.query_map(params![folder_id], |row| row.get::<_, i64>(0))?;
         rows.map(|row| row.map(|uid| uid as u32).map_err(Into::into))
             .collect()
+    }
+
+    /// All cached messages in a folder as `(server_uid, id)` for a rule pass.
+    pub fn folder_message_ids(&self, folder_id: &str) -> Result<Vec<(u32, String)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT server_uid, id FROM messages
+             WHERE folder_id = ?1 ORDER BY server_uid ASC",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (uid, id) = row?;
+            out.push((uid as u32, id));
+        }
+        Ok(out)
     }
 
     /// Expand a logical special-use folder into its physical source folders.
@@ -2667,41 +2824,65 @@ impl Store {
         Ok(deleted as u32)
     }
 
-    /// Frequently seen senders and recipients for compose completion.
+    /// Frequently seen senders and recipients for compose completion, with
+    /// outgoing (Sent-To) contacts ranked first so the empty-field suggestion
+    /// list behaves like an address book rather than a newsletter index.
     pub fn list_correspondents(&self, limit: u32) -> Result<Vec<Correspondent>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT from_json, to_json FROM messages")?;
+        let mut stmt = conn.prepare(
+            "SELECT m.from_json, m.to_json, COALESCE(m.received_at, 0),
+                    CASE WHEN f.role = 'sent' THEN 1 ELSE 0 END
+               FROM messages m JOIN folders f ON f.id = m.folder_id",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
         })?;
-        let mut contacts: HashMap<String, (Option<String>, u32)> = HashMap::new();
+        let mut contacts: HashMap<String, (Option<String>, u32, i64, u32)> = HashMap::new();
         for row in rows {
-            let (from_json, to_json) = row?;
-            for json in [from_json, to_json] {
+            let (from_json, to_json, seen_at, sent_folder) = row?;
+            for (json, outgoing) in [(from_json, false), (to_json, true)] {
                 for address in serde_json::from_str::<Vec<Address>>(&json).unwrap_or_default() {
                     if address.addr.trim().is_empty() {
                         continue;
                     }
                     let key = address.addr.to_ascii_lowercase();
-                    let entry = contacts.entry(key).or_insert((address.name.clone(), 0));
+                    let entry =
+                        contacts
+                            .entry(key)
+                            .or_insert((address.name.clone(), 0, seen_at, 0));
                     if entry.0.is_none() && address.name.is_some() {
                         entry.0 = address.name;
                     }
                     entry.1 += 1;
+                    entry.2 = entry.2.max(seen_at);
+                    if outgoing && sent_folder {
+                        entry.3 += 1;
+                    }
                 }
             }
         }
         let mut contacts: Vec<_> = contacts
             .into_iter()
-            .map(|(addr, (name, message_count))| Correspondent {
-                name,
-                addr,
-                message_count,
-            })
+            .map(
+                |(addr, (name, message_count, last_seen, sent_count))| Correspondent {
+                    name,
+                    addr,
+                    message_count,
+                    last_seen,
+                    sent_count,
+                },
+            )
             .collect();
         contacts.sort_by(|a, b| {
-            b.message_count
-                .cmp(&a.message_count)
+            b.sent_count
+                .cmp(&a.sent_count)
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| b.message_count.cmp(&a.message_count))
                 .then_with(|| a.addr.cmp(&b.addr))
         });
         contacts.truncate(limit as usize);
@@ -2750,23 +2931,114 @@ impl Store {
         Ok(())
     }
 
-    pub fn draft_remote(&self, id: &str) -> Result<Option<(String, String, u32)>> {
+    pub fn draft_remote(&self, id: &str) -> Result<Option<DraftRemote>> {
         let conn = self.conn()?;
         Ok(conn
             .query_row(
-                "SELECT account_id, remote_mailbox, remote_uid FROM drafts
+                "SELECT account_id, remote_mailbox, remote_uid, remote_uid_validity
+                   FROM drafts
                   WHERE id = ?1 AND account_id IS NOT NULL
                     AND remote_mailbox IS NOT NULL AND remote_uid IS NOT NULL",
                 params![id],
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)? as u32,
-                    ))
+                    Ok(DraftRemote {
+                        account_id: row.get(0)?,
+                        mailbox: row.get(1)?,
+                        uid: row.get::<_, i64>(2)? as u32,
+                        uid_validity: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
+                    })
                 },
             )
             .optional()?)
+    }
+
+    /// The local composer row linked to a server draft, if any.
+    pub fn draft_by_remote(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<Option<(String, String)>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT id, draft_json FROM drafts
+                  WHERE account_id = ?1 AND remote_mailbox = ?2 AND remote_uid = ?3",
+                params![account_id, mailbox, uid as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Reconcile a composer row linked to one server UID that a Drafts sync
+    /// confirmed vanished. Called only for UIDs that were local and are now
+    /// absent from the server, so a concurrently uploaded draft that has not
+    /// been fetched yet is never mistaken for a deleted one.
+    ///
+    /// A clean row (snapshot equals the last uploaded hash) is deleted; a row
+    /// with local edits is detached from the dead remote and kept.
+    pub fn reconcile_vanished_draft(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<DraftReconcile> {
+        let conn = self.conn()?;
+        let row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, draft_json, remote_hash FROM drafts
+                  WHERE account_id = ?1 AND remote_mailbox = ?2 AND remote_uid = ?3",
+                params![account_id, mailbox, uid as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, json, remote_hash)) = row else {
+            return Ok(DraftReconcile::default());
+        };
+        let clean = remote_hash
+            .as_deref()
+            .is_some_and(|hash| crate::blob::hex_sha256(json.as_bytes()) == hash);
+        let mut result = DraftReconcile::default();
+        if clean {
+            conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
+            result.deleted = 1;
+        } else {
+            conn.execute(
+                "UPDATE drafts SET account_id = NULL, remote_mailbox = NULL,
+                    remote_uid = NULL, remote_hash = NULL,
+                    remote_uid_validity = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            result.detached = 1;
+        }
+        Ok(result)
+    }
+
+    /// Detach remote links whose UIDVALIDITY generation is no longer current.
+    /// Links whose stored generation equals `current_validity` remain valid,
+    /// so a draft uploaded just before (or between) syncs is not orphaned. A
+    /// missing server generation keeps the conservative detach-everything
+    /// behavior. Local drafts are always kept and re-uploaded.
+    pub fn detach_remote_drafts(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        current_validity: Option<u32>,
+    ) -> Result<u32> {
+        let updated = self.conn()?.execute(
+            "UPDATE drafts SET account_id = NULL, remote_mailbox = NULL,
+                 remote_uid = NULL, remote_hash = NULL,
+                 remote_uid_validity = NULL
+              WHERE account_id = ?1 AND remote_mailbox = ?2
+                AND (?3 IS NULL OR remote_uid_validity IS NULL
+                     OR remote_uid_validity != ?3)",
+            params![
+                account_id,
+                mailbox,
+                current_validity.map(|value| value as i64)
+            ],
+        )?;
+        Ok(updated as u32)
     }
 
     pub fn set_draft_remote(
@@ -2775,11 +3047,21 @@ impl Store {
         account_id: &str,
         mailbox: &str,
         uid: u32,
+        remote_hash: Option<&str>,
+        uid_validity: Option<u32>,
     ) -> Result<()> {
         self.conn()?.execute(
-            "UPDATE drafts SET account_id = ?2, remote_mailbox = ?3, remote_uid = ?4
+            "UPDATE drafts SET account_id = ?2, remote_mailbox = ?3,
+                 remote_uid = ?4, remote_hash = ?5, remote_uid_validity = ?6
               WHERE id = ?1",
-            params![id, account_id, mailbox, uid as i64],
+            params![
+                id,
+                account_id,
+                mailbox,
+                uid as i64,
+                remote_hash,
+                uid_validity.map(|value| value as i64)
+            ],
         )?;
         Ok(())
     }

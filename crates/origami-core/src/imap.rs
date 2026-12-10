@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use io_imap::client::{ImapClientStd, ImapMailboxWatchStream};
 use io_imap::rfc3501::append::ImapMessageAppendOptions;
+use io_imap::rfc3501::copy::ImapMessageCopyOptions;
 use io_imap::rfc3501::fetch::ImapMessageFetchOptions;
 use io_imap::rfc3501::search::ImapMessageSearchOptions;
 use io_imap::rfc3501::select::ImapMailboxSelectOptions;
-use io_imap::rfc3501::store::ImapMessageStoreOptions;
+use io_imap::rfc3501::store::{ImapMessageStoreOptions, ImapMessageStoreSilent};
 use io_imap::rfc6851::r#move::ImapMessageMoveOptions;
 use io_imap::types::body::{BodyStructure, SpecificFields};
 use io_imap::types::command::{FetchModifier, SelectParameter};
@@ -93,6 +94,18 @@ impl ImapBackend {
     /// must poll (ADR-0003 §3).
     pub fn supports_qresync(&self) -> bool {
         capabilities_support_qresync(&self.capabilities)
+    }
+
+    /// Whether the server advertised MOVE (RFC 6851) at connect time.
+    /// Without it, moves use the COPY → STORE → EXPUNGE fallback.
+    pub fn supports_move(&self) -> bool {
+        capabilities_support_move(&self.capabilities)
+    }
+
+    /// Whether the server advertised UIDPLUS (RFC 4315) at connect time.
+    /// `UID EXPUNGE` is only available on these servers.
+    pub fn supports_uidplus(&self) -> bool {
+        capabilities_support_uidplus(&self.capabilities)
     }
 
     /// SELECT a mailbox, requesting CONDSTORE data when supported.
@@ -365,23 +378,48 @@ impl ImapBackend {
             .iter()
             .filter_map(|uid| NonZeroU32::new(*uid))
             .collect();
+        let native_move = self.supports_move();
+        let supports_uidplus = self.supports_uidplus();
+        let uid_set = format_uid_set(&uids);
         self.run(move |client| {
             select_blocking(client, &source)?;
             let set = SequenceSet::try_from(uids)
                 .map_err(|_| Error::Backend("invalid UID set".into()))?;
-            client
-                .r#move(
-                    set,
-                    parse_mailbox(&destination)?,
-                    ImapMessageMoveOptions { uid: true },
-                )
-                .map_err(backend_err)?;
+            if native_move {
+                client
+                    .r#move(
+                        set,
+                        parse_mailbox(&destination)?,
+                        ImapMessageMoveOptions { uid: true },
+                    )
+                    .map_err(backend_err)?;
+            } else {
+                // RFC 6851 §3.1 fallback for servers without MOVE. If the
+                // STORE fails after COPY, the retry copies again; a duplicate
+                // destination copy is preferable to losing the message.
+                client
+                    .copy(
+                        set.clone(),
+                        parse_mailbox(&destination)?,
+                        ImapMessageCopyOptions { uid: true },
+                    )
+                    .map_err(backend_err)?;
+                client
+                    .store(
+                        set,
+                        StoreType::Add,
+                        vec![ImapFlag::Deleted],
+                        ImapMessageStoreOptions { uid: true },
+                    )
+                    .map_err(backend_err)?;
+                expunge_uids(client, &uid_set, supports_uidplus)?;
+            }
             Ok(())
         })
         .await
     }
 
-    /// Mark a UID batch deleted and expunge once.
+    /// Mark a UID batch deleted and expunge it (UID EXPUNGE when UIDPLUS).
     pub async fn delete_messages(&self, mailbox: &str, server_uids: &[u32]) -> Result<()> {
         if server_uids.is_empty() {
             return Ok(());
@@ -391,6 +429,8 @@ impl ImapBackend {
             .iter()
             .filter_map(|uid| NonZeroU32::new(*uid))
             .collect();
+        let uid_set = format_uid_set(&uids);
+        let supports_uidplus = self.supports_uidplus();
         self.run(move |client| {
             select_blocking(client, &mailbox)?;
             let set = SequenceSet::try_from(uids)
@@ -403,7 +443,33 @@ impl ImapBackend {
                     ImapMessageStoreOptions { uid: true },
                 )
                 .map_err(backend_err)?;
-            client.expunge().map_err(backend_err)?;
+            expunge_uids(client, &uid_set, supports_uidplus)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Expunge every message in a mailbox (Empty Trash). `UID EXPUNGE 1:*`
+    /// targets the whole mailbox on UIDPLUS servers; otherwise the command is
+    /// the mailbox-wide EXPUNGE.
+    pub async fn empty_mailbox(&self, mailbox: &str) -> Result<()> {
+        let mailbox = mailbox.to_string();
+        let supports_uidplus = self.supports_uidplus();
+        self.run(move |client| {
+            select_blocking(client, &mailbox)?;
+            let set = SequenceSet::try_from("1:*")
+                .map_err(|_| Error::Backend("invalid UID set".into()))?;
+            // Silent: a 1:* echo would parse one FETCH per message while
+            // holding the session mutex, stalling sync on a large Trash.
+            client
+                .run(ImapMessageStoreSilent::new(
+                    set,
+                    StoreType::Add,
+                    vec![ImapFlag::Deleted],
+                    ImapMessageStoreOptions { uid: true },
+                ))
+                .map_err(backend_err)?;
+            expunge_uids(client, "1:*", supports_uidplus)?;
             Ok(())
         })
         .await
@@ -572,6 +638,37 @@ impl ImapBackend {
                     )
                     .map_err(backend_err)?;
             }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Add or remove one flag on every message in a mailbox with a single
+    /// `STORE 1:*`. Used by folder-wide actions so messages not yet cached
+    /// locally are marked too, without shipping thousands of UIDs.
+    pub async fn store_flag_all(&self, mailbox: &str, flag: Flag, enabled: bool) -> Result<()> {
+        let mailbox = mailbox.to_string();
+        self.run(move |client| {
+            select_blocking(client, &mailbox)?;
+            let set: SequenceSet = "1:*"
+                .try_into()
+                .map_err(|_| Error::Backend("invalid sequence set".into()))?;
+            let store_type = if enabled {
+                StoreType::Add
+            } else {
+                StoreType::Remove
+            };
+            // The silent coroutine avoids one FETCH echo per message; on a
+            // large mailbox the echoed map would hold the session mutex for
+            // the whole parse and stall sync.
+            client
+                .run(ImapMessageStoreSilent::new(
+                    set,
+                    store_type,
+                    imap_flags_from_mask(flag_mask(&[flag])),
+                    ImapMessageStoreOptions { uid: false },
+                ))
+                .map_err(backend_err)?;
             Ok(())
         })
         .await
@@ -876,7 +973,7 @@ impl MailBackend for ImapBackend {
                 mailboxes.push(Mailbox {
                     id: uuid::Uuid::now_v7().to_string(),
                     account_id: account_id.to_string(),
-                    role: role_from_name(&name),
+                    role: resolve_role(&attrs, &name),
                     name,
                     // LIST does not carry subscription state; the store's
                     // local choice wins on merge.
@@ -1002,6 +1099,80 @@ fn capabilities_support_qresync(capabilities: &[Capability<'static>]) -> bool {
     capabilities
         .iter()
         .any(|c| matches!(c, Capability::QResync))
+}
+
+/// MOVE gate (RFC 6851). Servers without it need the COPY/STORE/EXPUNGE
+/// fallback instead of `UID MOVE`.
+fn capabilities_support_move(capabilities: &[Capability<'static>]) -> bool {
+    capabilities.iter().any(|c| matches!(c, Capability::Move))
+}
+
+/// UIDPLUS gate (RFC 4315) for targeted `UID EXPUNGE`.
+fn capabilities_support_uidplus(capabilities: &[Capability<'static>]) -> bool {
+    capabilities
+        .iter()
+        .any(|c| matches!(c, Capability::UidPlus))
+}
+
+/// Expunge exactly `uid_set` on UIDPLUS servers; otherwise fall back to the
+/// mailbox-wide EXPUNGE. `raw()` returns a tagged NO/BAD as payload, so the
+/// completion status is checked explicitly.
+fn expunge_uids(client: &mut ImapClientStd, uid_set: &str, supports_uidplus: bool) -> Result<()> {
+    if !supports_uidplus {
+        return client.expunge().map(|_| ()).map_err(backend_err);
+    }
+    let response = client
+        .raw(format!("UID EXPUNGE {uid_set}"))
+        .map_err(backend_err)?;
+    if !raw_response_ok(&response) {
+        return Err(Error::Backend(format!(
+            "UID EXPUNGE {uid_set} failed: {}",
+            response.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn raw_response_ok(response: &str) -> bool {
+    // Untagged responses may arrive after the tagged completion (a proxy or a
+    // shared mailbox can coalesce `* n EXISTS`); find the tagged status line
+    // instead of assuming it is last.
+    response
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let mut tokens = line.split_whitespace();
+            let tag = tokens.next()?;
+            if tag.starts_with('*') || tag.starts_with('+') {
+                return None;
+            }
+            Some(tokens.next()?.eq_ignore_ascii_case("OK"))
+        })
+        .unwrap_or(false)
+}
+
+/// Compress UIDs into an IMAP sequence set (`1:3,5:6`).
+fn format_uid_set(uids: &[NonZeroU32]) -> String {
+    let mut sorted: Vec<u32> = uids.iter().map(|uid| uid.get()).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < sorted.len() {
+        let start = sorted[index];
+        let mut end = start;
+        while index + 1 < sorted.len() && sorted[index + 1] == end.saturating_add(1) {
+            index += 1;
+            end = sorted[index];
+        }
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}:{end}")
+        });
+        index += 1;
+    }
+    parts.join(",")
 }
 
 // ------------------------------------------------------------------
@@ -1659,6 +1830,29 @@ fn role_from_name(name: &str) -> MailboxRole {
     }
 }
 
+/// RFC 6154 special-use attributes win over folder-name heuristics; names
+/// remain the fallback for servers that do not advertise SPECIAL-USE.
+fn resolve_role(attributes: &[FlagNameAttribute<'_>], name: &str) -> MailboxRole {
+    role_from_attributes(attributes).unwrap_or_else(|| role_from_name(name))
+}
+
+fn role_from_attributes(attributes: &[FlagNameAttribute<'_>]) -> Option<MailboxRole> {
+    attributes.iter().find_map(|attribute| {
+        match attribute.to_string().to_ascii_lowercase().as_str() {
+            "\\sent" => Some(MailboxRole::Sent),
+            "\\drafts" => Some(MailboxRole::Drafts),
+            "\\trash" => Some(MailboxRole::Trash),
+            "\\junk" => Some(MailboxRole::Junk),
+            "\\archive" => Some(MailboxRole::Archive),
+            // \All is the virtual all-mail mailbox (Gmail); the app's
+            // Archive role is its closest equivalent.
+            "\\all" => Some(MailboxRole::Archive),
+            "\\inbox" => Some(MailboxRole::Inbox),
+            _ => None,
+        }
+    })
+}
+
 /// Decode RFC 2047 encoded words (=?UTF-8?B?...?=), recovering from
 /// malformed input rather than failing (himalaya does the same).
 fn decode_mime_words(bytes: &[u8]) -> String {
@@ -1684,6 +1878,14 @@ mod tests {
     }
 
     #[test]
+    fn raw_response_ok_finds_the_tagged_status_line() {
+        assert!(raw_response_ok("A1 OK done"));
+        assert!(raw_response_ok("A1 OK done\r\n* 3 EXISTS\r\n* 4 EXPUNGE"));
+        assert!(!raw_response_ok("A1 NO nope\r\n* 3 EXISTS"));
+        assert!(!raw_response_ok("* 3 EXISTS"));
+    }
+
+    #[test]
     fn mailbox_name_preserves_upstream_decoded_unicode() {
         let original = "旅行 & プロジェクト";
         let mailbox: ImapMailbox<'static> = original.to_string().try_into().unwrap();
@@ -1696,6 +1898,74 @@ mod tests {
         assert_eq!(role_from_name("[gmail]/TRASH"), MailboxRole::Trash);
         assert_eq!(role_from_name("[Google Mail]/Bin"), MailboxRole::Trash);
         assert_eq!(role_from_name("Bin"), MailboxRole::Trash);
+    }
+
+    #[test]
+    fn move_capability_gates_native_move() {
+        assert!(!capabilities_support_move(&[]));
+        assert!(!capabilities_support_move(&[Capability::UidPlus]));
+        assert!(capabilities_support_move(&[Capability::Move]));
+        assert!(capabilities_support_move(&[
+            Capability::Idle,
+            Capability::Move,
+        ]));
+    }
+
+    #[test]
+    fn uidplus_capability_gates_targeted_expunge() {
+        assert!(!capabilities_support_uidplus(&[]));
+        assert!(!capabilities_support_uidplus(&[Capability::Move]));
+        assert!(capabilities_support_uidplus(&[Capability::UidPlus]));
+    }
+
+    #[test]
+    fn uid_sets_compress_runs_and_dedupe() {
+        let uids: Vec<NonZeroU32> = [5u32, 3, 1, 2, 6, 6]
+            .into_iter()
+            .map(|uid| NonZeroU32::new(uid).unwrap())
+            .collect();
+        assert_eq!(format_uid_set(&uids), "1:3,5:6");
+        assert_eq!(format_uid_set(&[]), "");
+    }
+
+    #[test]
+    fn raw_completion_status_is_read_from_the_tagged_line() {
+        assert!(raw_response_ok("A1 OK UID EXPUNGE completed\r\n"));
+        assert!(raw_response_ok("* 3 EXPUNGE\r\nA1 OK done\r\n"));
+        assert!(!raw_response_ok("A1 NO permission denied\r\n"));
+        assert!(!raw_response_ok("A1 BAD syntax\r\n"));
+    }
+
+    #[test]
+    fn special_use_attributes_win_over_folder_names() {
+        let attribute =
+            |name: &str| FlagNameAttribute::from(Atom::try_from(name.to_string()).expect("atom"));
+        assert_eq!(
+            resolve_role(&[attribute("Sent")], "Gesendet"),
+            MailboxRole::Sent
+        );
+        assert_eq!(
+            resolve_role(&[attribute("Drafts")], "Entwürfe"),
+            MailboxRole::Drafts
+        );
+        assert_eq!(
+            resolve_role(&[attribute("Trash")], "Papierkorb"),
+            MailboxRole::Trash
+        );
+        assert_eq!(
+            resolve_role(&[attribute("Junk")], "Spamverdacht"),
+            MailboxRole::Junk
+        );
+        assert_eq!(
+            resolve_role(&[attribute("All")], "Alle Nachrichten"),
+            MailboxRole::Archive
+        );
+        // No special-use attribute: name heuristics still apply.
+        assert_eq!(resolve_role(&[], "Sent"), MailboxRole::Sent);
+        assert_eq!(
+            resolve_role(&[FlagNameAttribute::Noselect], "INBOX"),
+            MailboxRole::Inbox
+        );
     }
 
     #[test]

@@ -42,6 +42,13 @@ function loadedMessageMatches(): boolean {
   return app.value.selectedEnvelope?.id === message.envelope.id;
 }
 
+function loadedMessageIsDraft(): boolean {
+  const envelope = app.value.message?.envelope;
+  if (!envelope) return false;
+  if (envelope.flags.includes("Draft")) return true;
+  return app.value.folders.find((folder) => folder.id === app.value.selectedFolderId)?.role === "Drafts";
+}
+
 function paletteHostAllowed(): boolean {
   return app.value.activeComposerId === null
     && !app.value.preferencesOpen
@@ -124,6 +131,15 @@ export const catalog: Command[] = [
     run: () => void stores.moveSelectedToRole("Trash"),
   },
   {
+    id: "empty-trash",
+    title: "Empty Trash",
+    group: "Triage",
+    keys: [],
+    palette: true,
+    when: () => selectedFolder()?.role === "Trash" && !searching(),
+    run: () => stores.emptyTrash(),
+  },
+  {
     id: "archive",
     title: "Archive",
     group: "Triage",
@@ -140,6 +156,15 @@ export const catalog: Command[] = [
     palette: true,
     when: () => hasSelection(),
     run: () => void stores.moveSelectedToRole("Junk"),
+  },
+  {
+    id: "not-junk",
+    title: "Not junk",
+    group: "Triage",
+    keys: [{ key: "j", shift: true }],
+    palette: true,
+    when: () => hasSelection() && selectedFolder()?.role === "Junk",
+    run: () => void stores.moveSelectedToRole("Inbox"),
   },
   {
     id: "star",
@@ -209,6 +234,24 @@ export const catalog: Command[] = [
     run: () => void stores.forwardMessage(),
   },
   {
+    id: "forward-attachment",
+    title: "Forward as attachment",
+    group: "Compose",
+    keys: [{ key: "f", shift: true }],
+    palette: true,
+    when: () => loadedMessageMatches(),
+    run: () => void stores.forwardAsAttachment(),
+  },
+  {
+    id: "edit-draft",
+    title: "Edit draft",
+    group: "Compose",
+    keys: [],
+    palette: true,
+    when: () => loadedMessageMatches() && loadedMessageIsDraft(),
+    run: () => void stores.adoptServerDraft(),
+  },
+  {
     id: "compose",
     title: "Compose new message",
     group: "Compose",
@@ -225,6 +268,15 @@ export const catalog: Command[] = [
     palette: true,
     when: () => true,
     run: () => void stores.selectUnifiedInbox(),
+  },
+  {
+    id: "toggle-sidebar",
+    title: "Toggle sidebar",
+    group: "Folders",
+    keys: [{ key: "b", ctrlOrMeta: true }],
+    palette: true,
+    when: () => true,
+    run: () => stores.toggleSidebar(),
   },
   {
     id: "open-palette",
@@ -259,7 +311,7 @@ export function dispatchCommand(event: KeyboardEvent): boolean {
     if (!command.when()) continue;
     event.preventDefault();
     void command.run();
-    if (["archive", "trash", "delete-permanent", "junk"].includes(command.id)) {
+    if (["archive", "trash", "delete-permanent", "junk", "not-junk"].includes(command.id)) {
       focusAfterTriage(event);
     }
     return true;

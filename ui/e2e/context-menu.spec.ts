@@ -11,7 +11,8 @@ test("right click opens quick actions and marks mail read", async ({ page }) => 
   await page.getByRole("option").first().click({ button: "right" });
   const menu = page.getByRole("menu", { name: "Message actions" });
   await expect(menu).toBeVisible();
-  await expect(menu.getByRole("menuitem")).toHaveCount(5);
+  await expect(menu.getByRole("menuitem")).toHaveCount(6);
+  await expect(menu.getByRole("menuitem", { name: "Forward as attachment…" })).toBeVisible();
 
   await menu.getByRole("menuitem", { name: "Mark as read" }).click();
   await expect(menu).toBeHidden();

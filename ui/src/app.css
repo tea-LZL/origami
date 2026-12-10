@@ -92,7 +92,7 @@
   --glass-blur: blur(22px) saturate(160%);
   --glass-shadow: 0 26px 64px rgba(0, 0, 0, 0.3);
   --titlebar-height: 40px;
-  --transition-fast: 120ms ease;
+  --transition-fast: 80ms ease;
   --transition-med: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
   --focus-ring: #164f9e;
 
@@ -475,7 +475,6 @@ textarea,
 html {
   scrollbar-color: var(--border-strong) transparent;
   scrollbar-width: thin;
-  scroll-behavior: smooth;
 }
 
 .sr-only {

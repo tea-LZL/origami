@@ -29,6 +29,11 @@ uuid = { version = "1", features = ["v7", "serde"] }
 # Protocol layer: pimalaya io-* crates, git-pinned (see docs/adr/0002-backend-trait.md).
 io-imap = { git = "https://github.com/pimalaya/io-imap", rev = "f57418aebc1491cdc0aed4135d5627f3349370db", default-features = false, features = ["client", "rustls-ring", "scram"] }
 io-smtp = { version = "0.2", default-features = false, features = ["client", "rustls-ring", "scram"] }
+io-managesieve = { version = "0.6", default-features = false, features = ["client", "std", "rustls-ring"] }
+io-sasl = { version = "0.3", default-features = false, features = ["client"] }
+# io-managesieve 0.6 uses pimalaya-stream 0.4 while io-imap/io-smtp stay on
+# 0.1; the alias keeps both without bumping the pinned stack.
+pimalaya-stream-04 = { package = "pimalaya-stream", version = "0.4", default-features = false, features = ["std", "rustls-ring"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 pimalaya-stream = { version = "0.1", default-features = false, features = ["std", "rustls-ring"] }
 
