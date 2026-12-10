@@ -2,7 +2,7 @@
 title: Log
 type: log
 status: current
-updated: 2026-12-08
+updated: 2026-12-11
 ---
 
 # Log
@@ -1176,3 +1176,11 @@ Content-Disposition (up to 5 MB). The held-send dock hides while composing and
 announces the hold once, Empty Trash no longer refills pages during the undo
 window and refreshes counts on failure, and failed mark-folder-read rolls back
 search/unified views.
+
+## [2026-12-11] release | Prepare v0.10.0
+
+Feature and schema minor bump: schema v15 -> v18 (draft remote hash, draft
+UIDVALIDITY generation, unique remote links). Migration tested on a consistent
+copy of the live 2.4 GB profile: 39,079 messages and 39,079 FTS rows preserved,
+`quick_check` ok, first open migrated in 12.4 s and wrote
+`db.sqlite3.bak-v15`; second run 0.06 s. Version surfaces are 0.10.0.
