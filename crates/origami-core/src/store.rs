@@ -722,6 +722,78 @@ impl Store {
         Ok(id)
     }
 
+    /// Delete every row an account owns, in one transaction.
+    ///
+    /// The `accounts` delete cascades through folders, messages,
+    /// `message_cache`, and `sync_state`. FTS rows must be removed first
+    /// because the index is maintained by hand, and `outbox`/`drafts` have no
+    /// foreign key. Drafts are detached from the removed account instead of
+    /// deleted so unsent composer text survives.
+    ///
+    /// Returns the account's distinct blob hashes so the caller can delete the
+    /// bodies that no remaining message references. `account_id` is `None`
+    /// when the account never synced; drafts are still detached.
+    pub fn delete_account_data(
+        &self,
+        config_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let hashes = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT m.blob_hash
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                  WHERE f.account_id = ?1 AND m.blob_hash IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        // FTS5 rows reference message rowids directly; foreign-key cascades
+        // cannot reach them.
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid IN
+               (SELECT m.rowid FROM messages m
+                  JOIN folders f ON f.id = m.folder_id
+                 WHERE f.account_id = ?1)",
+            params![account_id],
+        )?;
+        // The outbox keys on the app-owned UUID and has no foreign key.
+        tx.execute(
+            "DELETE FROM outbox WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        // Composer drafts key on the config id and have no foreign key. Keep
+        // the text but drop the dead server link.
+        tx.execute(
+            "UPDATE drafts SET account_id = NULL, remote_mailbox = NULL,
+                 remote_uid = NULL, remote_hash = NULL, remote_uid_validity = NULL
+              WHERE account_id = ?1",
+            params![config_id],
+        )?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.commit()?;
+        Ok(hashes)
+    }
+
+    /// Whether any retained message still points at a blob body.
+    pub fn blob_referenced(&self, hash: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE blob_hash = ?1)",
+            params![hash],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Run the store's integrity invariants (no orphan rows, no missing index
+    /// entries). Used by tests and diagnostics.
+    pub fn assert_invariants(&self) -> Result<()> {
+        let conn = self.conn()?;
+        assert_store_invariants(&conn)
+    }
+
     /// Upsert a folder by (account, name); returns the app-owned UUID.
     pub fn upsert_folder(&self, account_id: &str, name: &str, role: MailboxRole) -> Result<String> {
         let conn = self.conn()?;

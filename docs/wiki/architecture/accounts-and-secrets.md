@@ -2,13 +2,17 @@
 title: Accounts and secrets
 type: architecture
 status: current
-updated: 2026-10-03
+updated: 2026-12-11
 sources:
   - crates/origami-core/src/config.rs
   - crates/origami-core/src/oauth.rs
   - crates/origami-core/src/provider_hints.rs
+  - crates/origami-core/src/sync.rs
+  - crates/origami-core/src/store.rs
+  - crates/origami-core/src/blob.rs
   - crates/origami-app/src/oauth_flow.rs
   - crates/origami-app/src/commands.rs
+  - crates/origami-app/src/state.rs
   - crates/origami-core/Cargo.toml
   - ui/src/lib/AddAccount.svelte
   - docs/IMPROVEMENT_PLAN.md
@@ -69,6 +73,33 @@ though `oauth.google_client_id` remains in config. See [[known-drift]].
 
 Password auth (PLAIN/LOGIN/SCRAM) is equally supported; SASL uses XOAUTH2/OAUTHBEARER via
 `io-imap` ([[backend-seam]]).
+
+## Removing an account
+
+`remove_account` (`crates/origami-app/src/commands.rs`) resolves the account's local UUID,
+cancels and joins its sync and OAuth-refresh tasks (`stop_account_sync_and_wait` in
+`crates/origami-app/src/state.rs`), deletes the keyring secrets and config entry, then purges
+the local store through `SyncEngine::purge_account`
+(`crates/origami-core/src/sync.rs`):
+
+- `Store::delete_account_data` (`crates/origami-core/src/store.rs`) deletes the `accounts`
+  row in one transaction; the existing foreign keys cascade folders, envelopes,
+  `message_cache`, and `sync_state`. FTS rows are deleted first because the index is
+  maintained by hand, and `outbox` rows (keyed by the app-owned UUID) and draft links
+  (keyed by the config id) have no foreign key.
+- Cached RFC 822 bodies are removed only when no surviving message references their content
+  hash (`Store::blob_referenced` plus `BlobStore::remove`), so a body shared with another
+  account survives.
+- Composer drafts are detached from the dead server copy and kept locally; removing an
+  account does not destroy unsent text.
+- The engine records a removal tombstone before purging; background sync, poll, prefetch,
+  and outbox-replay entry points are no-ops for that config id until `revive_account` runs
+  on a (re)start, so a queued task cannot re-create the account.
+- The purge runs after the config entry is saved, so a purge failure is logged instead of
+  reporting a removal that already happened as failed.
+
+Without this purge, Unified Inbox, global search, folder counts, and the tray unread badge
+kept serving the removed account's rows (issue #15).
 
 ## Invariants
 

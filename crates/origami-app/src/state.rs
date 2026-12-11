@@ -20,9 +20,40 @@ use tokio_util::sync::CancellationToken;
 /// Delay between account sync loops at startup so three TLS+AUTH+full-folder
 /// passes do not collide with the first paint. The first account starts at once.
 const SYNC_START_STAGGER: Duration = Duration::from_secs(2);
+/// How long an account removal waits for its background workers to stop before
+/// abandoning the wait; the tasks are aborted first, so this only bounds a
+/// task that is stuck in a blocking call.
+const STOP_WAIT_BOUND: Duration = Duration::from_secs(5);
 
 fn stagger_delay(index: usize) -> Duration {
     SYNC_START_STAGGER.saturating_mul(index as u32)
+}
+
+/// Handles for one account's background workers: the sync loop and, for OAuth
+/// accounts, the periodic token refresher.
+struct AccountTasks {
+    cancel: CancellationToken,
+    handles: Vec<tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl AccountTasks {
+    /// Cancel and abort both workers. Synchronous so the tray-quit path can
+    /// use it.
+    fn stop(&self) {
+        self.cancel.cancel();
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+
+    /// Cancel, abort, and await the workers so the caller knows no task can
+    /// write to the store after this returns.
+    async fn stop_and_wait(self) {
+        self.stop();
+        for handle in self.handles {
+            let _ = tokio::time::timeout(STOP_WAIT_BOUND, handle).await;
+        }
+    }
 }
 
 pub struct AppState {
@@ -30,7 +61,7 @@ pub struct AppState {
     pub store: Store,
     pub display_lru: Mutex<crate::display_lru::DisplayLru>,
     config: Arc<RwLock<Config>>,
-    cancel_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    account_tasks: Arc<Mutex<HashMap<String, AccountTasks>>>,
     pub(crate) account_errors: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) syncing_accounts: Arc<Mutex<HashSet<String>>>,
     pub(crate) display_fetch_gates: DisplayFetchGates,
@@ -201,7 +232,7 @@ impl AppState {
             store,
             display_lru: Mutex::new(crate::display_lru::DisplayLru::new(32 * 1024 * 1024, 300)),
             config: Arc::new(RwLock::new(config)),
-            cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            account_tasks: Arc::new(Mutex::new(HashMap::new())),
             account_errors: Arc::new(Mutex::new(HashMap::new())),
             syncing_accounts: Arc::new(Mutex::new(HashSet::new())),
             display_fetch_gates: DisplayFetchGates::default(),
@@ -253,6 +284,9 @@ impl AppState {
         account: AccountConfig,
         delay: Duration,
     ) {
+        // A config id that was previously removed may be re-added; allow
+        // background work to create its rows again.
+        self.engine.revive_account(&account_id);
         let token = CancellationToken::new();
         let engine = self.engine.clone();
         let token_clone = token.clone();
@@ -276,7 +310,7 @@ impl AppState {
             .unwrap()
             .insert(account_id.clone());
 
-        tauri::async_runtime::spawn(async move {
+        let mut handles = vec![tauri::async_runtime::spawn(async move {
             if !delay.is_zero() {
                 tokio::select! {
                     _ = initial_cancel.cancelled() => return,
@@ -308,14 +342,14 @@ impl AppState {
             // The "syncing" marker is event-driven (AccountSyncStarted /
             // Error / AccountSynced) plus stop paths; removing it here would
             // race a restarted loop's fresh marker.
-        });
+        })];
 
         if let Some(oauth) = oauth {
             let refresh_account_id = account_id.clone();
             let refresh_account = account.clone();
             let refresh_cancel = token.clone();
             let account_errors = self.account_errors.clone();
-            tauri::async_runtime::spawn(async move {
+            handles.push(tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = refresh_cancel.cancelled() => return,
@@ -338,16 +372,35 @@ impl AppState {
                         account_errors.lock().unwrap().remove(&refresh_account_id);
                     }
                 }
-            });
+            }));
         }
 
-        self.cancel_tokens.lock().unwrap().insert(account_id, token);
+        self.account_tasks.lock().unwrap().insert(
+            account_id,
+            AccountTasks {
+                cancel: token,
+                handles,
+            },
+        );
     }
 
-    /// Stop the sync loop for an account gracefully.
+    /// Stop the account's background workers. Cancels and aborts; a caller
+    /// that must delete the account's data should use
+    /// [`Self::stop_account_sync_and_wait`] instead.
     pub fn stop_account_sync(&self, account_id: &str) {
-        if let Some(token) = self.cancel_tokens.lock().unwrap().remove(account_id) {
-            token.cancel();
+        if let Some(tasks) = self.account_tasks.lock().unwrap().remove(account_id) {
+            tasks.stop();
+        }
+        self.syncing_accounts.lock().unwrap().remove(account_id);
+        self.backends.clear(account_id);
+    }
+
+    /// Stop the account's workers and wait (bounded) for them to end, so no
+    /// task can recreate the account after its data is purged.
+    pub async fn stop_account_sync_and_wait(&self, account_id: &str) {
+        let tasks = self.account_tasks.lock().unwrap().remove(account_id);
+        if let Some(tasks) = tasks {
+            tasks.stop_and_wait().await;
         }
         self.syncing_accounts.lock().unwrap().remove(account_id);
         self.backends.clear(account_id);
@@ -355,9 +408,9 @@ impl AppState {
 
     /// Cancel every account worker before the process exits.
     pub fn stop_all_sync(&self) {
-        let tokens = std::mem::take(&mut *self.cancel_tokens.lock().unwrap());
-        for token in tokens.into_values() {
-            token.cancel();
+        let ids: Vec<String> = self.account_tasks.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.stop_account_sync(&id);
         }
         self.syncing_accounts.lock().unwrap().clear();
     }
@@ -886,6 +939,32 @@ mod tests {
                     origami_core::prefetch_queue::PrefetchPriority::Viewport,
                 )),
             "account-error skips must not trip the failure kill switch"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_and_wait_prevents_late_account_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static WRITES: AtomicUsize = AtomicUsize::new(0);
+        WRITES.store(0, Ordering::SeqCst);
+
+        let handle = tauri::async_runtime::spawn(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            WRITES.fetch_add(1, Ordering::SeqCst);
+        });
+        let tasks = AccountTasks {
+            cancel: CancellationToken::new(),
+            handles: vec![handle],
+        };
+
+        tasks.stop_and_wait().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            WRITES.load(Ordering::SeqCst),
+            0,
+            "a stopped account worker must not write after removal"
         );
     }
 }
