@@ -1184,3 +1184,19 @@ UIDVALIDITY generation, unique remote links). Migration tested on a consistent
 copy of the live 2.4 GB profile: 39,079 messages and 39,079 FTS rows preserved,
 `quick_check` ok, first open migrated in 12.4 s and wrote
 `db.sqlite3.bak-v15`; second run 0.06 s. Version surfaces are 0.10.0.
+
+## [2026-12-11] release | Published v0.10.0
+Tag `v0.10.0` published at 2026-12-11T18:00:09Z from run
+[48840198256](https://github.com/tea-LZL/origami/actions/runs/48840198256); every job
+green (`rust`, `ui`, `ui-e2e`, `package_arch`, `package_windows`, `publish`). The first
+tag attempt failed the new RustSec `serde_json` advisories; the lockfile was refreshed
+(serde_json 1.0.157, serde 1.0.230, rustix 1.1.6, event-listener 5.4.2) and the tag
+moved before publish. Assets: Arch package `origami-0.10.0-8-x86_64.pkg.tar.zst` 9.97 MB
+(10,453,822 B) and unsigned NSIS installer `Origami_0.10.0_x64-setup.exe` 8.10 MB
+(8,491,709 B), each with sha256.
+
+Schema **v15 → v18** (draft remote hash, draft UIDVALIDITY generation, unique remote
+links). Migration tested on a consistent copy of the live 2.4 GB profile: 39,079
+messages and 39,079 FTS rows preserved, `quick_check` ok, first open migrated in 12.4 s
+and wrote `db.sqlite3.bak-v15`; second run 0.06 s. The release body carries the feature
+list, schema/backup note, and both asset sizes.
