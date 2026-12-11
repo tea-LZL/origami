@@ -361,6 +361,10 @@ pub struct SyncEngine {
     /// loop's replay can never send the same queued message twice.
     send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     prefetch: crate::prefetch_queue::PrefetchQueue,
+    /// Accounts removed from the config. Background work refuses to create
+    /// their rows until the account is started again; without this, a queued
+    /// prefetch task could re-create the account right after its purge.
+    removed_accounts: Mutex<HashSet<String>>,
 }
 
 impl SyncEngine {
@@ -375,7 +379,24 @@ impl SyncEngine {
             prefetch_locks: Mutex::new(HashMap::new()),
             send_locks: Mutex::new(HashMap::new()),
             prefetch: crate::prefetch_queue::PrefetchQueue::new(3),
+            removed_accounts: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn is_removed(&self, account_config_id: &str) -> bool {
+        self.removed_accounts
+            .lock()
+            .unwrap()
+            .contains(account_config_id)
+    }
+
+    /// Clear the removal tombstone when an account is (re)started, so syncing
+    /// works again after a remove + re-add of the same config id.
+    pub fn revive_account(&self, account_config_id: &str) {
+        self.removed_accounts
+            .lock()
+            .unwrap()
+            .remove(account_config_id);
     }
 
     /// Priority queue driving UI-triggered display prefetch.
@@ -787,6 +808,75 @@ impl SyncEngine {
             .clone()
     }
 
+    /// Serialize the account's background prefetch with its purge, so a
+    /// prefetch cannot re-create the account row after it was removed.
+    fn prefetch_lock(&self, account_config_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.prefetch_locks
+            .lock()
+            .unwrap()
+            .entry(account_config_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Delete an account's local store rows, then every blob body that no
+    /// retained message references. Serialized with the account's background
+    /// sync/prefetch work so a stopping task cannot recreate the account.
+    pub async fn purge_account(
+        &self,
+        account_config_id: &str,
+        account_db_id: Option<&str>,
+    ) -> Result<u32> {
+        // Mark removed first: a prefetch task queued behind the lock checks
+        // this flag and will not re-create the account after the purge.
+        self.removed_accounts
+            .lock()
+            .unwrap()
+            .insert(account_config_id.to_string());
+        // A prefetch that holds this lock has already created its account row
+        // (before connecting), so the purge below still removes it. Bounded:
+        // removal must not wait on a long history prefetch.
+        let prefetch_lock = self.prefetch_lock(account_config_id);
+        let prefetch_guard = match acquire_bounded(prefetch_lock, LOCK_WAIT_BOUND).await {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                tracing::warn!(
+                    account = %account_config_id,
+                    %error,
+                    "purge proceeding past a busy prefetch lock"
+                );
+                None
+            }
+        };
+        // Every operation that can create account rows re-checks the removal
+        // tombstone after taking this lock, so waiting it out is what makes
+        // the purge safe.
+        let account_lock = self.account_lock(account_config_id);
+        let account_guard = account_lock.lock().await;
+
+        let hashes = self
+            .store
+            .delete_account_data(account_config_id, account_db_id)?;
+        let mut removed = 0u32;
+        for hash in hashes {
+            if self.store.blob_referenced(&hash)? {
+                continue;
+            }
+            if self.blobs.remove(&hash)? {
+                removed += 1;
+            }
+        }
+
+        drop(account_guard);
+        drop(prefetch_guard);
+        self.account_locks.lock().unwrap().remove(account_config_id);
+        self.prefetch_locks
+            .lock()
+            .unwrap()
+            .remove(account_config_id);
+        Ok(removed)
+    }
+
     /// One-shot full convergence of an account: folders, envelopes,
     /// flag deltas, then outbox replay.
     pub async fn sync_account(
@@ -794,8 +884,15 @@ impl SyncEngine {
         account_config_id: &str,
         config: &AccountConfig,
     ) -> Result<Vec<(String, FolderSyncStats)>> {
+        if self.is_removed(account_config_id) {
+            return Ok(Vec::new());
+        }
         let account_lock = self.account_lock(account_config_id);
         let _guard = account_lock.lock().await;
+        // The tombstone may have been set while this pass waited for the lock.
+        if self.is_removed(account_config_id) {
+            return Ok(Vec::new());
+        }
         self.emit(SyncEvent::AccountSyncStarted {
             account_id: account_config_id.to_string(),
         });
@@ -825,13 +922,7 @@ impl SyncEngine {
             tracing::debug!("recent message prefetch skipped: no Tokio runtime on this thread");
             return;
         };
-        let lock = self
-            .prefetch_locks
-            .lock()
-            .unwrap()
-            .entry(account_config_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lock = self.prefetch_lock(&account_config_id);
         let engine = Arc::clone(self);
         runtime.spawn(async move {
             let Ok(_guard) = acquire_bounded(lock, LOCK_WAIT_BOUND).await else {
@@ -862,14 +953,22 @@ impl SyncEngine {
         config: &AccountConfig,
         prefer_folder_id: Option<&str>,
     ) -> Result<u32> {
+        if self.is_removed(account_config_id) {
+            return Ok(0);
+        }
         let imap = config
             .imap
             .as_ref()
             .ok_or_else(|| Error::Config(format!("account `{account_config_id}` has no IMAP")))?;
-        let backend = with_network_timeout(ImapBackend::connect(account_config_id, imap)).await?;
+        // Create the row before the network call: the caller holds the
+        // prefetch lock, so a purge waits for this upsert and then removes it.
+        if self.is_removed(account_config_id) {
+            return Ok(0);
+        }
         let account_db_id =
             self.store
                 .upsert_account(account_config_id, &config.name, &config.email)?;
+        let backend = with_network_timeout(ImapBackend::connect(account_config_id, imap)).await?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| Error::Backend(format!("system clock before Unix epoch: {error}")))?;
@@ -899,6 +998,11 @@ impl SyncEngine {
         config: &AccountConfig,
         limit: u32,
     ) -> Result<u32> {
+        let lock = self.prefetch_lock(account_config_id);
+        let _guard = acquire_bounded(lock, LOCK_WAIT_BOUND).await?;
+        if self.is_removed(account_config_id) {
+            return Ok(0);
+        }
         let account_db_id = match self.store.account_db_id(account_config_id)? {
             Some(id) => id,
             None => self
@@ -1106,6 +1210,9 @@ impl SyncEngine {
         account_config_id: &str,
         config: &AccountConfig,
     ) -> Result<FolderSyncStats> {
+        if self.is_removed(account_config_id) {
+            return Ok(FolderSyncStats::default());
+        }
         let imap = config
             .imap
             .as_ref()
@@ -1136,6 +1243,9 @@ impl SyncEngine {
         account_config_id: &str,
         config: &AccountConfig,
     ) -> Result<Vec<(String, FolderSyncStats)>> {
+        if self.is_removed(account_config_id) {
+            return Ok(Vec::new());
+        }
         let imap = config
             .imap
             .as_ref()
@@ -1145,6 +1255,9 @@ impl SyncEngine {
         // unused IMAP session behind a running full pass.
         let account_lock = self.account_lock(account_config_id);
         let _guard = account_lock.lock().await;
+        if self.is_removed(account_config_id) {
+            return Ok(Vec::new());
+        }
         let backend = with_network_timeout(ImapBackend::connect(account_config_id, imap)).await?;
         let account_db_id =
             self.store
@@ -1781,8 +1894,14 @@ impl SyncEngine {
         account_config_id: &str,
         config: &AccountConfig,
     ) -> Result<()> {
+        if self.is_removed(account_config_id) {
+            return Ok(());
+        }
         let lock = self.account_lock(account_config_id);
         let _guard = lock.lock().await;
+        if self.is_removed(account_config_id) {
+            return Ok(());
+        }
         let account_db_id =
             self.store
                 .upsert_account(account_config_id, &config.name, &config.email)?;
@@ -2298,6 +2417,9 @@ impl SyncEngine {
         account_config_id: &str,
         config: &AccountConfig,
     ) -> Result<bool> {
+        if self.is_removed(account_config_id) {
+            return Ok(false);
+        }
         let imap = config
             .imap
             .as_ref()
@@ -2784,6 +2906,23 @@ pub fn parse_references(raw: &[u8]) -> (Option<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn purge_marks_the_account_removed_until_revived() {
+        let store = Store::open_in_memory().unwrap();
+        let (blobs, _dir) = crate::blob::BlobStore::open_temp().unwrap();
+        let engine = SyncEngine::new(store.clone(), blobs);
+        let account = store
+            .upsert_account("work", "Work", "w@example.org")
+            .unwrap();
+
+        engine.purge_account("work", Some(&account)).await.unwrap();
+        assert!(engine.is_removed("work"));
+        assert_eq!(store.account_db_id("work").unwrap(), None);
+
+        engine.revive_account("work");
+        assert!(!engine.is_removed("work"), "re-adding clears the tombstone");
+    }
 
     #[test]
     fn checkpoint_tracks_fetched_uids_not_surviving_rows() {

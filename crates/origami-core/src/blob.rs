@@ -73,6 +73,17 @@ impl BlobStore {
             .unwrap_or(false)
     }
 
+    /// Delete one stored body. A missing file is not an error; returns whether
+    /// a file was removed.
+    pub fn remove(&self, hash: &str) -> Result<bool> {
+        let path = self.path_for(validated_hash(hash)?);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn path_for(&self, hash: &str) -> PathBuf {
         let (aa, rest) = hash.split_at(2.min(hash.len()));
         let (bb, _) = rest.split_at(2.min(rest.len()));
@@ -122,6 +133,22 @@ mod tests {
         let h1 = store.put(b"same bytes").unwrap();
         let h2 = store.put(b"same bytes").unwrap();
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn remove_deletes_the_body_and_is_idempotent() {
+        let (store, _dir) = BlobStore::open_temp().unwrap();
+        let hash = store.put(b"delete me").unwrap();
+        assert!(store.contains(&hash));
+        assert!(store.remove(&hash).unwrap());
+        assert!(!store.contains(&hash));
+        assert!(!store.remove(&hash).unwrap(), "second remove is a no-op");
+    }
+
+    #[test]
+    fn remove_rejects_an_invalid_hash() {
+        let (store, _dir) = BlobStore::open_temp().unwrap();
+        assert!(store.remove("../escape").is_err());
     }
 
     #[test]

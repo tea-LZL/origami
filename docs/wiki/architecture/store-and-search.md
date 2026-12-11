@@ -2,13 +2,14 @@
 title: Store and search
 type: architecture
 status: current
-updated: 2026-12-05
+updated: 2026-12-11
 sources:
   - docs/PLAN.md
   - crates/origami-core/src/store.rs
   - crates/origami-core/src/blob.rs
   - crates/origami-core/src/private_fs.rs
   - crates/origami-core/tests/store.rs
+  - crates/origami-core/tests/purge_account.rs
   - crates/origami-core/tests/perf_budget.rs
 ---
 
@@ -79,6 +80,18 @@ app at startup and after account sync only while offline caching is off), orderi
 `COALESCE(received_at, cached_at)` and keeping the newest rows; deleting cache rows never
 touches blobs, FTS, or envelopes. The in-memory LRU in front of
 it is described in [[display-cache-and-prefetch]].
+
+## Account removal
+
+`Store::delete_account_data` deletes one account's `accounts` row in a transaction; the
+schema's `ON DELETE CASCADE` edges remove its folders, envelopes, `message_cache`, and
+`sync_state`. Because `messages_fts` is maintained by hand, its rows are deleted first;
+`outbox` rows and draft remote links have no foreign key and are deleted/detached explicitly.
+The engine then removes each cached body whose hash no surviving message references
+(`Store::blob_referenced` + `BlobStore::remove`), preserving bodies shared with another
+account. Covered by `crates/origami-core/tests/purge_account.rs` and
+`delete_account_data_purges_only_the_target_account` in
+`crates/origami-core/tests/store.rs`.
 
 ## Write integrity
 

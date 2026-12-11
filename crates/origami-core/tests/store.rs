@@ -2125,3 +2125,123 @@ fn search_count_matches_page_total() {
     assert_eq!(store.search_count("is:read").unwrap(), 0);
     assert_eq!(store.search_count("nonsense-zzz").unwrap(), 0);
 }
+
+#[test]
+fn delete_account_data_purges_only_the_target_account() {
+    let store = Store::open_in_memory().unwrap();
+    let removed = store
+        .upsert_account("work", "Work", "w@example.org")
+        .unwrap();
+    let kept = store
+        .upsert_account("home", "Home", "h@example.org")
+        .unwrap();
+    let removed_folder = store
+        .upsert_folder(&removed, "INBOX", MailboxRole::Inbox)
+        .unwrap();
+    let kept_folder = store
+        .upsert_folder(&kept, "INBOX", MailboxRole::Inbox)
+        .unwrap();
+
+    let mut work = envelope(1, "work message");
+    work.message_id = Some("<work@example.org>".into());
+    store.upsert_envelope(&removed_folder, &work).unwrap();
+    let mut home = envelope(1, "home message");
+    home.message_id = Some("<home@example.org>".into());
+    store.upsert_envelope(&kept_folder, &home).unwrap();
+
+    for (folder, uid, body) in [
+        (&removed_folder, 1u32, "workbody"),
+        (&kept_folder, 1, "homebody"),
+    ] {
+        store
+            .set_parsed_message_and_index(
+                folder,
+                uid,
+                &ParsedMessage {
+                    text: Some(body.to_string()),
+                    ..Default::default()
+                },
+                "thread",
+            )
+            .unwrap();
+    }
+    store
+        .set_body(&removed_folder, 1, "work-hash", "workbody")
+        .unwrap();
+    store
+        .set_body(&kept_folder, 1, "home-hash", "homebody")
+        .unwrap();
+    store
+        .set_sync_state(
+            &removed_folder,
+            &SyncState {
+                uid_validity: 7,
+                highest_modseq: 9,
+                last_uid: 1,
+            },
+        )
+        .unwrap();
+
+    let flag_op = |uid: u32| OutboxOp::StoreFlags {
+        mailbox: "INBOX".into(),
+        server_uid: uid,
+        flags: vec![Flag::Seen],
+        keywords: None,
+    };
+    store.outbox_add(&removed, &flag_op(1)).unwrap();
+    store.outbox_add(&kept, &flag_op(1)).unwrap();
+
+    store.save_draft("draft-work", "{\"v\":1}").unwrap();
+    store
+        .set_draft_remote("draft-work", "work", "Drafts", 4, Some("hash"), Some(2))
+        .unwrap();
+    store.save_draft("draft-home", "{\"v\":2}").unwrap();
+    store
+        .set_draft_remote("draft-home", "home", "Drafts", 5, Some("hash"), Some(2))
+        .unwrap();
+
+    let hashes = store.delete_account_data("work", Some(&removed)).unwrap();
+    assert_eq!(hashes, vec!["work-hash".to_string()]);
+
+    // Removed account: every owned row is gone, including the hand-maintained
+    // FTS entry and the outbox rows that have no foreign key.
+    assert_eq!(store.account_db_id("work").unwrap(), None);
+    assert!(store.list_folders(&removed).unwrap().is_empty());
+    assert!(store.sync_state(&removed_folder).unwrap().is_none());
+    assert!(store.parsed_message(&removed_folder, 1).unwrap().is_none());
+    assert!(store.outbox_list(&removed).unwrap().is_empty());
+    assert_eq!(store.search_count("workbody").unwrap(), 0);
+
+    // Other account: untouched.
+    assert_eq!(store.list_folders(&kept).unwrap().len(), 1);
+    assert!(store.parsed_message(&kept_folder, 1).unwrap().is_some());
+    assert_eq!(store.outbox_list(&kept).unwrap().len(), 1);
+    assert_eq!(store.search_count("homebody").unwrap(), 1);
+
+    // Drafts survive but lose the dead remote link.
+    let drafts = store.list_drafts().unwrap();
+    assert!(drafts.iter().any(|(id, _)| id == "draft-work"));
+    assert_eq!(store.draft_remote("draft-work").unwrap(), None);
+    assert!(store.draft_remote("draft-home").unwrap().is_some());
+
+    store.assert_invariants().unwrap();
+
+    // A repeated purge (unknown account) is a no-op.
+    assert!(store
+        .delete_account_data("work", Some(&removed))
+        .unwrap()
+        .is_empty());
+    store.assert_invariants().unwrap();
+}
+
+#[test]
+fn blob_reference_check_tracks_surviving_messages() {
+    let (store, _account, folder) = setup();
+    store.upsert_envelope(&folder, &envelope(1, "one")).unwrap();
+    store
+        .set_body(&folder, 1, "shared-hash", "body one")
+        .unwrap();
+
+    assert!(store.blob_referenced("shared-hash").unwrap());
+    assert!(!store.blob_referenced("other-hash").unwrap());
+}

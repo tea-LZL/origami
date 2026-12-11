@@ -225,13 +225,16 @@ fn folder_sort_key(folder: &MailboxDto) -> (u8, String, String) {
     (role_order, folder.name.clone(), folder.account_id.clone())
 }
 
-#[tauri::command]
-pub fn list_accounts(state: State<'_, AppState>) -> CmdResult<Vec<AccountDto>> {
-    let config = state.read_config();
+/// Account DTOs for the configured accounts, creating their store rows on
+/// first sight. Shared by `list_accounts` and `remove_account` so the returned
+/// list is always the current config view.
+fn account_dtos_from_config(
+    store: &origami_core::store::Store,
+    config: &origami_core::config::Config,
+) -> CmdResult<Vec<AccountDto>> {
     let mut out = Vec::new();
     for (id, account) in &config.accounts {
-        let db_id = state
-            .store
+        let db_id = store
             .upsert_account(id, &account.name, &account.email)
             .map_err(err)?;
         out.push(AccountDto {
@@ -245,6 +248,11 @@ pub fn list_accounts(state: State<'_, AppState>) -> CmdResult<Vec<AccountDto>> {
         });
     }
     Ok(out)
+}
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, AppState>) -> CmdResult<Vec<AccountDto>> {
+    account_dtos_from_config(&state.store, &state.read_config())
 }
 
 #[tauri::command]
@@ -1521,16 +1529,22 @@ pub async fn add_account(
     Ok(dto)
 }
 
-/// Remove an account: stop its sync loop, delete its keyring secrets,
-/// remove it from the config TOML, and return the remaining accounts
-/// so the UI can refresh.
+/// Remove an account: stop its workers, delete its keyring secrets, remove it
+/// from the config TOML, purge its local store rows and cached bodies, and
+/// return the remaining accounts so the UI can refresh.
 #[tauri::command]
 pub async fn remove_account(
     state: State<'_, AppState>,
     account_id: String,
 ) -> CmdResult<Vec<AccountDto>> {
-    // Stop the running sync loop first (clean shutdown).
-    state.stop_account_sync(&account_id);
+    // Cancel, abort, and wait for the sync/refresh workers so none can write
+    // an account row after the purge (a stopping full sync would otherwise
+    // re-create the account through upsert_account).
+    state.stop_account_sync_and_wait(&account_id).await;
+
+    // Resolve the app-owned row after the stop, so a row a finishing pass just
+    // created is still found. An account that never synced has no row.
+    let account_db_id = state.store.account_db_id(&account_id).map_err(err)?;
 
     // Everything this account cached in memory is now unreachable.
     state.display_lru.lock().unwrap().clear();
@@ -1547,26 +1561,29 @@ pub async fn remove_account(
     config.accounts.remove(&account_id);
     state.save_config(&config).map_err(err)?;
 
+    // Purge the local store and orphaned bodies. The config is already saved,
+    // so a purge failure is logged rather than reported as a failed removal;
+    // the next startup cannot retry it anyway.
+    match state
+        .engine
+        .purge_account(&account_id, account_db_id.as_deref())
+        .await
+    {
+        Ok(removed) => tracing::info!(
+            account = %account_id,
+            blobs = removed,
+            "purged removed account's local data"
+        ),
+        Err(error) => tracing::warn!(
+            account = %account_id,
+            %error,
+            "cannot purge removed account's local data"
+        ),
+    }
+
     // Clear per-account error and return the new list.
     state.clear_account_error(&account_id);
-
-    let mut out = Vec::new();
-    for (id, account) in &config.accounts {
-        let db_id = state
-            .store
-            .upsert_account(id, &account.name, &account.email)
-            .map_err(err)?;
-        out.push(AccountDto {
-            id: id.clone(),
-            db_id,
-            name: account.name.clone(),
-            email: account.email.clone(),
-            has_imap: account.imap.is_some(),
-            has_smtp: account.smtp.is_some(),
-            signature: account.signature.clone(),
-        });
-    }
-    Ok(out)
+    account_dtos_from_config(&state.store, &config)
 }
 
 #[derive(Serialize)]
@@ -2080,8 +2097,9 @@ pub async fn update_account(
 
     state.save_config(&config).map_err(err)?;
 
-    // Restart the sync loop with the new credentials.
-    state.stop_account_sync(&account_id);
+    // Restart the sync loop with the new credentials. Wait for the old loop
+    // so it cannot finish a pass with the previous credentials.
+    state.stop_account_sync_and_wait(&account_id).await;
     state.clear_account_error(&account_id);
     let account = config.accounts.get(&account_id).unwrap().clone();
     state.start_account_sync(account_id, account);
@@ -3022,5 +3040,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn removed_account_is_absent_from_the_returned_account_list() {
+        use origami_core::config::{AccountConfig, Config};
+        use origami_core::store::Store;
+
+        let store = Store::open_in_memory().unwrap();
+        let account = |name: &str, email: &str| AccountConfig {
+            name: name.into(),
+            email: email.into(),
+            default: false,
+            imap: None,
+            smtp: None,
+            sieve: None,
+            signature: None,
+        };
+        let mut config = Config::default();
+        config
+            .accounts
+            .insert("work".into(), account("Work", "w@example.org"));
+        config
+            .accounts
+            .insert("home".into(), account("Home", "h@example.org"));
+
+        assert_eq!(account_dtos_from_config(&store, &config).unwrap().len(), 2);
+
+        config.accounts.remove("work");
+        let after = account_dtos_from_config(&store, &config).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "home");
+
+        // A repeated removal of an unknown account is a no-op.
+        config.accounts.remove("work");
+        assert_eq!(account_dtos_from_config(&store, &config).unwrap().len(), 1);
     }
 }
