@@ -129,6 +129,7 @@
   }
   .tab-button {
     max-width: 180px;
+    min-height: var(--control-lg);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -137,8 +138,8 @@
     font-weight: 600;
   }
   .tab-close {
-    width: 20px;
-    height: 20px;
+    width: var(--control-md);
+    height: var(--control-md);
     margin-right: 4px;
     border-radius: 50%;
     font-size: var(--fs-12);

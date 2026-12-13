@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
     value: {
       density: "comfortable",
       fontScale: 100,
+      interfaceScale: 100,
       layout: "three-pane",
       searchQuery: "",
       searchTotal: null as number | null,
@@ -96,6 +97,7 @@ describe("ThreadList", () => {
     mocks.app.value = {
       density: "comfortable",
       fontScale: 100,
+      interfaceScale: 100,
       layout: "three-pane",
       searchQuery: "",
       searchTotal: null as number | null,
@@ -254,6 +256,7 @@ describe("ThreadList", () => {
   it("row_height_follows_the_font_scale", () => {
     mocks.app.value.density = "compact";
     mocks.app.value.fontScale = 150;
+    mocks.app.value.interfaceScale = 100;
     mocks.app.value.envelopes = [
       {
         id: "scaled-1",
@@ -274,7 +277,61 @@ describe("ThreadList", () => {
     ];
     render(ThreadList);
     const row = document.querySelector(".row") as HTMLElement | null;
-    expect(row?.style.height).toBe("78px");
+    expect(row?.style.height).toBe("84px");
+  });
+
+  it("row_height_follows_the_interface_scale", () => {
+    mocks.app.value.density = "comfortable";
+    mocks.app.value.fontScale = 100;
+    mocks.app.value.interfaceScale = 140;
+    mocks.app.value.envelopes = [
+      {
+        id: "scaled-1",
+        mailboxId: "inbox",
+        subject: "Scaled subject",
+        from: [{ name: "Alice", addr: "alice@example.org" }],
+        to: [],
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 1,
+        messageId: "scaled@example.org",
+        threadId: "thread-scaled",
+        keywords: [],
+        sources: [{ mailboxId: "inbox", serverUid: 1 }],
+      },
+    ];
+    render(ThreadList);
+    const row = document.querySelector(".row") as HTMLElement | null;
+    expect(row?.style.height).toBe("90px");
+  });
+
+  it("row_height_stacks_font_and_interface_scale", () => {
+    mocks.app.value.density = "compact";
+    mocks.app.value.fontScale = 150;
+    mocks.app.value.interfaceScale = 140;
+    mocks.app.value.envelopes = [
+      {
+        id: "scaled-1",
+        mailboxId: "inbox",
+        subject: "Scaled subject",
+        from: [{ name: "Alice", addr: "alice@example.org" }],
+        to: [],
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 1,
+        messageId: "scaled@example.org",
+        threadId: "thread-scaled",
+        keywords: [],
+        sources: [{ mailboxId: "inbox", serverUid: 1 }],
+      },
+    ];
+    render(ThreadList);
+    const row = document.querySelector(".row") as HTMLElement | null;
+    expect(row?.style.height).toBe("118px");
   });
 
   it("row affordances toggle selection and expand threads without opening", async () => {

@@ -817,6 +817,8 @@
   .skeleton-copy.short { width: min(52%, 380px); }
   .back-to-messages {
     display: none;
+    align-items: center;
+    min-height: var(--control-md);
     margin-bottom: 8px;
     padding: 4px 8px;
     border: 1px solid transparent;
@@ -863,7 +865,7 @@
     margin-left: auto;
   }
   .message-actions button {
-    min-height: 30px;
+    min-height: var(--control-lg);
     padding: 4px 9px;
     border: 1px solid transparent;
     border-radius: 999px;
@@ -873,8 +875,8 @@
     font-weight: 600;
   }
   .message-actions button.icon {
-    width: 30px;
-    min-height: 30px;
+    width: var(--control-lg);
+    height: var(--control-lg);
     padding: 0;
     border-radius: 50%;
     display: inline-flex;
@@ -891,7 +893,7 @@
     border-radius: var(--radius-sm);
     background: transparent;
   }
-  .content-mode button { border: 0; border-radius: var(--radius-sm); min-height: 28px; padding: 4px 10px; }
+  .content-mode button { border: 0; border-radius: var(--radius-sm); min-height: var(--control-md); padding: 4px 10px; }
   .content-mode button.active { background: color-mix(in oklab, var(--accent) 14%, transparent); color: var(--accent); border-color: transparent; }
   .content-mode button.active:hover { background: color-mix(in oklab, var(--accent) 20%, transparent); color: var(--accent); }
   .meta {
@@ -932,8 +934,8 @@
   }
   .details-toggle {
     flex: 0 0 auto;
-    width: 22px;
-    height: 22px;
+    width: var(--control-md);
+    height: var(--control-md);
     display: grid;
     place-items: center;
     border: 1px solid transparent;
@@ -984,6 +986,7 @@
     gap: 5px;
   }
   .remote-actions button {
+    min-height: var(--control-md);
     padding: 4px 7px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -1020,6 +1023,7 @@
   .conversation span { margin-right: 3px; color: var(--fg-subtle); font-size: var(--fs-10); white-space: nowrap; }
   .conversation button {
     flex-shrink: 0;
+    min-height: var(--control-md);
     padding: 3px 7px;
     border-radius: 999px;
     color: var(--fg-muted);
@@ -1096,6 +1100,7 @@
   footer .file-actions { display: flex; flex-shrink: 0; gap: 4px; }
   footer .file-actions button {
     width: auto;
+    min-height: var(--control-md);
     background: var(--bg-raised);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -1130,6 +1135,7 @@
   .attachment-view-bar strong { overflow-wrap: anywhere; }
   .attachment-view-bar button {
     flex-shrink: 0;
+    min-height: var(--control-md);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--bg-raised);

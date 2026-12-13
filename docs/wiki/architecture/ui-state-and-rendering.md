@@ -2,7 +2,7 @@
 title: UI state and rendering
 type: architecture
 status: current
-updated: 2026-12-10
+updated: 2026-12-13
 sources:
   - ui/src/lib/ComposePane.svelte
   - ui/src/lib/ComposeTabs.svelte
@@ -385,10 +385,23 @@ preferences and is applied by `applyFontScale` as the root `--ui-font-scale` mul
 Every UI type size — in `ui/src/app.css` and the Svelte components — goes through the
 `--fs-9` … `--fs-20` tokens, each `calc(Npx * var(--ui-font-scale))`, so the preference
 scales labels, list rows, dialogs, and chrome together. `ThreadList` derives its virtual
-row height from the same preference (`Math.round(base * fontScale / 100)`) and the
-skeleton rows use the multiplier in CSS, so scaled text never clips and the virtualization
-window math stays consistent. Message-body zoom (`State.messageZoom`) remains a separate
-control for the reading pane. Invalid saved values fall back to 100.
+row height from both scale preferences
+(`Math.round(baseRowHeight * (fontScale / 100) * (interfaceScale / 100))`, base 64 px or
+56 px compact) and the skeleton rows use both multipliers in CSS, so scaled text never
+clips and the virtualization window math stays consistent. Message-body zoom
+(`State.messageZoom`) remains a separate control for the reading pane. Invalid saved
+values fall back to 100.
+
+## Interface scale
+
+`State.interfaceScale` (percent, default 110, clamped to 90–140) persists with the other
+preferences and is applied by `applyInterfaceScale` as the root `--ui-scale` multiplier
+(`stores.svelte.ts`). It sizes the chrome, not the text: `--control-sm` … `--control-xl`
+and `--space-1` … `--space-6` in `ui/src/app.css` are each `calc(Npx * var(--ui-scale))`,
+so buttons, hit targets, padding, and gaps grow together while every `--fs-*` token stays
+on `--ui-font-scale`. The two preferences compose independently (text scale × interface
+scale) and are both consumed by the `ThreadList` row-height math above. Invalid saved
+values fall back to 110.
 
 ## Predictive and viewport prefetch
 

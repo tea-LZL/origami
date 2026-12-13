@@ -114,6 +114,19 @@
   --fs-16: calc(16px * var(--ui-font-scale));
   --fs-18: calc(18px * var(--ui-font-scale));
   --fs-20: calc(20px * var(--ui-font-scale));
+
+  /* Interface scale: spacing and control boxes. Text stays on --fs-*. */
+  --ui-scale: 1.1;
+  --control-sm: calc(28px * var(--ui-scale));
+  --control-md: calc(32px * var(--ui-scale));
+  --control-lg: calc(36px * var(--ui-scale));
+  --control-xl: calc(40px * var(--ui-scale));
+  --space-1: calc(2px * var(--ui-scale));
+  --space-2: calc(4px * var(--ui-scale));
+  --space-3: calc(6px * var(--ui-scale));
+  --space-4: calc(8px * var(--ui-scale));
+  --space-5: calc(12px * var(--ui-scale));
+  --space-6: calc(16px * var(--ui-scale));
 }
 
 :root[data-theme="dark"] {

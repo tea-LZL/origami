@@ -585,7 +585,7 @@
   }
   .pane-actions { display: flex; align-items: center; gap: 6px; }
   .cc-toggle {
-    min-height: 28px;
+    min-height: var(--control-md);
     padding: 4px 11px;
     border: 1px solid var(--border);
     border-radius: 999px;
@@ -603,8 +603,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
+    width: var(--control-md);
+    min-height: var(--control-md);
     border-radius: 999px;
     color: var(--fg-muted);
   }
@@ -634,7 +634,7 @@
   }
   .fields input {
     flex: 1;
-    min-height: 38px;
+    min-height: var(--control-lg);
     padding: 7px 0;
     border: none;
     border-radius: 0;
@@ -648,7 +648,7 @@
   }
   .from-row .field-label { align-self: center; }
   .from-select { width: fit-content; max-width: min(100%, 360px); }
-  .from-select :global(.select-trigger) { width: auto; min-width: 220px; min-height: 34px; }
+  .from-select :global(.select-trigger) { width: auto; min-width: 220px; min-height: var(--control-lg); }
   .fields label.subject {
     grid-template-columns: 58px minmax(0, 1fr);
     border-bottom-color: var(--border-strong);
@@ -684,8 +684,8 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    min-width: 30px;
-    min-height: 30px;
+    min-width: var(--control-md);
+    min-height: var(--control-md);
     padding: 4px 8px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
@@ -694,6 +694,10 @@
     font-size: var(--fs-12);
     line-height: 1;
     cursor: pointer;
+  }
+  .toolbar .tool {
+    min-width: var(--control-lg);
+    min-height: var(--control-lg);
   }
   .toolbar button:hover,
   .tool:hover {
@@ -770,7 +774,14 @@
     border: 1px solid var(--border);
   }
   .attachments .attach-total { margin-left: auto; align-self: center; }
-  .attachments button { width: 18px; height: 18px; border-radius: 50%; }
+  .attachments button {
+    width: var(--control-md);
+    height: var(--control-md);
+    margin: calc(-1 * var(--space-3));
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+  }
   .attachments button:hover { background: var(--border); }
   .link-row {
     display: flex;
@@ -784,7 +795,7 @@
   .link-row label { display: flex; align-items: center; gap: 6px; flex: 1; color: var(--fg-muted); }
   .link-row input {
     flex: 1;
-    min-height: 30px;
+    min-height: var(--control-md);
     padding: 4px 8px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -793,6 +804,7 @@
     font: inherit;
   }
   .link-row button {
+    min-height: var(--control-md);
     padding: 4px 10px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -812,6 +824,7 @@
   }
   .discard-confirm span { margin-right: auto; }
   .discard-confirm button {
+    min-height: var(--control-md);
     padding: 4px 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -830,7 +843,7 @@
       linear-gradient(0deg, color-mix(in oklab, var(--paper-highlight) 42%, transparent), transparent 70%),
       color-mix(in oklab, var(--bg-sunken) 56%, var(--bg-raised));
   }
-  .mode-toggle { padding: 3px 10px; border: 1px solid transparent; border-radius: 999px; font-size: var(--fs-11); cursor: pointer; color: var(--fg-muted); background: transparent; }
+  .mode-toggle { min-height: var(--control-md); padding: 3px 10px; border: 1px solid transparent; border-radius: 999px; font-size: var(--fs-11); cursor: pointer; color: var(--fg-muted); background: transparent; }
   .mode-toggle.active { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); }
   .toolbar .sep { width: 1px; height: 18px; background: color-mix(in oklab, var(--border) 80%, transparent); }
   .plain-editor {
@@ -892,6 +905,7 @@
   .sync-retry {
     margin-right: auto;
     align-self: center;
+    min-height: var(--control-md);
     padding: 3px 10px;
     border: 1px solid color-mix(in oklab, var(--warning) 45%, var(--border));
     border-radius: var(--radius-sm);

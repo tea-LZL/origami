@@ -36,8 +36,10 @@
   import { tagColor } from "./tags";
   import { formatListDate, formatMessageDate } from "./formatDate";
 
-  const baseRowHeight = $derived(app.value.density === "compact" ? 52 : 60);
-  const rowHeight = $derived(Math.round(baseRowHeight * (app.value.fontScale / 100)));
+  const baseRowHeight = $derived(app.value.density === "compact" ? 56 : 64);
+  const rowHeight = $derived(
+    Math.round(baseRowHeight * (app.value.fontScale / 100) * (app.value.interfaceScale / 100)),
+  );
   let listEl: HTMLElement | null = $state(null);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let labelsOpen = $state(false);
@@ -572,6 +574,7 @@
   }
   .header-actions { display: flex; align-items: center; gap: 6px; }
   .layout-button {
+    min-height: var(--control-md);
     padding: 4px 6px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -630,6 +633,7 @@
   .search-box input {
     min-width: 0;
     width: 100%;
+    min-height: var(--control-lg);
     padding: 7px 0;
     border: 0;
     outline: 0;
@@ -645,19 +649,19 @@
       box-shadow: none;
     }
   }
-  .search-box button { color: var(--accent); font-size: var(--fs-18); }
+  .search-box button { width: var(--control-md); height: var(--control-md); color: var(--accent); font-size: var(--fs-18); }
   .save-search { margin: 0 10px 7px; display: flex; gap: 5px; }
   .save-search input {
     min-width: 0; flex: 1; padding: 5px 7px; border: 1px solid var(--border);
     border-radius: 4px; background: var(--bg-raised); color: var(--fg); font: inherit;
   }
-  .save-search button { padding: 4px 8px; border-radius: 4px; background: var(--accent); color: var(--accent-fg); }
+  .save-search button { min-height: var(--control-md); padding: 4px 8px; border-radius: 4px; background: var(--accent); color: var(--accent-fg); }
   .saved-searches { padding: 0 10px 7px; display: flex; gap: 5px; overflow-x: auto; }
   .saved-searches span {
     flex-shrink: 0; border: 1px solid var(--border); border-radius: 999px;
     display: flex; align-items: center; background: var(--bg-raised); font-size: var(--fs-10);
   }
-  .saved-searches button { padding: 3px 6px; color: var(--fg-muted); }
+  .saved-searches button { min-height: var(--control-md); padding: 3px 6px; color: var(--fg-muted); }
   .saved-searches button:last-child { padding-left: 1px; }
   .bulk-bar {
     min-height: 40px;
@@ -672,7 +676,7 @@
   }
   .bulk-bar strong { flex: 1 0 100%; font-size: var(--fs-11); white-space: nowrap; }
   .bulk-bar button {
-    min-height: 28px;
+    min-height: var(--control-md);
     padding: 4px 7px;
     border-radius: 4px;
     color: var(--fg-muted);
@@ -703,6 +707,7 @@
   }
   .label-editor form button,
   .active-labels button {
+    min-height: var(--control-md);
     padding: 4px 7px;
     border-radius: 4px;
     background: var(--bg-sunken);
@@ -714,8 +719,8 @@
   .message-loading { width: 100%; overflow: hidden; }
   .skeleton-list { width: 100%; }
   .skeleton-row {
-    height: calc(60px * var(--ui-font-scale));
-    padding: 10px 12px;
+    height: calc(64px * var(--ui-font-scale) * var(--ui-scale));
+    padding: var(--space-4) var(--space-5);
     border-bottom: 1px solid var(--border);
     display: grid;
     grid-template-columns: 18px minmax(0, 1fr) 52px;
@@ -727,7 +732,7 @@
   .skeleton-sender { width: min(72%, 180px); height: 10px; border-radius: 3px; }
   .skeleton-date { justify-self: end; width: 42px; height: 8px; border-radius: 3px; }
   .skeleton-subject { width: min(88%, 240px); height: 8px; border-radius: 3px; }
-  :global(:root[data-density="compact"]) .skeleton-row { height: calc(52px * var(--ui-font-scale)); padding-block: 7px; }
+  :global(:root[data-density="compact"]) .skeleton-row { height: calc(56px * var(--ui-font-scale) * var(--ui-scale)); padding-block: var(--space-3); }
   .loading-more {
     position: absolute;
     left: 50%;
@@ -756,7 +761,7 @@
     font-size: var(--fs-13);
   }
   :global(.empty-art) { width: 82px; margin-inline: auto; opacity: 0.72; }
-  .row-content { position: relative; display: flex; flex-direction: column; gap: 2px; padding-left: 34px; }
+  .row-content { position: relative; display: flex; flex-direction: column; gap: 2px; padding-left: calc(34px * var(--ui-scale)); }
   .top { display: flex; justify-content: space-between; gap: 8px; line-height: 1.25; }
   .from { font-size: var(--fs-13); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .search-match {
@@ -782,15 +787,16 @@
   :global(.row.checked) :global(.select-control) { opacity: 1; }
   .unread-pip {
     position: absolute;
-    left: 26px;
-    top: 11px;
+    left: calc(26px * var(--ui-scale));
+    top: var(--space-4);
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--accent);
     box-shadow: 0 0 0 2px color-mix(in oklab, var(--bg-raised) 70%, transparent);
+    pointer-events: none;
   }
-  :global(:root[data-density="compact"]) .unread-pip { top: 8px; }
+  :global(:root[data-density="compact"]) .unread-pip { top: var(--space-3); }
   @media (forced-colors: active) {
     .unread-pip {
       background: Highlight;
@@ -803,8 +809,12 @@
   }
   .attach { margin-left: 4px; color: var(--accent); }
   .thread-count {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-md);
+    margin-block: calc(-1 * var(--space-3));
     margin-left: 5px;
-    padding: 0 5px;
+    padding-inline: var(--space-2);
     border-radius: 999px;
     background: color-mix(in oklab, var(--accent) 12%, transparent);
     color: var(--fg);

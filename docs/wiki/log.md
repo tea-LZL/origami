@@ -2,7 +2,7 @@
 title: Log
 type: log
 status: current
-updated: 2026-12-11
+updated: 2026-12-13
 ---
 
 # Log
@@ -1176,6 +1176,14 @@ Content-Disposition (up to 5 MB). The held-send dock hides while composing and
 announces the hold once, Empty Trash no longer refills pages during the undo
 window and refreshes counts on failure, and failed mark-folder-read rolls back
 search/unified views.
+
+## [2026-12-13] change | Interface scale preference and tokens
+
+Added `State.interfaceScale` (default 110, clamped 90–140, `applyInterfaceScale` →
+root `--ui-scale`) alongside the existing font scale. `--control-*` and `--space-*`
+in `ui/src/app.css` now multiply by `--ui-scale`; text stays on `--ui-font-scale`.
+`ThreadList` row height composes both scales. Updated [[ui-state-and-rendering]]
+(corrected row-height formula, new Interface scale section).
 
 ## [2026-12-11] release | Prepare v0.10.0
 

@@ -518,7 +518,8 @@
   .runtime-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
   .runtime-status.syncing i { background: var(--accent); animation: status-pulse 1.2s ease-in-out infinite; }
   .outbox-status {
-    width: calc(100% - 20px); display: flex; align-items: baseline; gap: 6px; margin: 0 10px 5px; padding: 5px 8px;
+    width: calc(100% - 20px); display: flex; align-items: center; gap: 6px; margin: 0 10px 5px; padding: 5px 8px;
+    min-height: var(--control-md);
     border-radius: var(--radius-sm); background: color-mix(in oklab, var(--accent) 8%, transparent);
     color: var(--fg-muted); font-size: var(--fs-10);
   }
@@ -540,6 +541,7 @@
   .status-card p { margin: 4px 0 9px; color: var(--fg-muted); line-height: 1.4; }
   .status-actions { display: flex; gap: 6px; }
   .status-actions button {
+    min-height: var(--control-md);
     padding: 4px 8px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -563,8 +565,8 @@
 
   .gear {
     margin-left: auto;
-    width: 24px;
-    height: 24px;
+    width: var(--control-md);
+    height: var(--control-md);
     display: grid;
     place-items: center;
     border-radius: var(--radius-sm);
@@ -584,24 +586,25 @@
     justify-content: space-between;
     align-items: center;
     gap: 4px;
-    padding: 5px 8px;
+    padding: 0 8px;
     border-radius: var(--radius-sm);
     color: var(--fg);
     font-size: var(--fs-12);
-    min-height: 32px;
+    min-height: var(--control-lg);
     transition: none;
   }
   .folder.virtual { color: var(--fg-muted); }
   .twist, .twist-spacer {
-    width: 14px;
-    flex: 0 0 14px;
+    width: var(--control-md);
+    flex: 0 0 var(--control-md);
     color: var(--fg-subtle);
   }
   .twist {
     padding: 0;
     border: 0;
     background: transparent;
-    min-height: 22px;
+    min-width: var(--control-md);
+    min-height: var(--control-md);
     display: grid;
     place-items: center;
     color: var(--fg-subtle);
@@ -619,6 +622,7 @@
   .folder:hover { background: color-mix(in oklab, var(--bg-sunken) 88%, var(--accent)); }
   .folder-select {
     flex: 1;
+    align-self: stretch;
     min-width: 0;
     display: flex;
     justify-content: space-between;
@@ -629,7 +633,7 @@
     background: transparent;
     color: inherit;
     font: inherit;
-    min-height: 22px;
+    min-height: var(--control-lg);
   }
   .folder.selected {
     background: color-mix(in oklab, var(--accent) 10%, var(--bg-raised));
@@ -764,7 +768,7 @@
     text-align: left;
     border-radius: 4px;
     color: var(--fg);
-    min-height: 32px;
+    min-height: var(--control-lg);
   }
   .context-menu button:hover { background: var(--bg-sunken); }
   .context-menu .danger { color: var(--danger); }
@@ -795,6 +799,7 @@
   }
   .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .actions button {
+    min-height: var(--control-md);
     padding: 6px 16px;
     border-radius: var(--radius-sm);
     font-size: var(--fs-13);

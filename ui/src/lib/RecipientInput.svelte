@@ -221,8 +221,11 @@
   }
   .chip-text { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chip-remove {
-    width: 16px;
-    height: 16px;
+    width: var(--control-md);
+    height: var(--control-md);
+    margin: calc(-1 * var(--space-3));
+    display: grid;
+    place-items: center;
     padding: 0;
     border: none;
     border-radius: 50%;
@@ -240,6 +243,7 @@
   .chips input {
     flex: 1;
     min-width: 140px;
+    min-height: var(--control-md);
     padding: 4px 0;
     border: none;
     background: transparent;

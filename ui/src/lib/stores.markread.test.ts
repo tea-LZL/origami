@@ -16,7 +16,7 @@ vi.mock("./api", () => ({
 }));
 
 import { api } from "./api";
-import { app, applyFontScale, markFolderAsRead, selectEnvelope, setPreferences, setSelectedFlag } from "./stores.svelte";
+import { app, applyFontScale, applyInterfaceScale, markFolderAsRead, selectEnvelope, setPreferences, setSelectedFlag } from "./stores.svelte";
 import type { MessageDto } from "./api";
 import type { Envelope, Mailbox } from "./types";
 
@@ -254,6 +254,34 @@ describe("font scale", () => {
     expect(document.documentElement.style.getPropertyValue("--ui-font-scale")).toBe("1.25");
     applyFontScale(60);
     expect(document.documentElement.style.getPropertyValue("--ui-font-scale")).toBe("0.85");
+  });
+});
+
+describe("interface scale", () => {
+  beforeEach(() => {
+    stubLocalStorage();
+    vi.clearAllMocks();
+    app.value.interfaceScale = 110;
+  });
+
+  it("interface_scale_clamps_to_bounds", () => {
+    setPreferences({ interfaceScale: 999 });
+    expect(app.value.interfaceScale).toBe(140);
+    setPreferences({ interfaceScale: 10 });
+    expect(app.value.interfaceScale).toBe(90);
+  });
+
+  it("interface_scale_persists_with_preferences", () => {
+    setPreferences({ interfaceScale: 120 });
+    const saved = JSON.parse(localStorage.getItem("origami-preferences") ?? "{}");
+    expect(saved.interfaceScale).toBe(120);
+  });
+
+  it("apply_interface_scale_sets_the_root_multiplier", () => {
+    applyInterfaceScale(120);
+    expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("1.2");
+    applyInterfaceScale(60);
+    expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("0.9");
   });
 });
 

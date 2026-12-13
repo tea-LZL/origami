@@ -25,6 +25,11 @@
             scale = Math.min(150, Math.max(85, Math.round(scale))) / 100;
             document.documentElement.style.setProperty("--ui-font-scale", String(scale));
           }
+          var uiScale = saved.interfaceScale;
+          if (typeof uiScale === "number" && isFinite(uiScale)) {
+            uiScale = Math.min(140, Math.max(90, Math.round(uiScale))) / 100;
+            document.documentElement.style.setProperty("--ui-scale", String(uiScale));
+          }
         } catch (error) {
           document.documentElement.dataset.theme = "light";
         }

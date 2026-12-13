@@ -248,6 +248,18 @@
         </label>
 
         <label>
+          Interface scale
+          <Select
+            value={String(app.value.interfaceScale)}
+            ariaLabel="Interface scale"
+            options={[...new Set([90, 100, 110, 120, 130, 140, app.value.interfaceScale])]
+              .sort((a, b) => a - b)
+              .map((v) => ({ value: String(v), label: `${v}%` }))}
+            onValueChange={(scale) => setPreferences({ interfaceScale: Number(scale) })}
+          />
+        </label>
+
+        <label>
           Workspace layout
           <Select
             value={app.value.layout}

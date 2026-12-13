@@ -23,8 +23,8 @@
     position: absolute;
     left: -3px;
     top: -3px;
-    width: 28px;
-    height: 28px;
+    width: var(--control-md);
+    height: var(--control-md);
     display: grid;
     place-items: center;
     cursor: pointer;

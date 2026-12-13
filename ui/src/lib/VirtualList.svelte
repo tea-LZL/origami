@@ -205,7 +205,7 @@
     background: transparent;
     border: none;
     border-bottom: 1px solid color-mix(in oklab, var(--border) 82%, var(--paper-highlight));
-    padding: 8px 12px;
+    padding: var(--space-4) var(--space-5);
     color: var(--fg);
     cursor: pointer;
     transition: none;

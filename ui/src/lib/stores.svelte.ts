@@ -94,6 +94,20 @@ export function applyFontScale(percent: number): void {
   document.documentElement.style.setProperty("--ui-font-scale", String(scale / 100));
 }
 
+/** Interface scale bounds, in percent of the spacing/control base. */
+export const INTERFACE_SCALE_MIN = 90;
+export const INTERFACE_SCALE_MAX = 140;
+export const INTERFACE_SCALE_DEFAULT = 110;
+
+/**
+ * Apply the interface-scale preference as the root `--ui-scale` multiplier
+ * consumed by `--control-*` and `--space-*`. Text stays on `--ui-font-scale`.
+ */
+export function applyInterfaceScale(percent: number): void {
+  const scale = Math.min(INTERFACE_SCALE_MAX, Math.max(INTERFACE_SCALE_MIN, Math.round(percent)));
+  document.documentElement.style.setProperty("--ui-scale", String(scale / 100));
+}
+
 export type WorkspaceLayout = "three-pane" | "two-pane" | "reading";
 
 export interface ComposerAttachment {
@@ -164,6 +178,7 @@ export interface State {
   markReadDelay: number;
   messageZoom: number;
   fontScale: number;
+  interfaceScale: number;
   /** Seconds to hold a send so it can be undone (0 disables). */
   sendDelay: number;
   /** Progressively cache display bodies for the whole mailbox. */
@@ -225,6 +240,7 @@ const initial: State = {
   markReadDelay: 0,
   messageZoom: 100,
   fontScale: 100,
+  interfaceScale: INTERFACE_SCALE_DEFAULT,
   sendDelay: 5,
   offlineCache: false,
   syncing: false,
@@ -414,6 +430,7 @@ function loadPreferences() {
       markReadDelay: clampMarkReadDelay(saved.markReadDelay),
       messageZoom: bounded(saved.messageZoom, 100, 50, 300),
       fontScale: bounded(saved.fontScale, 100, FONT_SCALE_MIN, FONT_SCALE_MAX),
+      interfaceScale: bounded(saved.interfaceScale, INTERFACE_SCALE_DEFAULT, INTERFACE_SCALE_MIN, INTERFACE_SCALE_MAX),
       sendDelay: clampSendDelay(saved.sendDelay),
       offlineCache: typeof saved.offlineCache === "boolean" ? saved.offlineCache : false,
     });
@@ -436,13 +453,14 @@ function savePreferences() {
     markReadDelay: app.value.markReadDelay,
     messageZoom: app.value.messageZoom,
     fontScale: app.value.fontScale,
+    interfaceScale: app.value.interfaceScale,
     sendDelay: app.value.sendDelay,
     offlineCache: app.value.offlineCache,
   }));
 }
 
 export function setPreferences(
-  preferences: Partial<Pick<State, "theme" | "density" | "motion" | "markReadDelay" | "messageZoom" | "fontScale" | "sendDelay" | "offlineCache">>,
+  preferences: Partial<Pick<State, "theme" | "density" | "motion" | "markReadDelay" | "messageZoom" | "fontScale" | "interfaceScale" | "sendDelay" | "offlineCache">>,
 ) {
   const patchable = { ...preferences } as typeof preferences;
   if ("markReadDelay" in patchable) patchable.markReadDelay = clampMarkReadDelay(patchable.markReadDelay);
@@ -455,6 +473,14 @@ export function setPreferences(
       app.value.fontScale,
       FONT_SCALE_MIN,
       FONT_SCALE_MAX,
+    );
+  }
+  if ("interfaceScale" in patchable) {
+    patchable.interfaceScale = bounded(
+      patchable.interfaceScale,
+      app.value.interfaceScale,
+      INTERFACE_SCALE_MIN,
+      INTERFACE_SCALE_MAX,
     );
   }
   if ("messageZoom" in patchable) {

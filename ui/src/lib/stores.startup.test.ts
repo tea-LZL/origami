@@ -76,6 +76,17 @@ describe("startup folder restoration", () => {
     listEnvelopes.mockReset().mockResolvedValue([]);
   });
 
+  it("defaults_the_interface_scale_when_unset", async () => {
+    await bootstrap();
+    expect(app.value.interfaceScale).toBe(110);
+  });
+
+  it("clamps_a_saved_interface_scale_on_bootstrap", async () => {
+    localStorage.setItem("origami-preferences", JSON.stringify({ interfaceScale: 999 }));
+    await bootstrap();
+    expect(app.value.interfaceScale).toBe(140);
+  });
+
   it("surfaces_a_recovery_notice_from_startup", async () => {
     vi.mocked(api.startupNotice).mockResolvedValue(
       "Local database was corrupt; a fresh database was created.",

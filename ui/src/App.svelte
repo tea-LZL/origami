@@ -4,6 +4,7 @@
   import {
     app,
     applyFontScale,
+    applyInterfaceScale,
     applyThemePreference,
     bootstrap,
     commitPaneWidth,
@@ -79,6 +80,7 @@
     root.dataset.density = app.value.density;
     root.dataset.motion = app.value.motion;
     applyFontScale(app.value.fontScale);
+    applyInterfaceScale(app.value.interfaceScale);
   });
 
   onMount(async () => {
@@ -303,7 +305,7 @@
     animation: surface-in var(--transition-fast) both;
   }
   .send-hold button {
-    min-height: 26px;
+    min-height: var(--control-md);
     padding: 3px 10px;
     border-radius: 999px;
     background: color-mix(in oklab, var(--accent) 14%, transparent);
@@ -312,8 +314,8 @@
   }
   .send-hold button:hover { background: color-mix(in oklab, var(--accent) 22%, transparent); }
   .fab {
-    min-width: 56px;
-    height: 44px;
+    min-width: calc(56px * var(--ui-scale));
+    height: calc(44px * var(--ui-scale));
     padding: 0 16px;
      border-radius: var(--radius-sm);
     background: var(--accent);
@@ -366,6 +368,7 @@
     font-size: var(--fs-12);
   }
   .undo-toast button {
+    min-height: var(--control-md);
     padding: 4px 8px;
     border-radius: 4px;
     background: var(--accent);
