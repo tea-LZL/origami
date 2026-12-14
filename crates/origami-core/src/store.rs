@@ -150,6 +150,59 @@ fn wal_is_dirty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Above this size a crash-triggered integrity check runs in the background so
+/// startup is not blocked by a full scan of a large mail cache. The check is
+/// not skipped: it still runs, and a failure forces a synchronous check (with
+/// the normal recovery path) on the next launch.
+const SYNC_QUICK_CHECK_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Marker written when a deferred check finds a problem; the next launch then
+/// runs the check synchronously even for a large database.
+fn force_check_marker(path: &Path) -> PathBuf {
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(".needs-check");
+    PathBuf::from(marker)
+}
+
+/// A check that would scan more than `limit` bytes is deferred unless it is
+/// forced (recovery retry or a marker from a failed background check).
+fn should_defer_integrity_check(
+    needs_check: bool,
+    forced: bool,
+    marker: bool,
+    db_size: u64,
+    limit: u64,
+) -> bool {
+    needs_check && !forced && !marker && db_size > limit
+}
+
+/// Run `quick_check` off the startup path on its own read-only connection.
+/// Corruption writes the marker so the next launch recovers synchronously.
+fn spawn_deferred_integrity_check(path: PathBuf) {
+    std::thread::spawn(move || {
+        let result = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|conn| conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0)));
+        match result {
+            Ok(problem) if problem.eq_ignore_ascii_case("ok") => {}
+            Ok(problem) => {
+                tracing::error!(?path, %problem, "background database integrity check failed");
+                let _ = std::fs::write(force_check_marker(&path), b"1");
+            }
+            Err(error) if is_corruption(&error) => {
+                tracing::error!(?path, %error, "background database integrity check found corruption");
+                let _ = std::fs::write(force_check_marker(&path), b"1");
+            }
+            Err(error) => {
+                // Busy/locked/IO errors are not corruption; do not force recovery.
+                tracing::warn!(?path, %error, "background database integrity check could not run");
+            }
+        }
+    });
+}
+
 fn is_corruption(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -188,14 +241,38 @@ fn open_integrity_checked(path: &Path) -> Result<(Connection, Option<String>)> {
             Err(error) => return Err(error.into()),
         };
 
-        let check = force_check || wal_is_dirty(path) || (version > 0 && version < SCHEMA_VERSION);
+        let marker = force_check_marker(path);
+        let marker_present = marker.exists();
+        let forced = force_check || marker_present;
+        let check = forced || wal_is_dirty(path) || (version > 0 && version < SCHEMA_VERSION);
         if !check {
+            return Ok((conn, recovery));
+        }
+        let db_size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        if should_defer_integrity_check(
+            check,
+            forced,
+            marker_present,
+            db_size,
+            SYNC_QUICK_CHECK_MAX_BYTES,
+        ) {
+            tracing::info!(
+                ?path,
+                db_size,
+                "deferring database integrity check past startup"
+            );
+            spawn_deferred_integrity_check(path.to_path_buf());
             return Ok((conn, recovery));
         }
 
         let problem = match conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
         {
-            Ok(result) if result.eq_ignore_ascii_case("ok") => return Ok((conn, recovery)),
+            Ok(result) if result.eq_ignore_ascii_case("ok") => {
+                if marker_present {
+                    let _ = std::fs::remove_file(&marker);
+                }
+                return Ok((conn, recovery));
+            }
             Ok(result) => result,
             Err(error) if is_corruption(&error) => error.to_string(),
             Err(error) => return Err(error.into()),
@@ -1532,12 +1609,29 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Flush the WAL on shutdown so a hard kill right after leaves a clean
-    /// checkpointed database.
+    /// Flush the WAL on shutdown so the next launch finds a checkpointed
+    /// database and skips the integrity scan. A busy checkpoint (a reader still
+    /// holding a snapshot) is retried briefly instead of being ignored.
     pub fn shutdown_flush(&self) -> Result<()> {
         let conn = self.conn()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-        Ok(())
+        let mut last = (0i64, 0i64);
+        for attempt in 0..20 {
+            let (busy, log, checkpointed): (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            if busy == 0 {
+                return Ok(());
+            }
+            last = (log, checkpointed);
+            if attempt < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        Err(Error::Backend(format!(
+            "WAL checkpoint stayed busy ({} of {} frames checkpointed)",
+            last.1, last.0
+        )))
     }
 
     /// Highest server UID stored for a folder (0 when empty).
@@ -4075,6 +4169,71 @@ mod tests {
                     .starts_with("db.sqlite3.corrupt-")
             });
         assert!(quarantined, "the corrupt file was preserved, not deleted");
+    }
+
+    #[test]
+    fn deferred_check_policy_keeps_affordable_checks_synchronous() {
+        let limit = 512 * 1024 * 1024;
+        assert!(
+            should_defer_integrity_check(true, false, false, 2_000_000_000, limit),
+            "a large crash-triggered check is deferred"
+        );
+        assert!(
+            !should_defer_integrity_check(true, true, false, 2_000_000_000, limit),
+            "a forced check (recovery retry or marker) is never deferred"
+        );
+        assert!(
+            !should_defer_integrity_check(true, false, true, 2_000_000_000, limit),
+            "a marker left by a failed background check forces the next check"
+        );
+        assert!(
+            !should_defer_integrity_check(true, false, false, 10_000_000, limit),
+            "a small database is checked synchronously"
+        );
+        assert!(
+            !should_defer_integrity_check(false, false, false, 2_000_000_000, limit),
+            "no trigger means no check at all"
+        );
+    }
+
+    #[test]
+    fn shutdown_flush_truncates_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE flush_probe (value INTEGER);
+                 INSERT INTO flush_probe VALUES (1);",
+            )
+            .unwrap();
+        assert!(wal_is_dirty(&path), "a write leaves committed WAL frames");
+
+        store.shutdown_flush().expect("checkpoint on shutdown");
+
+        assert!(
+            !wal_is_dirty(&path),
+            "shutdown leaves the WAL checkpointed, so the next launch skips quick_check"
+        );
+    }
+
+    #[test]
+    fn successful_check_clears_the_force_check_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        std::fs::write(&path, b"definitely not a sqlite database").unwrap();
+        std::fs::write(force_check_marker(&path), b"1").unwrap();
+
+        let store = Store::open(&path).expect("recover from a corrupt database");
+        assert!(store.recovery_notice().is_some(), "recovery is surfaced");
+        drop(store);
+
+        assert!(
+            !force_check_marker(&path).exists(),
+            "a completed check clears the marker instead of forcing every launch"
+        );
     }
 
     #[test]

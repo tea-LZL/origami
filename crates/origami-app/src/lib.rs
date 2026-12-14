@@ -168,11 +168,7 @@ pub fn run() {
                         if event.id == open_id {
                             show_main_window(app);
                         } else if event.id == quit_id {
-                            let state = app.state::<state::AppState>();
-                            state.stop_all_sync();
-                            if let Err(error) = state.store.shutdown_flush() {
-                                tracing::warn!("wal checkpoint on quit failed: {error}");
-                            }
+                            app.state::<state::AppState>().shutdown();
                             app.exit(0);
                         }
                     })
@@ -424,8 +420,18 @@ pub fn run() {
             commands::get_account_settings,
             commands::update_account,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Origami");
+        .build(tauri::generate_context!())
+        .expect("error while building Origami")
+        .run(|app, event| {
+            // Cover every exit path, not just tray quit: Tauri ends the process
+            // with std::process::exit, so this is the last chance to checkpoint.
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                app.state::<state::AppState>().shutdown();
+            }
+        });
 }
 
 #[cfg(test)]

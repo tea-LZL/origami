@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,7 @@ pub struct AppState {
     pub(crate) backends: BackendPool,
     pub startup_notice: Option<String>,
     prefetch_started: std::sync::Once,
+    shutdown_done: AtomicBool,
 }
 
 /// Thunderbird's cached-connection model: keep a few authenticated IMAP
@@ -240,6 +242,7 @@ impl AppState {
             backends: BackendPool::default(),
             startup_notice,
             prefetch_started: std::sync::Once::new(),
+            shutdown_done: AtomicBool::new(false),
         })
     }
 
@@ -413,6 +416,19 @@ impl AppState {
             self.stop_account_sync(&id);
         }
         self.syncing_accounts.lock().unwrap().clear();
+    }
+
+    /// One-shot graceful shutdown: stop the workers, then checkpoint the WAL so
+    /// the next launch opens a clean database and skips the integrity scan.
+    /// Idempotent - exit hooks can call it from more than one path.
+    pub fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.stop_all_sync();
+        if let Err(error) = self.store.shutdown_flush() {
+            tracing::warn!("wal checkpoint on quit failed: {error}");
+        }
     }
 
     /// Clear the error for an account.
