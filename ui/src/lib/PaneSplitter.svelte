@@ -96,7 +96,6 @@
     position: absolute;
     inset: 0 4px;
     background: transparent;
-    transition: background var(--transition-fast);
   }
 
   .splitter:hover::after,

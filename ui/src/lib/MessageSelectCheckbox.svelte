@@ -29,7 +29,6 @@
     place-items: center;
     cursor: pointer;
     opacity: 0.55;
-    transition: opacity var(--transition-fast);
   }
   .select-paper {
     position: relative;
@@ -43,7 +42,6 @@
       inset 0 1px 0 var(--checkbox-glint),
       0 2px 5px rgba(49, 45, 38, 0.14);
     pointer-events: none;
-    transition: border-color var(--transition-fast), background-color var(--transition-fast), box-shadow var(--transition-fast);
   }
   .select-paper::before {
     content: "";

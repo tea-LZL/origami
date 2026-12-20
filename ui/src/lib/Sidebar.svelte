@@ -572,7 +572,6 @@
     border-radius: var(--radius-sm);
     font-size: var(--fs-11);
     opacity: 0;
-    transition: opacity var(--transition-fast), transform var(--transition-fast);
   }
   .account-header:hover .gear { opacity: 0.7; }
   .gear:focus-visible { opacity: 1; }
