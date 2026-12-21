@@ -1,10 +1,13 @@
 <script lang="ts">
   import {
     app,
+    clearIncomingPulse,
     clearMessageSelection,
     deleteSelectedPermanently,
+    emptyTrash,
     forwardAsAttachment,
     loadMoreEnvelopes,
+    markFolderAsRead,
     moveEnvelopeToRole,
     moveSelectedToFolder,
     moveSelectedToRole,
@@ -19,6 +22,7 @@
     setSelectedFlag,
     setSelectedKeyword,
     setUnreadOnly,
+    syncNow,
     toggleEnvelopeSelection,
     recordFolderScroll,
     restoredFolderScroll,
@@ -48,6 +52,10 @@
   let savedSearchName = $state("");
   let expandedThreads: string[] = $state([]);
   let moveDestination = $state<string | null>(null);
+  let selectAllEl = $state<HTMLInputElement | null>(null);
+  let overflowOpen = $state(false);
+  let overflowEl = $state<HTMLElement | null>(null);
+  let overflowButtonEl = $state<HTMLButtonElement | null>(null);
 
   type MenuRole = "Junk" | "Archive" | "Trash";
   let messageMenu: {
@@ -200,6 +208,67 @@
     newLabel = "";
   }
 
+  const allLoadedSelected = $derived(
+    app.value.envelopes.length > 0
+      && app.value.envelopes.every((envelope) => selectedIds.has(envelope.id)),
+  );
+  const someSelected = $derived(app.value.selectedMessageIds.length > 0);
+
+  $effect(() => {
+    if (selectAllEl) selectAllEl.indeterminate = someSelected && !allLoadedSelected;
+  });
+
+  $effect(() => {
+    if (!overflowOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (overflowEl?.contains(target) || overflowButtonEl?.contains(target)) return;
+      overflowOpen = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      overflowOpen = false;
+      overflowButtonEl?.focus();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  });
+
+  function refreshList() {
+    // A search is refreshed by re-running it; everything else re-syncs the
+    // open view through the same action the sidebar uses.
+    if (app.value.searchQuery.trim()) {
+      void searchMessages(app.value.searchQuery);
+      return;
+    }
+    void syncNow();
+  }
+
+  function markAllRead() {
+    const folder = selectedFolder;
+    if (folder) void markFolderAsRead(folder);
+  }
+
+  function runOverflowAction(action: () => void) {
+    overflowOpen = false;
+    action();
+    // The menu unmounts with the action; put focus back on its trigger.
+    overflowButtonEl?.focus();
+  }
+
+  /** The row the keyboard is on, falling back to the open message. */
+  function focusedEnvelope(event: KeyboardEvent): Envelope | null {
+    const row = (event.target as Element | null)?.closest<HTMLElement>("[data-item-id]");
+    const id = row?.dataset.itemId;
+    return (id ? app.value.envelopes.find((item) => item.id === id) : null)
+      ?? app.value.selectedEnvelope;
+  }
+
   function onKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || app.value.activeComposerId !== null) return;
     const target = event.target as Element | null;
@@ -229,6 +298,21 @@
       if ((threadCounts.get(threadKey(selected)) ?? 1) > 1) {
         event.preventDefault();
         toggleThread(selected);
+        return;
+      }
+    }
+    if (
+      event.key.toLowerCase() === "s"
+      && !event.metaKey
+      && !event.ctrlKey
+      && !event.altKey
+      && !event.shiftKey
+      && !event.repeat
+    ) {
+      const envelope = focusedEnvelope(event);
+      if (envelope) {
+        event.preventDefault();
+        void setEnvelopeFlag(envelope, "Flagged", !envelope.flags.includes("Flagged"));
         return;
       }
     }
@@ -283,6 +367,14 @@
     return !e.flags.includes("Seen");
   }
 
+  /** Below the narrow breakpoint the list and reader share one page, so
+      activating a row opens the reader instead of selecting beside it. */
+  function narrowWidth(): boolean {
+    return typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(max-width: 760px)").matches;
+  }
+
   function onRowSelect(envelope: Envelope, event: MouseEvent | KeyboardEvent) {
     const target = event.target as Element | null;
     if (target?.closest(".select-control")) {
@@ -295,12 +387,24 @@
       toggleThread(envelope);
       return;
     }
+    if (target?.closest(".star-control")) {
+      event.stopPropagation();
+      void setEnvelopeFlag(envelope, "Flagged", !envelope.flags.includes("Flagged"));
+      return;
+    }
     if (event.shiftKey) {
       toggleEnvelopeSelection(envelope, true);
       selectEnvelope(envelope);
     } else if (event.metaKey || event.ctrlKey) {
       toggleEnvelopeSelection(envelope);
       selectEnvelope(envelope);
+    } else if (narrowWidth()) {
+      // Record the live scroll before the reader replaces the list: the
+      // scroll handler is rAF-coalesced, so a click right after a scroll
+      // could otherwise snapshot a stale position.
+      const scroller = listEl?.querySelector<HTMLElement>(".virtual");
+      if (scroller) recordFolderScroll(scroller.scrollTop);
+      openEnvelopeFullApp(envelope);
     } else {
       selectEnvelopeExclusive(envelope);
     }
@@ -308,7 +412,7 @@
 
   function onRowOpen(envelope: Envelope, event: MouseEvent | KeyboardEvent) {
     const target = event.target as Element | null;
-    if (target?.closest(".select-control, .thread-count")) return;
+    if (target?.closest(".select-control, .thread-count, .star-control")) return;
     // Full-app reader: drop both panes so the message owns the window.
     openEnvelopeFullApp(envelope);
   }
@@ -347,16 +451,6 @@
         : app.value.unifiedInbox ? "Unified Inbox" : selectedFolder?.name ?? "Messages"}</h1>
     </div>
     <div class="header-actions">
-      <button
-        type="button"
-        class="layout-button"
-        class:pressed={app.value.unreadOnly}
-        aria-pressed={app.value.unreadOnly}
-        title={app.value.unreadOnly ? "Show all messages" : "Show unread only"}
-        onclick={() => void setUnreadOnly(!app.value.unreadOnly)}
-      >
-        Unread
-      </button>
       <span
         class="message-count"
         title={`${headerCount} ${app.value.unreadOnly ? "unread" : "messages"}`}
@@ -395,6 +489,89 @@
       {/each}
     </div>
   {/if}
+  <div class="list-toolbar" role="toolbar" aria-label="Message list actions">
+    <input
+      class="select-all"
+      type="checkbox"
+      aria-label="Select all messages"
+      bind:this={selectAllEl}
+      checked={allLoadedSelected}
+      disabled={app.value.envelopes.length === 0 || app.value.selectingAll}
+      onchange={(event) => {
+        if (event.currentTarget.checked) void selectAllMessages();
+        else clearMessageSelection();
+      }}
+    />
+    <button
+      type="button"
+      class="toolbar-button"
+      title="Refresh"
+      aria-label="Refresh messages"
+      disabled={app.value.envelopesLoading || app.value.syncing}
+      onclick={() => void refreshList()}
+    >
+      <svg class="toolbar-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <path d="M13 8a5 5 0 1 1-1.5-3.6" />
+        <path d="M13 2.5V5h-2.5" />
+      </svg>
+    </button>
+    <button
+      type="button"
+      class="layout-button"
+      class:pressed={app.value.unreadOnly}
+      aria-pressed={app.value.unreadOnly}
+      title={app.value.unreadOnly ? "Show all messages" : "Show unread only"}
+      onclick={() => void setUnreadOnly(!app.value.unreadOnly)}
+    >
+      Unread
+    </button>
+    <span class="toolbar-spacer"></span>
+    <button
+      type="button"
+      class="toolbar-button"
+      title="More list actions"
+      aria-label="More list actions"
+      aria-expanded={overflowOpen}
+      bind:this={overflowButtonEl}
+      onclick={() => overflowOpen = !overflowOpen}
+    >
+      <svg class="toolbar-icon dots" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <circle cx="3" cy="8" r="1.3" />
+        <circle cx="8" cy="8" r="1.3" />
+        <circle cx="13" cy="8" r="1.3" />
+      </svg>
+    </button>
+    {#if overflowOpen}
+      <div
+        class="overflow-menu"
+        role="group"
+        aria-label="More list actions"
+        bind:this={overflowEl}
+        onfocusout={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (next && (overflowEl?.contains(next) || overflowButtonEl?.contains(next))) return;
+          overflowOpen = false;
+        }}
+      >
+        <button type="button" onclick={() => runOverflowAction(() => void selectAllMessages())}>
+          Select all messages
+        </button>
+        {#if selectedFolder && !app.value.searchQuery.trim()}
+          <button type="button" onclick={() => runOverflowAction(markAllRead)}>
+            Mark all as read
+          </button>
+        {/if}
+        {#if selectedFolder?.role === "Trash" && !app.value.searchQuery.trim()}
+          <button type="button" onclick={() => runOverflowAction(emptyTrash)}>
+            Empty Trash
+          </button>
+        {/if}
+        <button type="button" onclick={() => runOverflowAction(() => void syncNow())}>
+          Sync mail now
+        </button>
+      </div>
+    {/if}
+  </div>
   {#if app.value.selectedMessageIds.length > 0}
     <div class="bulk-bar" role="toolbar" aria-label="Selected messages">
       <strong>{app.value.selectedMessageIds.length} selected</strong>
@@ -484,6 +661,8 @@
         restoreScroll={restoredFolderScroll()}
         restoreKey={app.value.selectedFolderId ?? ""}
         onScrollPosition={recordFolderScroll}
+        isPulsing={(item) => app.value.incomingPulseIds.includes(item.id)}
+        onPulseEnd={(item) => clearIncomingPulse(item.id)}
       >
         {#snippet render(item: Envelope)}
           {@const count = threadCounts.get(threadKey(item)) ?? 1}
@@ -500,6 +679,16 @@
                 {#each highlightSearchText(sender, app.value.searchQuery) as part}
                   <span class:search-match={part.match}>{part.text}</span>
                 {/each}
+              </span>
+              <span
+                class="star-control"
+                class:flagged={item.flags.includes("Flagged")}
+                title={titled("star", item.flags.includes("Flagged") ? "Unstar" : "Star")}
+              >
+                <span class="sr-only">{item.flags.includes("Flagged") ? "Starred" : "Not starred"}</span>
+                <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                  <path d="M10 2.5l2.35 4.76 5.25.76-3.8 3.7.9 5.23L10 14.47l-4.7 2.48.9-5.23-3.8-3.7 5.25-.76z" />
+                </svg>
               </span>
               <span class="date" title={formatMessageDate(item.date)}>{formatListDate(item.date)}</span>
             </div>
@@ -663,6 +852,74 @@
   }
   .saved-searches button { min-height: var(--control-md); padding: 3px 6px; color: var(--fg-muted); }
   .saved-searches button:last-child { padding-left: 1px; }
+  .list-toolbar {
+    position: relative;
+    min-height: 38px;
+    padding: 3px 8px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    background: var(--bg-raised);
+  }
+  .select-all {
+    width: 16px;
+    height: 16px;
+    margin: 0 4px 0 2px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .select-all:disabled { opacity: 0.45; cursor: not-allowed; }
+  .toolbar-spacer { flex: 1 1 auto; }
+  .toolbar-button {
+    min-width: var(--control-md);
+    min-height: var(--control-md);
+    padding: 4px;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-muted);
+  }
+  .toolbar-button:hover:not(:disabled) { background: var(--bg-sunken); color: var(--fg); }
+  .toolbar-button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .toolbar-icon {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .toolbar-icon.dots { fill: currentColor; stroke: none; }
+  .overflow-menu {
+    position: absolute;
+    top: calc(100% - 1px);
+    right: 6px;
+    z-index: 30;
+    min-width: 180px;
+    padding: 5px;
+    display: grid;
+    gap: 1px;
+    background: var(--glass-strong);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-float);
+    animation: surface-in var(--transition-fast) both;
+  }
+  .overflow-menu button {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    text-align: left;
+    font-size: var(--fs-12);
+    color: var(--fg);
+  }
+  .overflow-menu button:hover,
+  .overflow-menu button:focus-visible {
+    background: color-mix(in oklab, var(--accent) 12%, var(--bg-sunken));
+  }
   .bulk-bar {
     min-height: 40px;
     padding: 6px 9px;
@@ -762,15 +1019,54 @@
   }
   :global(.empty-art) { width: 82px; margin-inline: auto; opacity: 0.72; }
   .row-content { position: relative; display: flex; flex-direction: column; gap: 2px; padding-left: calc(34px * var(--ui-scale)); }
-  .top { display: flex; justify-content: space-between; gap: 8px; line-height: 1.25; }
-  .from { font-size: var(--fs-13); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* One-shot arrival pulse. The overlay fades out instead of animating the
+     row background, so the unread/active/checked background is never
+     disturbed; the class is dropped on animationend (and by a store
+     fallback timer for rows outside the virtual window). */
+  :global(.row.pulse::after) {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: color-mix(in oklab, var(--accent) 22%, transparent);
+    pointer-events: none;
+    animation: incoming-pulse 600ms ease-out;
+  }
+  @keyframes incoming-pulse {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  .top { display: flex; align-items: center; gap: 6px; line-height: 1.25; }
+  .from { flex: 1 1 auto; min-width: 0; font-size: var(--fs-13); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .search-match {
     padding: 0 2px;
     border-radius: 3px;
     background: color-mix(in oklab, var(--accent) 20%, transparent);
     color: var(--fg);
   }
-  .date { font-size: var(--fs-11); color: var(--fg-muted); white-space: nowrap; }
+  .date { flex-shrink: 0; font-size: var(--fs-11); color: var(--fg-muted); white-space: nowrap; }
+  .star-control {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-subtle);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity var(--transition-fast), color var(--transition-fast);
+  }
+  .star-control svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linejoin: round;
+  }
+  .star-control:hover { color: var(--accent); }
+  .star-control.flagged { opacity: 1; color: var(--accent); }
+  .star-control.flagged svg { fill: currentColor; }
   .subject { font-size: var(--fs-12); line-height: 1.35; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .unread .from, .unread .subject { font-weight: 700; color: var(--fg); }
   /* The accent-tinted hover/selection background lightens the row, so muted
@@ -781,10 +1077,18 @@
   :global(.row.active) .subject,
   :global(.row.checked) .date,
   :global(.row.checked) .subject { color: var(--fg); }
-  /* The bulk-select affordance stays quiet until the row is touched. */
+  /* The bulk-select and star affordances stay quiet until the row is touched,
+     including keyboard focus so they are never hover-only. */
   :global(.row:hover) :global(.select-control),
+  :global(.row:focus-visible) :global(.select-control),
+  :global(.row:focus-within) :global(.select-control),
   :global(.row.active) :global(.select-control),
   :global(.row.checked) :global(.select-control) { opacity: 1; }
+  :global(.row:hover) .star-control,
+  :global(.row:focus-visible) .star-control,
+  :global(.row:focus-within) .star-control,
+  :global(.row.active) .star-control,
+  :global(.row.checked) .star-control { opacity: 1; }
   .unread-pip {
     position: absolute;
     left: calc(26px * var(--ui-scale));

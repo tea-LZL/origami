@@ -13,6 +13,7 @@ use origami_core::model::{Envelope, Flag, Mailbox, MailboxRole, OutboxEntry, Out
 use origami_core::oauth::{OAuthProvider, OAuthTokens};
 use origami_core::provider_hints;
 use origami_core::rules::{Rule, RuleAction};
+use origami_core::verification_code::{extract_verification_code, VerificationCode};
 use origami_core::MailBackend;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -408,6 +409,7 @@ pub struct MessageDto {
     pub attachments: Vec<AttachmentMeta>,
     pub parts: Vec<MimePart>,
     pub parse_warnings: Vec<String>,
+    pub verification_code: Option<VerificationCode>,
 }
 
 fn message_dto(
@@ -421,6 +423,8 @@ fn message_dto(
         .get_envelope(folder_id, server_uid)
         .map_err(err)?
         .ok_or("envelope not found")?;
+    let verification_code =
+        extract_verification_code(parsed.text.as_deref(), parsed.html.as_deref());
     Ok(MessageDto {
         envelope,
         text: parsed.text,
@@ -429,6 +433,7 @@ fn message_dto(
         attachments: parsed.attachments,
         parts: parsed.parts,
         parse_warnings: parsed.parse_warnings,
+        verification_code,
     })
 }
 
@@ -2795,6 +2800,55 @@ mod tests {
         assert!(!same_uid_generation(Some(7), Some(8)));
         assert!(!same_uid_generation(None, Some(7)));
         assert!(!same_uid_generation(Some(7), None));
+    }
+
+    #[test]
+    fn message_dto_serializes_the_verification_code() {
+        use origami_core::model::{Address, Envelope};
+        use origami_core::verification_code::CodeSource;
+
+        let dto = |verification_code| MessageDto {
+            envelope: Envelope {
+                id: "message".into(),
+                mailbox_id: "inbox".into(),
+                subject: "Your code".into(),
+                from: vec![Address {
+                    name: None,
+                    addr: "noreply@example.org".into(),
+                }],
+                to: vec![],
+                date: None,
+                received_at: None,
+                flags: vec![],
+                has_attachment: false,
+                size: 100,
+                server_uid: Some(7),
+                message_id: Some("code@example.org".into()),
+                thread_id: None,
+                keywords: vec![],
+                sources: vec![],
+            },
+            text: None,
+            html: None,
+            headers: MessageHeaders::default(),
+            attachments: vec![],
+            parts: vec![],
+            parse_warnings: vec![],
+            verification_code,
+        };
+
+        let with_code = serde_json::to_value(dto(Some(VerificationCode {
+            code: "181083".into(),
+            source: CodeSource::Text,
+        })))
+        .unwrap();
+        assert_eq!(
+            with_code["verificationCode"],
+            serde_json::json!({ "code": "181083", "source": "text" })
+        );
+
+        let without_code = serde_json::to_value(dto(None)).unwrap();
+        assert_eq!(without_code["verificationCode"], serde_json::Value::Null);
     }
 
     #[test]

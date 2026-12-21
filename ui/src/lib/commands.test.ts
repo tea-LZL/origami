@@ -73,6 +73,7 @@ function loadedMessage(id: string): MessageDto {
     attachments: [],
     parts: [],
     parseWarnings: [],
+    verificationCode: null,
   };
 }
 

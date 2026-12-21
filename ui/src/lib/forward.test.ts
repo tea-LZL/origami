@@ -57,6 +57,7 @@ function message(overrides: Partial<MessageDto> = {}): MessageDto {
     attachments: [inlineImage, fileAttachment],
     parts: [],
     parseWarnings: [],
+    verificationCode: null,
     ...overrides,
   };
 }

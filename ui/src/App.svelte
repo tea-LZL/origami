@@ -38,10 +38,16 @@
   let info: AppInfo | null = $state(null);
   let addAccount: { show: () => void } | null = $state(null);
   let ComposePaneComponent: Component | null = $state(null);
+  // True while the compose pane is on screen, including the ~120 ms exit
+  // transition after activeComposer clears. Set from an effect, so on the
+  // render that clears activeComposer it is still true from the previous
+  // state and the pane is never unmounted mid-transition.
+  let composeMounted = $state(false);
   const activeComposer = $derived(
     app.value.composerSessions.find((session) => session.id === app.value.activeComposerId)
       ?? null,
   );
+  const composerVisible = $derived(activeComposer !== null || composeMounted);
   let now = $state(Date.now());
   const heldSends = $derived(
     Object.entries(app.value.heldSends).map(([id, deadline]) => ({
@@ -72,6 +78,17 @@
         ComposePaneComponent = module.default;
       });
     }
+  });
+
+  // Hold the compose pane mounted for its exit transition, then let it go.
+  // The timeout is the fallback for when no transitionend arrives.
+  $effect(() => {
+    if (activeComposer) {
+      composeMounted = true;
+      return;
+    }
+    const timer = setTimeout(() => (composeMounted = false), 120);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -164,8 +181,6 @@
         class="pane-row"
         class:two-pane={app.value.sidebarCollapsed}
         class:reading={app.value.listCollapsed}
-        class:message-active={app.value.selectedEnvelope !== null}
-        class:composer-active={activeComposer !== null}
         style={`--sidebar-width: ${app.value.sidebarWidth}px; --thread-width: ${app.value.threadListWidth}px;`}
       >
         {#if !app.value.sidebarCollapsed}
@@ -191,21 +206,30 @@
           />
         {/if}
         <div class="read-column">
-          <div class="read-surface" class:read-hidden={activeComposer !== null}>
+          <div class="read-surface">
             <MessageView />
           </div>
-          {#if ComposePaneComponent && activeComposer}
-            <ComposePaneComponent />
+        </div>
+      </div>
+      <!-- The composer floats above the workspace: it never displaces the
+           reader, and at narrow widths it becomes a sheet over the content. -->
+      {#if app.value.composerSessions.length > 0 || composerVisible}
+        <div class="compose-layer" class:open={composerVisible}>
+          {#if ComposePaneComponent && composerVisible}
+            <ComposePaneComponent
+              open={activeComposer !== null}
+              onclosed={() => (composeMounted = false)}
+            />
           {/if}
           <ComposeTabs />
         </div>
-      </div>
+      {/if}
     {/if}
   </main>
 
   {#if info && app.value.ready && app.value.accounts.length > 0
     && activeComposer === null}
-    <div class="compose-dock">
+    <div class="compose-dock" class:with-sessions={app.value.composerSessions.length > 0}>
       {#if heldSends.length > 0}
         <div class="send-holds">
           {#each heldSends as send (send.id)}
@@ -269,7 +293,34 @@
     to { opacity: 1; transform: translateY(0); }
   }
   .read-surface { flex: 1; min-height: 0; display: flex; }
-  .read-hidden { display: none; }
+  /* Composer overlay: a floating panel in wide layouts, a sheet at narrow
+     widths. Pointer events pass through the empty parts of the layer, so the
+     reader underneath stays fully usable while composing. */
+  .compose-layer {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: stretch;
+    width: min(560px, 46vw);
+    max-height: calc(100vh - var(--titlebar-height) - 48px);
+    pointer-events: none;
+  }
+  .compose-layer > :global(*) { pointer-events: auto; }
+  /* Minimized: the surface collapses to the tab bar. */
+  .compose-layer:not(.open) {
+    width: auto;
+    min-width: 220px;
+    max-width: min(560px, 46vw);
+  }
+  .compose-layer:not(.open) :global(.compose-tabs) {
+    border-top: none;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-panel);
+  }
    .loading, .empty {
     flex: 1; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 12px;
@@ -282,6 +333,8 @@
    .empty h2 { margin: 4px 0 0; color: var(--fg); font: 400 clamp(26px, 4vw, 36px)/1.06 var(--font-display); letter-spacing: -0.025em; }
    .empty p { max-width: 420px; margin: 0; line-height: 1.6; }
   .compose-dock {
+    /* Height of the minimized tab strip: tab row + 4px top padding + border. */
+    --compose-tabs-height: calc(var(--control-lg) + 5px);
     position: fixed;
     right: 24px;
     bottom: 24px;
@@ -289,6 +342,12 @@
     display: flex;
     align-items: flex-end;
     gap: 10px;
+  }
+  /* With drafts minimized (or a send held), the tab bar owns the corner:
+     lift the compose button and the Undo pill above it instead of hiding
+     the primary action or letting the tab bar occlude Undo. */
+  .compose-dock.with-sessions {
+    bottom: calc(24px + var(--compose-tabs-height) + 8px);
   }
   .send-holds { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
   .send-hold {
@@ -410,14 +469,50 @@
       width: 100%;
       padding: 18px 16px;
     }
-    .pane-row:not(.reading):not(.message-active) :global(.message) {
+    /* Single-page flow: the list owns the width until reading mode replaces
+       it with the reader. A mere selection never hides the list, so Back can
+       leave the row selected. */
+    .pane-row:not(.reading) :global(.message) {
       display: none;
     }
-    .pane-row.message-active:not(.reading) :global(.threadlist) {
-      display: none;
+    /* Reader continuity: slide in from the right, back out on close. The
+       global reduced-motion switch disables both. */
+    .pane-row.reading :global(.message) {
+      animation: narrow-reader-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
     }
-    .pane-row.composer-active :global(.threadlist) {
-      display: none;
+    .pane-row.reading :global(.message.closing) {
+      animation: narrow-reader-out 140ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+    }
+    @keyframes narrow-reader-in {
+      from { opacity: 0; transform: translateX(8px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes narrow-reader-out {
+      from { opacity: 1; transform: translateX(0); }
+      to { opacity: 0; transform: translateX(8px); }
+    }
+    /* Narrow: the composer becomes a full sheet over the content area. */
+    .compose-layer,
+    .compose-layer:not(.open) {
+      right: 0;
+      bottom: 0;
+      width: auto;
+      min-width: 0;
+      max-width: none;
+      max-height: none;
+    }
+    .compose-layer.open {
+      inset: var(--titlebar-height) 0 0 0;
+    }
+    .compose-layer:not(.open) :global(.compose-tabs) {
+      border-radius: var(--radius-md) var(--radius-md) 0 0;
+    }
+    .compose-dock {
+      right: 16px;
+      bottom: 16px;
+    }
+    .compose-dock.with-sessions {
+      bottom: calc(16px + var(--compose-tabs-height) + 8px);
     }
     .fab {
       right: 16px;

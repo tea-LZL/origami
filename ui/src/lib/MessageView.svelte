@@ -59,6 +59,22 @@
   let busyIndex = $state<number | null>(null);
   let busyMode = $state<"view" | "open" | null>(null);
   let canvasColor = $state("#ffffff");
+  // Narrow reader exit: the class stays on for one 140 ms slide.
+  let closing = $state(false);
+  let closeTimer: ReturnType<typeof setTimeout> | null = null;
+  // Verification code copy confirmation. Only the id of the message whose
+  // code was copied is kept, never the code itself.
+  let copiedMessageId = $state<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  // Bumped on message change and unmount so a slow clipboard write can never
+  // resurrect a stale confirmation.
+  let copyGeneration = 0;
+
+  $effect(() => () => {
+    copyGeneration += 1;
+    if (closeTimer !== null) clearTimeout(closeTimer);
+    if (copyTimer !== null) clearTimeout(copyTimer);
+  });
 
   $effect(() => {
     if (typeof document === "undefined") return;
@@ -84,6 +100,15 @@
     if (typeof window === "undefined") return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
+      // A dialog opened above the reader owns Escape. App.svelte also closes
+      // these first, but checking here keeps the reader from backing out if
+      // listener registration order ever changes.
+      if (
+        app.value.commandPaletteOpen
+        || app.value.shortcutsOpen
+        || app.value.preferencesOpen
+        || app.value.outboxAccountId != null
+      ) return;
       if (preview) {
         event.preventDefault();
         preview = null;
@@ -184,6 +209,12 @@
     detailsOpen = false;
     remoteContentAllowed = false;
     preview = null;
+    copiedMessageId = null;
+    copyGeneration += 1;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
     refreshRemoteAllowlist();
   });
 
@@ -398,6 +429,13 @@
       .join(", ") ?? "";
   }
 
+  /** Avatar initial: the sender's name, else the address, else a placeholder. */
+  function senderInitial(): string {
+    const sender = headerEnvelope()?.from[0];
+    const label = sender?.name?.trim() || sender?.addr?.trim() || "";
+    return label ? label.charAt(0).toUpperCase() : "?";
+  }
+
   function addressText(addresses: { name: string | null; addr: string }[]): string {
     return addresses.map((address) => address.name
       ? `${address.name} <${address.addr}>`
@@ -411,17 +449,56 @@
   }
 
   function backToMessages() {
+    if (closing) return;
     const leavingFullApp = app.value.listCollapsed;
     if (app.value.activeComposerId !== null) minimizeComposer();
-    clearMessageView();
-    closeFullAppReader();
-    if (leavingFullApp) {
-      // The focused body unmounts with the reader; hand focus to the list so
-      // j/k and Enter keep working without a click.
-      void tick().then(() => {
-        document.querySelector<HTMLElement>('[data-navigation="message-list"]')?.focus();
-      });
+    // Narrow reader exit: let the 140 ms slide play before the list returns.
+    // Reduced motion (and wide layouts, which have no exit animation) close
+    // immediately.
+    if (leavingFullApp && narrowWidth() && !motionReduced()) {
+      closing = true;
+      closeTimer = setTimeout(() => {
+        closeTimer = null;
+        finishBack(true);
+      }, 140);
+      return;
     }
+    finishBack(leavingFullApp);
+  }
+
+  function finishBack(leavingFullApp: boolean) {
+    closing = false;
+    if (!leavingFullApp) {
+      clearMessageView();
+      return;
+    }
+    // Keep the selected row: the reader closes over it, and the list returns
+    // at the scroll position recorded in the folder-view snapshot with that
+    // row still active for j/k and Enter.
+    closeFullAppReader();
+    // The focused body unmounts with the reader; hand focus to the list so
+    // j/k and Enter keep working without a click.
+    void tick().then(() => {
+      document.querySelector<HTMLElement>('[data-navigation="message-list"]')?.focus();
+    });
+  }
+
+  /** The narrow single-page breakpoint, matching App's layout media query. */
+  function narrowWidth(): boolean {
+    return typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(max-width: 760px)").matches;
+  }
+
+  /** Whether motion is switched off by preference or by the OS. */
+  function motionReduced(): boolean {
+    if (typeof document === "undefined") return false;
+    const setting = document.documentElement.dataset.motion;
+    if (setting === "reduced") return true;
+    if (setting === "full") return false;
+    return typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
   async function startForward() {
@@ -476,6 +553,70 @@
 
   function closePreview() {
     preview = null;
+  }
+
+  /** Dependency-free clipboard fallback for webviews without the async API:
+      a hidden textarea plus the legacy copy command. */
+  function legacyCopyText(text: string): boolean {
+    if (typeof document.execCommand !== "function") return false;
+    const active = document.activeElement;
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.setAttribute("aria-hidden", "true");
+    area.tabIndex = -1;
+    area.style.position = "fixed";
+    area.style.top = "0";
+    area.style.left = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    try {
+      area.select();
+      area.setSelectionRange(0, text.length);
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      area.remove();
+      if (active instanceof HTMLElement && active.isConnected) active.focus();
+    }
+  }
+
+  /** Copy the detected code. The code is never logged or persisted; only the
+      clipboard receives it. */
+  async function copyVerificationCode(code: string) {
+    const messageId = app.value.message?.envelope.id ?? null;
+    if (!messageId) return;
+    const generation = copyGeneration;
+    let copied = false;
+    try {
+      const clipboard = navigator.clipboard;
+      if (clipboard?.writeText) {
+        await clipboard.writeText(code);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    // The reader moved on (or closed) while the clipboard write was pending.
+    if (generation !== copyGeneration) return;
+    if ((app.value.message?.envelope.id ?? null) !== messageId) return;
+    if (!copied) copied = legacyCopyText(code);
+    if (!copied) {
+      if (copyTimer !== null) {
+        clearTimeout(copyTimer);
+        copyTimer = null;
+      }
+      copiedMessageId = null;
+      app.value.lastError = "Could not copy the code";
+      return;
+    }
+    copiedMessageId = messageId;
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      copiedMessageId = null;
+    }, 2000);
   }
 
   async function viewAttachment(index: number) {
@@ -536,7 +677,7 @@
   }
 </script>
 
-<section class="message" bind:this={sectionEl} tabindex="-1" onwheel={onPaneWheel}>
+<section class="message" class:closing bind:this={sectionEl} tabindex="-1" onwheel={onPaneWheel}>
   {#if !app.value.message && !app.value.selectedEnvelope}
     <div class="empty">
       <OrigamiArtwork variant="empty" theme={app.value.theme} className="message-empty-art" />
@@ -547,10 +688,36 @@
     {@const message = app.value.message}
     {@const headers = message?.headers ?? null}
     <header>
-      <div class="header-top">
+      <div class="header-bar">
         {#if app.value.layout !== "three-pane" || app.value.selectedEnvelope}
           <button type="button" class="back-to-messages" onclick={backToMessages}>Back to messages</button>
         {/if}
+        <div class="identity">
+          <span class="avatar" aria-hidden="true">{senderInitial()}</span>
+          <span class="identity-text">
+            <span class="from" title={fromText()}>{fromText()}</span>
+            {#if fromAddressText()}<span class="address" title={fromAddressText()}>{fromAddressText()}</span>{/if}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="recipients-toggle"
+          class:active={detailsOpen}
+          aria-expanded={detailsOpen}
+          title="Message details"
+          onclick={() => detailsOpen = !detailsOpen}
+        >
+          <span class="recipients-text">
+            {#if env.to.length > 0}
+              <span class="to-label">to:</span>
+              <span class="to-value" title={addressText(env.to)}>{addressText(env.to)}</span>
+            {:else}
+              <span class="to-label">details</span>
+            {/if}
+          </span>
+          <span class="chevron" aria-hidden="true">▾</span>
+        </button>
+        <span class="date">{formatMessageDate(env.date)}</span>
         <div class="message-actions" role="toolbar" aria-label="Message actions">
           {#if message && message.html && message.text}
             <div class="content-mode" role="group" aria-label="Message format">
@@ -650,33 +817,14 @@
       </div>
       <div class="subject-row">
         <h1>{env.subject || "(no subject)"}</h1>
-      </div>
-      <div class="meta">
-        <span class="from">{fromText()}</span>
-        {#if fromAddressText()}<span class="address" title="From address">{fromAddressText()}</span>{/if}
-        <span class="date">{formatMessageDate(env.date)}</span>
         {#if app.value.messageLoading}
-          <span role="status" aria-live="polite">Fetching…</span>
-          <span class="progress-line" aria-hidden="true"></span>
+          <span class="load-status" role="status" aria-live="polite">
+            Fetching…
+            <span class="progress-line" aria-hidden="true"></span>
+          </span>
         {:else}
-          <span>Stored locally</span>
+          <span class="load-status">Stored locally</span>
         {/if}
-      </div>
-      <div class="recipients">
-        {#if env.to.length > 0}
-          <span class="to-label">to:</span>
-          <span class="to-value" title={addressText(env.to)}>{addressText(env.to)}</span>
-        {/if}
-        <button
-          type="button"
-          class="details-toggle"
-          class:active={detailsOpen}
-          aria-expanded={detailsOpen}
-          aria-pressed={detailsOpen}
-          aria-label="Details"
-          title="Message details"
-          onclick={() => detailsOpen = !detailsOpen}
-        ><span aria-hidden="true">▾</span></button>
       </div>
       {#if headers && detailsOpen}
         <dl class="details">
@@ -726,6 +874,25 @@
       {/if}
       {#if message.parseWarnings.length > 0}
         <div class="parse-warning" role="status">Some MIME parts could not be decoded completely.</div>
+      {/if}
+
+      {#if message.verificationCode}
+        {@const verification = message.verificationCode}
+        <div class="code-banner">
+          <span class="code-label">Verification code</span>
+          <code class="code-value">{verification.code}</code>
+          <button
+            type="button"
+            class="code-copy"
+            disabled={!actionsAvailable}
+            onclick={() => void copyVerificationCode(verification.code)}
+          >Copy</button>
+          <span class="copy-status" role="status" aria-live="polite">
+            {#if copiedMessageId === message.envelope.id}
+              <span class="copy-confirm">Copied</span>
+            {/if}
+          </span>
+        </div>
       {/if}
 
       {#if preview && bodyMatchesSelection}
@@ -927,16 +1094,93 @@
     letter-spacing: -0.025em;
     margin: 0;
   }
-  /* Toolbar row above the subject: Back on the left, actions on the right,
-     leaving the subject the full header width. */
-  .header-top {
+  /* One header bar: sender identity, recipients toggle, date, and actions.
+     It wraps rather than overflowing when the reading pane is narrow. */
+  .header-bar {
     display: flex;
     align-items: center;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 6px 10px;
     margin-bottom: 10px;
   }
-  .header-top .back-to-messages { margin-bottom: 0; }
-  .subject-row { margin-bottom: 9px; }
+  .header-bar .back-to-messages { margin-bottom: 0; }
+  .identity {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+  .avatar {
+    flex: 0 0 auto;
+    width: 32px;
+    height: 32px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: var(--fs-12);
+    font-weight: 700;
+    user-select: none;
+  }
+  .identity-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+  .identity-text .from {
+    color: var(--fg);
+    font-weight: 650;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .identity-text .address {
+    color: var(--fg-subtle);
+    font-size: var(--fs-11);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+  }
+  .recipients-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: min(46%, 380px);
+    min-height: var(--control-md);
+    padding: 3px 9px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: var(--fs-11);
+  }
+  .recipients-toggle:hover { border-color: var(--border); background: var(--bg-sunken); color: var(--fg); }
+  .recipients-toggle.active { background: color-mix(in oklab, var(--accent) 12%, transparent); color: var(--accent); }
+  .recipients-text { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
+  .recipients-text .to-label { color: var(--fg-subtle); }
+  .recipients-text .to-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .recipients-toggle .chevron {
+    flex: 0 0 auto;
+    font-size: 10px;
+    line-height: 1;
+    transition: transform var(--transition-fast);
+  }
+  .recipients-toggle.active .chevron { transform: rotate(180deg); }
+  .date {
+    margin-left: auto;
+    color: var(--fg-subtle);
+    font-size: var(--fs-11);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .subject-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    margin-bottom: 9px;
+  }
+  .subject-row h1 { flex: 1 1 auto; }
   .message-actions {
     display: flex;
     max-width: 100%;
@@ -979,37 +1223,24 @@
   .content-mode button { border: 0; border-radius: var(--radius-sm); min-height: var(--control-md); padding: 4px 10px; }
   .content-mode button.active { background: color-mix(in oklab, var(--accent) 14%, transparent); color: var(--accent); border-color: transparent; }
   .content-mode button.active:hover { background: color-mix(in oklab, var(--accent) 20%, transparent); color: var(--accent); }
-  .meta {
-    color: var(--fg-muted);
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 3px 0;
-    font-size: var(--fs-12);
-    margin-bottom: 14px;
-  }
-  .meta > span + span::before {
-    content: "·";
-    margin: 0 10px;
+  .load-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
     color: var(--fg-subtle);
+    font-size: var(--fs-11);
+    white-space: nowrap;
   }
-  .meta .from { color: var(--fg); font-weight: 600; }
-  .meta .address { color: var(--fg-subtle); overflow-wrap: anywhere; user-select: text; }
-  .meta .date { margin-left: auto; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
-  .meta .date::before { content: none; }
-  .meta [role="status"] { color: var(--fg-subtle); }
-  .meta .progress-line {
+  .progress-line {
     position: relative;
-    align-self: center;
     width: 72px;
     height: 2px;
-    margin-left: 8px;
     overflow: hidden;
     border-radius: 999px;
     background: color-mix(in oklab, var(--accent) 22%, transparent);
   }
-  .meta .progress-line::before { content: none; }
-  .meta .progress-line::after {
+  .progress-line::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -1032,39 +1263,6 @@
     animation: none;
     width: 100%;
   }
-  .recipients {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 24px;
-    margin: 0 0 10px;
-    color: var(--fg-muted);
-    font-size: var(--fs-12);
-  }
-  .recipients .to-label { color: var(--fg-subtle); }
-  .recipients .to-value {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    user-select: text;
-  }
-  .details-toggle {
-    flex: 0 0 auto;
-    width: var(--control-md);
-    height: var(--control-md);
-    display: grid;
-    place-items: center;
-    border: 1px solid transparent;
-    border-radius: 50%;
-    color: var(--fg-muted);
-    font-size: 12px;
-    line-height: 1;
-  }
-  .details-toggle:hover { background: var(--bg-sunken); color: var(--fg); }
-  .details-toggle.active { background: color-mix(in oklab, var(--accent) 12%, transparent); color: var(--accent); }
-  .details-toggle span { transition: transform var(--transition-fast); }
-  .details-toggle.active span { transform: rotate(180deg); }
   .details {
     display: grid;
     gap: 5px;
@@ -1122,6 +1320,63 @@
     background: color-mix(in oklab, var(--warning) 18%, var(--bg-raised));
     color: var(--warning);
   }
+  .code-banner {
+    flex-shrink: 0;
+    width: 100%;
+    max-width: min(100%, var(--message-measure));
+    margin: 0 auto 10px;
+    padding: 8px 12px;
+    border: 1px solid color-mix(in oklab, var(--accent) 26%, var(--border));
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    align-items: center;
+    background: color-mix(in oklab, var(--accent) 6%, transparent);
+    color: var(--fg-muted);
+    font-size: var(--fs-11);
+  }
+  .code-label {
+    color: var(--fg);
+    font-size: var(--fs-10);
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .code-value {
+    padding: 1px 7px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in oklab, var(--bg-raised) 70%, transparent);
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: var(--fs-14);
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    user-select: text;
+  }
+  .code-copy {
+    min-height: var(--control-md);
+    padding: 4px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-raised);
+    color: var(--fg-muted);
+    font-size: var(--fs-10);
+    font-weight: 650;
+  }
+  .code-copy:hover { border-color: var(--accent); color: var(--accent); }
+  .code-copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+  .code-copy:disabled { opacity: 0.55; }
+  .copy-status {
+    /* Reserved space: the confirmation must never shift the banner. */
+    min-width: 4.2em;
+    color: var(--success);
+    font-size: var(--fs-10);
+    font-weight: 650;
+  }
+  /* A short fade is the only feedback motion; the global reduced-motion
+     override in app.css collapses it to nothing. */
+  .copy-confirm { animation: fade-in var(--transition-fast) both; }
   .parse-warning {
     background: color-mix(in oklab, var(--danger) 6%, transparent);
     border-color: color-mix(in oklab, var(--danger) 38%, var(--border));

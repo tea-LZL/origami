@@ -36,6 +36,7 @@ function message(overrides: Partial<MessageDto> = {}): MessageDto {
     attachments: [],
     parts: [],
     parseWarnings: [],
+    verificationCode: null,
     ...overrides,
   };
 }

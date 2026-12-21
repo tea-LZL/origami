@@ -13,6 +13,7 @@ vi.mock("./api", () => ({
     searchPage: vi.fn().mockResolvedValue([]),
     searchCount: vi.fn().mockResolvedValue(0),
     prefetchDisplay: vi.fn().mockResolvedValue(undefined),
+    prefetchSelectedFolder: vi.fn().mockResolvedValue(undefined),
     moveMessages: vi.fn().mockResolvedValue(undefined),
     deleteMessages: vi.fn().mockResolvedValue(undefined),
     emptyTrash: vi.fn().mockResolvedValue(0),
@@ -30,7 +31,11 @@ import {
   refreshAfterRules,
   moveSelectedToRole,
   openEnvelopeFullApp,
+  recordFolderScroll,
+  restoredFolderScroll,
   selectEnvelopeExclusive,
+  selectFolder,
+  selectUnifiedInbox,
   setEnvelopeFlag,
   toggleList,
   toggleSidebar,
@@ -103,6 +108,7 @@ function message(id: string): MessageDto {
     attachments: [],
     parts: [],
     parseWarnings: [],
+    verificationCode: null,
   };
 }
 
@@ -386,5 +392,61 @@ describe("auto-advance after destructive actions", () => {
 
     expect(api.listFolders).toHaveBeenCalled();
     expect(api.listEnvelopes).toHaveBeenCalledWith("inbox", 1, 200, false);
+  });
+
+  it("unified_inbox_restores_its_recorded_scroll_baseline", async () => {
+    app.value.unifiedInbox = true;
+    app.value.selectedFolderId = null;
+    app.value.listCollapsed = false;
+    app.value.searchQuery = "";
+    recordFolderScroll(120);
+
+    // Switching away snapshots the unified view and resets the live baseline.
+    await selectFolder("scroll-folder");
+    // Coming back must restore the baseline from the unified cache, not 0.
+    await selectUnifiedInbox();
+    openEnvelopeFullApp(env("full-app"));
+
+    expect(restoredFolderScroll()).toBe(120);
+  });
+
+  it("opening_the_reader_does_not_snapshot_when_the_list_is_already_hidden", () => {
+    app.value.selectedFolderId = "snapshot-folder";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.listCollapsed = false;
+    recordFolderScroll(50);
+    // The first open legitimately snapshots the list (50) and hides it.
+    openEnvelopeFullApp(env("reader-first"));
+    // A different view holds the live baseline now, so a second snapshot would
+    // store 0 over the cached 50.
+    app.value.selectedFolderId = "other-folder";
+    recordFolderScroll(0);
+    app.value.selectedFolderId = "snapshot-folder";
+
+    openEnvelopeFullApp(env("reader-again"));
+
+    expect(restoredFolderScroll()).toBe(50);
+  });
+
+  it("opening_the_reader_does_not_snapshot_while_searching", () => {
+    app.value.selectedFolderId = "search-folder";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.listCollapsed = false;
+    recordFolderScroll(60);
+    // Cache the folder view, then reopen the list and search in it.
+    openEnvelopeFullApp(env("search-first"));
+    app.value.listCollapsed = false;
+    app.value.selectedFolderId = "other-folder";
+    recordFolderScroll(0);
+    app.value.selectedFolderId = "search-folder";
+    app.value.searchQuery = "invoice";
+    app.value.envelopes = [env("search-hit")];
+
+    openEnvelopeFullApp(env("search-hit"));
+
+    expect(restoredFolderScroll()).toBe(60);
+    app.value.searchQuery = "";
   });
 });

@@ -57,4 +57,5 @@ export const message = (item: Envelope, text: string): MessageDto => ({
   attachments: [],
   parts: [],
   parseWarnings: [],
+  verificationCode: null,
 });

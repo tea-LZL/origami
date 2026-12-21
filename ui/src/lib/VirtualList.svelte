@@ -22,6 +22,10 @@
     restoreScroll?: number;
     restoreKey?: string;
     onScrollPosition?: (scrollTop: number) => void;
+    /** Row should play its one-shot arrival pulse. */
+    isPulsing?: (item: T) => boolean;
+    /** The arrival pulse finished on this row. */
+    onPulseEnd?: (item: T) => void;
   }
 
   let {
@@ -41,6 +45,8 @@
     restoreScroll = 0,
     restoreKey = "",
     onScrollPosition,
+    isPulsing,
+    onPulseEnd,
   }: Props = $props();
 
   let scroller: HTMLDivElement | null = $state(null);
@@ -144,7 +150,7 @@
   onscroll={onScroll}
   role="listbox"
   aria-label="Messages"
-  aria-keyshortcuts="J K Enter Space T Shift+F10"
+  aria-keyshortcuts="J K Enter Space T S Shift+F10"
   aria-multiselectable="true"
   tabindex={activeId == null ? 0 : -1}
 >
@@ -153,6 +159,7 @@
       {#each visible as item, i (key(item))}
         <div
           class="row"
+          class:pulse={isPulsing?.(item) ?? false}
           class:active={activeId != null && selectedId?.(item) === activeId}
           class:checked={isSelected?.(item) ?? false}
           class:unread={isUnread?.(item) ?? false}
@@ -169,6 +176,11 @@
           }}
           onmouseenter={() => hoverGuard(item)}
           onkeydown={(event) => onRowKeydown(event, item)}
+          onanimationend={(event) => {
+            // The pulse animates a ::after overlay; its events target the row.
+            if (event.target !== event.currentTarget) return;
+            if (isPulsing?.(item)) onPulseEnd?.(item);
+          }}
         >
           {@render render(item, startIndex + i)}
         </div>

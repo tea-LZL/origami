@@ -169,6 +169,8 @@ export interface State {
   selectedEnvelope: Envelope | null;
   selectedMessageIds: string[];
   selectionAnchorId: string | null;
+  /** Envelopes just inserted by `flushIncoming`, each due one arrival pulse. */
+  incomingPulseIds: string[];
   message: MessageDto | null;
   messageLoading: boolean;
   composerSessions: ComposerSession[];
@@ -232,6 +234,7 @@ const initial: State = {
   selectedEnvelope: null,
   selectedMessageIds: [],
   selectionAnchorId: null,
+  incomingPulseIds: [],
   message: null,
   messageLoading: false,
   composerSessions: [],
@@ -323,6 +326,9 @@ function unreadOnly(): boolean {
 // `folderSynced`, which stays the authoritative reconciliation.
 let incomingQueue: Array<{ folderId: string; envelope: Envelope }> = [];
 let incomingTimer: ReturnType<typeof setTimeout> | null = null;
+let incomingPulseTimer: ReturnType<typeof setTimeout> | null = null;
+/** How long a pulse id survives without its row reporting `animationend`. */
+const INCOMING_PULSE_FALLBACK_MS = 700;
 
 function enqueueIncoming(folderId: string, envelope: Envelope) {
   incomingQueue.push({ folderId, envelope });
@@ -354,35 +360,67 @@ function flushIncoming() {
   };
   let envelopes = app.value.envelopes;
   let inserted = false;
+  const insertedIds: string[] = [];
   for (const item of queued) {
     const relevant = app.value.unifiedInbox
       ? inboxFolders.has(item.folderId)
       : selectedSources.has(item.folderId);
     const result = insertIncomingEnvelope({ ...view, envelopes, relevant }, item.envelope);
     envelopes = result.envelopes;
-    inserted = inserted || result.inserted;
+    if (result.inserted) {
+      inserted = true;
+      insertedIds.push(item.envelope.id);
+    }
   }
-  if (inserted) patch({ envelopes });
+  if (inserted) {
+    // The list keys rows by envelope id, so a pulse id can only ever land on
+    // the inserted row, never on a recycled virtual row.
+    const pulses = new Set([...app.value.incomingPulseIds, ...insertedIds]);
+    patch({ envelopes, incomingPulseIds: [...pulses] });
+    if (incomingPulseTimer !== null) clearTimeout(incomingPulseTimer);
+    // Rows outside the virtual window never fire animationend; drop their
+    // pulse so it cannot replay when they scroll into view later.
+    incomingPulseTimer = setTimeout(() => {
+      incomingPulseTimer = null;
+      patch({ incomingPulseIds: [] });
+    }, INCOMING_PULSE_FALLBACK_MS);
+  }
+}
+
+/** One-shot pulse finished on the row; stop tracking it. */
+export function clearIncomingPulse(id: string) {
+  if (!app.value.incomingPulseIds.includes(id)) return;
+  patch({
+    incomingPulseIds: app.value.incomingPulseIds.filter((item) => item !== id),
+  });
+}
+
+/** Key of the list currently on screen. The unified inbox has no folder id,
+    but it is a list like any other and shares the same snapshot map. */
+function currentFolderViewKey(): string | null {
+  if (app.value.selectedFolderId) return folderViewKey(app.value.selectedFolderId);
+  if (app.value.unifiedInbox) return folderViewKey("unified");
+  return null;
 }
 
 export function recordFolderScroll(scrollTop: number) {
   folderScrollTop = scrollTop;
-  const folderId = app.value.selectedFolderId;
-  if (!folderId) return;
-  const view = folderViews.get(folderViewKey(folderId));
+  const key = currentFolderViewKey();
+  if (!key) return;
+  const view = folderViews.get(key);
   if (view) view.scrollTop = scrollTop;
 }
 
 export function restoredFolderScroll(): number {
-  const folderId = app.value.selectedFolderId;
-  if (!folderId) return 0;
-  return folderViews.get(folderViewKey(folderId))?.scrollTop ?? 0;
+  const key = currentFolderViewKey();
+  if (!key) return 0;
+  return folderViews.get(key)?.scrollTop ?? 0;
 }
 
 function snapshotFolderView() {
-  const folderId = app.value.selectedFolderId;
-  if (!folderId) return;
-  folderViews.set(folderViewKey(folderId), {
+  const key = currentFolderViewKey();
+  if (!key) return;
+  folderViews.set(key, {
     envelopes: app.value.envelopes,
     envelopePage: app.value.envelopePage,
     hasMoreEnvelopes: app.value.hasMoreEnvelopes,
@@ -619,7 +657,14 @@ let fullAppReturnLayout: WorkspaceLayout | null = null;
 /** Double-click entry: open the message with the sidebar and list hidden. */
 export function openEnvelopeFullApp(envelope: Envelope) {
   if (app.value.selectedEnvelope?.id !== envelope.id) selectEnvelopeExclusive(envelope);
-  if (!app.value.listCollapsed) fullAppReturnLayout = app.value.layout;
+  const replacesList = !app.value.listCollapsed;
+  if (replacesList) fullAppReturnLayout = app.value.layout;
+  // Record the list's scroll and selection before the reader replaces it, so
+  // closing the reader returns to the same place. This is the same folder-view
+  // snapshot folder switches restore from, not a second scroll store. Nothing
+  // is replaced when the reader is already open, and a search result list is
+  // not a folder view, so neither may overwrite the cached one.
+  if (replacesList && app.value.searchQuery.trim() === "") snapshotFolderView();
   // Transient: double-click opening a message must not rewrite the saved
   // workspace layout, so quitting from the reader still starts in it.
   patch({ layout: "reading", sidebarCollapsed: true, listCollapsed: true });
@@ -906,6 +951,7 @@ export async function selectUnifiedInbox() {
   }
   prefetcher.cancel();
   localStorage.setItem("origami-last-folder", "unified");
+  folderScrollTop = folderViews.get(folderViewKey("unified"))?.scrollTop ?? 0;
   patch({
     selectedFolderId: null,
     unifiedInbox: true,

@@ -22,6 +22,7 @@ pub mod smtp;
 pub mod store;
 pub mod sync;
 pub mod threading;
+pub mod verification_code;
 
 pub use backend::{MailBackend, SmtpSender};
 

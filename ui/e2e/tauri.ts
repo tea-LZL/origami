@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import type { AccountDto, MessageDto, Rule, RulePreview } from "../src/lib/api";
+import type { AccountDto, MessageDto, Rule, RulePreview, StoredComposerDraft } from "../src/lib/api";
 import type { Envelope, Mailbox } from "../src/lib/types";
 import { account, inbox } from "./fixtures";
 
@@ -21,6 +21,8 @@ export interface Scenario {
   providerHints?: Record<string, unknown>;
   /** Answer for `add_account` when the wizard saves. */
   addedAccount?: AccountDto;
+  /** Drafts restored as minimized compose tabs at startup. */
+  composerDrafts?: StoredComposerDraft[];
   rulePreview?: RulePreview;
   rules?: Rule[];
 }
@@ -55,6 +57,7 @@ const defaults = (): Required<Scenario> => ({
     oauthProvider: null,
   },
   addedAccount: account(),
+  composerDrafts: [],
   rulePreview: { total: 0, rows: [] },
   rules: [],
 });
@@ -150,10 +153,11 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
         case "list_saved_searches":
         case "list_keywords":
         case "list_correspondents":
-        case "list_composer_drafts":
         case "list_outbox":
         case "thread_envelopes":
           return [];
+        case "list_composer_drafts":
+          return seed.composerDrafts;
         default:
           return null;
       }

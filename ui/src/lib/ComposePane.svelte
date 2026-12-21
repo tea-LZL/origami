@@ -22,6 +22,11 @@
   import RecipientInput from "./RecipientInput.svelte";
   import ActionIcon from "./ActionIcon.svelte";
 
+  let {
+    open = true,
+    onclosed,
+  }: { open?: boolean; onclosed?: () => void } = $props();
+
   let editor: Editor | null = null;
   let paneEl = $state<HTMLDivElement | null>(null);
   let ccVisible = $state(false);
@@ -29,18 +34,26 @@
   let linkUrl = $state("");
   let inlineInput = $state<HTMLInputElement | null>(null);
 
-  const session = $derived(
+  const activeSession = $derived(
     app.value.composerSessions.find((item) => item.id === app.value.activeComposerId) ?? null,
   );
-  const sending = $derived(session !== null && app.value.sendingComposerId === session.id);
+  // The pane stays mounted while it animates out, but the store has already
+  // cleared the active composer by then. Keep the last session for display
+  // only; draft state lives in the store and survives minimize -> reopen.
+  let closingSession = $state<ComposerSession | null>(null);
+  $effect(() => {
+    if (activeSession) closingSession = activeSession;
+  });
+  const session = $derived(activeSession ?? (open ? null : closingSession));
+  const sending = $derived(activeSession !== null && app.value.sendingComposerId === activeSession.id);
   const confirmingDiscard = $derived(
-    session !== null && app.value.discardConfirmId === session.id,
+    activeSession !== null && app.value.discardConfirmId === activeSession.id,
   );
 
   // Autosave: touch every field the draft payload includes so any edit
   // schedules a save for this session.
   $effect(() => {
-    const current = session;
+    const current = activeSession;
     if (!current) return;
     void [
       current.accountId,
@@ -60,7 +73,7 @@
   // Quit/teardown flush: persist the draft immediately, no debounce wait.
   $effect(() => {
     const flush = () => {
-      const current = session;
+      const current = activeSession;
       if (current) void flushComposerSave(current.id);
     };
     window.addEventListener("beforeunload", flush);
@@ -73,13 +86,27 @@
   // steals focus from the Subject field.
   let focusedComposerId: string | null = null;
   $effect(() => {
-    const current = session;
+    const current = activeSession;
     if (!current || focusedComposerId === current.id) return;
     focusedComposerId = current.id;
     if (current.saveState === "idle") return;
     const frame = requestAnimationFrame(() => paneEl?.focus());
     return () => cancelAnimationFrame(frame);
   });
+
+  // Enter transition: the pane mounts closed, then the `open` class is added
+  // on the next frame so the 140 ms transition runs instead of being skipped.
+  let entered = $state(false);
+  onMount(() => {
+    const frame = requestAnimationFrame(() => (entered = true));
+    return () => cancelAnimationFrame(frame);
+  });
+
+  function onPaneTransitionEnd(event: TransitionEvent) {
+    if (event.target !== event.currentTarget || open) return;
+    if (event.propertyName !== "opacity" && event.propertyName !== "transform") return;
+    onclosed?.();
+  }
 
   function mountEditor(node: HTMLDivElement) {
     const initial = app.value.composerSessions.find(
@@ -153,7 +180,7 @@
   $effect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
-      const current = session;
+      const current = activeSession;
       const target = event.target as Node | null;
       if (!current || !paneEl || !target || !paneEl.contains(target)) return;
       event.preventDefault();
@@ -174,7 +201,7 @@
 
   async function addAttachmentFiles(files: File[]) {
     for (const file of files) {
-      const current = session;
+      const current = activeSession;
       if (!current) continue;
       const totalSize = current.attachments.reduce((total, item) => total + item.size, 0);
       if (totalSize + file.size > 25 * 1024 * 1024) {
@@ -198,7 +225,7 @@
   }
 
   async function addDroppedPaths(paths: string[]) {
-    const current = session;
+    const current = activeSession;
     if (!current || paths.length === 0) return;
     for (const path of paths) {
       try {
@@ -254,7 +281,7 @@
   }
 
   function removeAttachment(index: number) {
-    const current = session;
+    const current = activeSession;
     if (!current) return;
     current.attachments = current.attachments.filter((_, item) => item !== index);
   }
@@ -299,11 +326,15 @@
 {#if session}
   <div
     class="compose-pane"
+    class:open={open && entered}
+    inert={!open ? true : undefined}
+    aria-hidden={open ? undefined : "true"}
     id={`compose-pane-${session.id}`}
     bind:this={paneEl}
     role="region"
     tabindex="-1"
     aria-label="Compose message"
+    ontransitionend={onPaneTransitionEnd}
   >
     <div class="compose-sheet">
     <header>
@@ -538,6 +569,8 @@
 {/if}
 
 <style>
+  /* The pane is a floating surface, not a pane of the reader column: the
+     overlay layer in App.svelte only positions it. */
   .compose-pane {
     flex: 1;
     min-width: 0;
@@ -548,8 +581,18 @@
     background:
       radial-gradient(circle at 12% 0, color-mix(in oklab, var(--accent) 7%, transparent), transparent 32%),
       var(--bg-raised);
-    border-left: 1px solid var(--border);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
+    box-shadow: var(--shadow-panel);
+    opacity: 1;
+    transform: translateY(0);
+    transition: opacity 120ms ease, transform 120ms ease;
   }
+  .compose-pane.open { transition-duration: 140ms; }
+  /* inert (above) handles interaction and focus; pointer-events is the
+     WebKitGTK fallback for older webviews without inert support. */
+  .compose-pane:not(.open) { opacity: 0; transform: translateY(6px); pointer-events: none; }
   .compose-pane:focus { outline: none; }
   .compose-sheet {
     flex: 1;
@@ -941,5 +984,14 @@
     border-style: solid;
     border-width: 0 0 7px 7px;
     border-color: transparent transparent color-mix(in oklab, var(--accent-fg) 55%, transparent) transparent;
+  }
+  /* Narrow: the composer is a full-height sheet, so it loses the floating
+     chrome and fills the content area. */
+  @media (max-width: 760px) {
+    .compose-pane {
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+    }
   }
 </style>

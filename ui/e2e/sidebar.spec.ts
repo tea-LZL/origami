@@ -46,6 +46,34 @@ test("nested folders expand from a chevron and gain the folder glyph", async ({ 
   await expect(page.locator(".folder-glyph svg")).toHaveCount(7);
 });
 
+test("collapsing a folder rolls its totals back up and hides the children", async ({ page }) => {
+  await sidebarWithFolders(page);
+  const tree = page.getByRole("tree", { name: "Work folders" });
+  const projects = page.locator(".folder", { hasText: "Projects" });
+
+  // Collapsed: the child's total is rolled into the parent and the child is
+  // not rendered (the glyph-count test above depends on this initial state).
+  await expect(projects.locator(".total")).toHaveText("4");
+  await expect(tree.getByRole("treeitem", { name: /Origami/ })).toHaveCount(0);
+
+  await tree.getByRole("button", { name: "Expand Projects" }).click();
+  await expect(tree.getByRole("treeitem", { name: /Origami/ })).toHaveCount(1);
+  await expect(projects.locator(".total")).toHaveText("0");
+
+  await tree.getByRole("button", { name: "Collapse Projects" }).click();
+  await expect(projects.locator(".total")).toHaveText("4");
+  const children = page.locator(".folder-children").first();
+  await expect(children).toHaveAttribute("aria-hidden", "true");
+  await expect(children).toHaveAttribute("inert", "");
+  // aria-hidden removes the still-mounted child from the accessibility tree.
+  await expect(tree.getByRole("treeitem", { name: /Origami/ })).toHaveCount(0);
+
+  // Re-expanding restores it without remounting from scratch.
+  await tree.getByRole("button", { name: "Expand Projects" }).click();
+  await expect(tree.getByRole("treeitem", { name: /Origami/ })).toHaveCount(1);
+  await expect(projects.locator(".total")).toHaveText("0");
+});
+
 test("right clicking a folder marks all of its mail read", async ({ page }) => {
   await sidebarWithFolders(page);
   await page.locator(".folder-select").filter({ hasText: "Inbox" }).click({ button: "right" });

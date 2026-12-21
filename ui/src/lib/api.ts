@@ -89,6 +89,7 @@ export interface MessageDto {
   attachments: AttachmentMeta[];
   parts: MimePart[];
   parseWarnings: string[];
+  verificationCode: { code: string; source: "text" | "html" } | null;
 }
 
 export interface Draft {

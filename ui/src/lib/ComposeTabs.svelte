@@ -36,6 +36,15 @@
     return `compose-tab-${session.id}`;
   }
 
+  let tabsEl = $state<HTMLElement | null>(null);
+  let indicatorX = $state(0);
+  let indicatorWidth = $state(0);
+  let indicatorShown = $state(false);
+  let indicatorReady = $state(false);
+  // Non-reactive: the first placement must land without sliding in from the
+  // left edge, so the transition is enabled one frame after it.
+  let indicatorPlaced = false;
+
   function onTabKeydown(event: KeyboardEvent) {
     const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
     if (!keys.includes(event.key)) return;
@@ -54,6 +63,46 @@
     tabs[next]?.focus();
   }
 
+  // One indicator slides between tabs instead of restyling the active tab.
+  // Only the transform is transitioned; the width follows the measured tab
+  // immediately so no layout is animated. Measurement is keyed off the tab
+  // set, so rapid switches always end on the active tab.
+  $effect(() => {
+    const activeId = app.value.activeComposerId;
+    const visibleTabs = tabs;
+    const host = tabsEl;
+    if (!host || !activeId || visibleTabs.length === 0) {
+      indicatorShown = false;
+      return;
+    }
+    const findActive = () =>
+      Array.from(host.querySelectorAll<HTMLElement>("[data-tab-id]")).find(
+        (element) => element.dataset.tabId === activeId,
+      );
+    const measure = () => {
+      const tab = findActive();
+      if (!tab) {
+        indicatorShown = false;
+        return;
+      }
+      indicatorX = tab.offsetLeft;
+      indicatorWidth = tab.offsetWidth;
+      indicatorShown = true;
+      if (!indicatorPlaced) {
+        indicatorPlaced = true;
+        requestAnimationFrame(() => (indicatorReady = true));
+      }
+    };
+    measure();
+    // Tab titles and the strip itself resize with the window, fonts and
+    // draft subjects, so re-measure rather than trust one layout pass.
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    const activeTab = findActive();
+    if (activeTab) observer.observe(activeTab);
+    return () => observer.disconnect();
+  });
+
   $effect(() => {
     const id = app.value.activeComposerId;
     if (!id) return;
@@ -67,10 +116,18 @@
 </script>
 
 {#if tabs.length > 0}
-  <div class="compose-tabs" role="group" aria-label="Open messages">
+  <div class="compose-tabs" role="group" aria-label="Open messages" bind:this={tabsEl}>
+    <span
+      class="tab-indicator"
+      class:shown={indicatorShown}
+      class:ready={indicatorReady}
+      aria-hidden="true"
+      style:width="{indicatorWidth}px"
+      style:transform="translateX({indicatorX}px)"
+    ></span>
     {#each tabs as session (session.id)}
       {@const active = session.id === app.value.activeComposerId}
-      <div class="tab" class:active>
+      <div class="tab" class:active data-tab-id={session.id}>
         <button
           type="button"
           id={tabId(session)}
@@ -101,6 +158,7 @@
 
 <style>
   .compose-tabs {
+    position: relative;
     flex-shrink: 0;
     display: flex;
     align-items: stretch;
@@ -110,25 +168,38 @@
     background: color-mix(in oklab, var(--bg-sunken) 70%, var(--bg-raised));
     overflow-x: auto;
   }
+  /* Sized and moved from the active tab by script; only transform animates. */
+  .tab-indicator {
+    position: absolute;
+    top: 4px;
+    bottom: 0;
+    left: 0;
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    background: var(--bg-raised);
+    box-shadow: inset 0 2px 0 var(--accent);
+    pointer-events: none;
+    opacity: 0;
+  }
+  .tab-indicator.shown { opacity: 1; }
+  .tab-indicator.ready { transition: transform 120ms ease; }
+  /* Gmail-style headers: the active composer expands, inactive ones stay
+     compact until hovered or focused. */
   .tab {
+    position: relative;
+    z-index: 1;
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    max-width: 220px;
-    border: 1px solid transparent;
-    border-bottom: none;
+    max-width: 170px;
     border-radius: var(--radius-sm) var(--radius-sm) 0 0;
     color: var(--fg-muted);
   }
-  .tab:hover { background: color-mix(in oklab, var(--accent) 7%, var(--bg-raised)); }
-  .tab.active {
-    background: var(--bg-raised);
-    border-color: var(--border);
-    box-shadow: inset 0 2px 0 var(--accent);
-    color: var(--fg);
-  }
+  .tab:hover:not(.active) { background: color-mix(in oklab, var(--accent) 7%, var(--bg-raised)); }
+  .tab.active { color: var(--fg); max-width: 240px; }
   .tab-button {
-    max-width: 180px;
+    max-width: 140px;
     min-height: var(--control-lg);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -137,6 +208,7 @@
     font-size: var(--fs-11);
     font-weight: 600;
   }
+  .tab.active .tab-button { max-width: 200px; }
   .tab-close {
     width: var(--control-md);
     height: var(--control-md);
@@ -144,7 +216,11 @@
     border-radius: 50%;
     font-size: var(--fs-12);
     color: var(--fg-subtle);
+    opacity: 0;
   }
+  .tab:hover .tab-close,
+  .tab:focus-within .tab-close,
+  .tab.active .tab-close { opacity: 1; }
   .tab-close:hover { background: var(--bg-sunken); color: var(--fg); }
   .dot {
     width: 7px;

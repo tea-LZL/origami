@@ -1,8 +1,17 @@
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-afterEach(() => vi.useRealTimers());
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+const originalExecCommand = Object.getOwnPropertyDescriptor(document, "execCommand");
+
+afterEach(() => {
+  vi.useRealTimers();
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+  if (originalExecCommand) Object.defineProperty(document, "execCommand", originalExecCommand);
+  else Reflect.deleteProperty(document, "execCommand");
+});
 
 const mocks = vi.hoisted(() => ({
   app: {
@@ -17,7 +26,12 @@ const mocks = vi.hoisted(() => ({
       selectedEnvelope: null as unknown,
       lastError: null as string | null,
       selectedFolderId: "folder-1" as string | null,
+      listCollapsed: false,
       activeComposerId: null as string | null,
+      commandPaletteOpen: false,
+      shortcutsOpen: false,
+      preferencesOpen: false,
+      outboxAccountId: null as string | null,
       searchQuery: "",
       folders: [] as Array<{
         id: string;
@@ -101,6 +115,7 @@ const message = {
   attachments: [],
   parts: [],
   parseWarnings: [],
+  verificationCode: null,
 };
 
 describe("MessageView", () => {
@@ -126,7 +141,12 @@ describe("MessageView", () => {
       selectedEnvelope: message.envelope,
       lastError: null,
       selectedFolderId: "folder-1",
+      listCollapsed: false,
       activeComposerId: null,
+      commandPaletteOpen: false,
+      shortcutsOpen: false,
+      preferencesOpen: false,
+      outboxAccountId: null,
       searchQuery: "",
       folders: [{
         id: "folder-1",
@@ -156,6 +176,132 @@ describe("MessageView", () => {
     expect(screen.queryByText("Remote content blocked")).not.toBeInTheDocument();
     expect(frame.getAttribute("srcdoc")).toContain('src="https://images.example/photo.png"');
     expect(frame.getAttribute("srcdoc")).toContain("img-src data: cid: http: https:");
+  });
+
+  it("shows a verification-code banner and copies exactly the shown code", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    mocks.app.value.message = {
+      ...message,
+      verificationCode: { code: "181083", source: "text" },
+    };
+    const { container } = render(MessageView);
+
+    const banner = container.querySelector(".code-banner") as HTMLElement;
+    expect(banner).toBeTruthy();
+    expect(within(banner).getByText("181083")).toBeInTheDocument();
+
+    const copy = within(banner).getByRole("button", { name: "Copy" });
+    expect(copy).toBeEnabled();
+    await fireEvent.click(copy);
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith("181083");
+    await waitFor(() => {
+      expect(within(banner).getByRole("status")).toHaveTextContent("Copied");
+    });
+  });
+
+  it("shows no code banner when the message has no verification code", () => {
+    render(MessageView);
+
+    expect(document.querySelector(".code-banner")).toBeNull();
+  });
+
+  it("falls back to a hidden textarea when the clipboard API rejects", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    let copiedText: string | null = null;
+    const execCommand = vi.fn(() => {
+      copiedText = document.querySelector("textarea")?.value ?? null;
+      return true;
+    });
+    Object.defineProperty(document, "execCommand", {
+      value: execCommand,
+      configurable: true,
+    });
+    mocks.app.value.message = {
+      ...message,
+      verificationCode: { code: "181083", source: "text" },
+    };
+    const { container } = render(MessageView);
+
+    const banner = container.querySelector(".code-banner") as HTMLElement;
+    const copy = within(banner).getByRole("button", { name: "Copy" });
+    copy.focus();
+    await fireEvent.click(copy);
+
+    await waitFor(() => {
+      expect(within(banner).getByRole("status")).toHaveTextContent("Copied");
+    });
+    expect(writeText).toHaveBeenCalledWith("181083");
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(copiedText).toBe("181083");
+    expect(document.querySelector("textarea")).toBeNull();
+    expect(document.activeElement).toBe(copy);
+    expect(mocks.app.value.lastError).toBeNull();
+  });
+
+  it("drops a pending copy confirmation when the message switches", async () => {
+    let resolveWrite!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((resolve) => {
+      resolveWrite = resolve;
+    }));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    mocks.app.value.message = {
+      ...message,
+      verificationCode: { code: "181083", source: "text" },
+    };
+    const { container } = render(MessageView);
+
+    const banner = container.querySelector(".code-banner") as HTMLElement;
+    await fireEvent.click(within(banner).getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("181083");
+
+    // Another message is selected before the clipboard write resolves.
+    mocks.app.value.message = {
+      ...message,
+      envelope: { ...message.envelope, id: "message-2" },
+      verificationCode: { code: "999111", source: "text" },
+    };
+    resolveWrite();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.queryByText("Copied")).toBeNull();
+    expect(mocks.app.value.lastError).toBeNull();
+  });
+
+  it("reports a fixed error when every copy path fails", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
+      configurable: true,
+    });
+    Object.defineProperty(document, "execCommand", {
+      value: vi.fn(() => false),
+      configurable: true,
+    });
+    mocks.app.value.message = {
+      ...message,
+      verificationCode: { code: "181083", source: "text" },
+    };
+    const { container } = render(MessageView);
+
+    const banner = container.querySelector(".code-banner") as HTMLElement;
+    await fireEvent.click(within(banner).getByRole("button", { name: "Copy" }));
+
+    await waitFor(() => expect(mocks.app.value.lastError).toBe("Could not copy the code"));
+    expect(mocks.app.value.lastError).not.toContain("181083");
+    expect(screen.queryByText("Copied")).toBeNull();
   });
 
   it("renders HTML email in an isolated sandboxed document", () => {
@@ -385,7 +531,7 @@ describe("MessageView", () => {
     expect(screen.getByRole("button", { name: "HTML" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "Text" })).toHaveAttribute("aria-pressed", "false");
 
-    await fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    await fireEvent.click(screen.getByRole("button", { name: /details/i }));
     expect(screen.getByText("Message-ID")).toBeInTheDocument();
   });
 
@@ -562,12 +708,14 @@ describe("MessageView", () => {
 });
 
 describe("MessageView full-app reader", () => {
-  it("Escape returns to the message list", async () => {
+  it("Escape returns to the message list and keeps the selected row", async () => {
     mocks.clearMessageView.mockClear();
     mocks.closeFullAppReader.mockClear();
+    mocks.app.value.listCollapsed = true;
     render(MessageView);
     await fireEvent.keyDown(window, { key: "Escape" });
-    expect(mocks.clearMessageView).toHaveBeenCalled();
     expect(mocks.closeFullAppReader).toHaveBeenCalled();
+    // The reader closes over the list; the row must stay selected.
+    expect(mocks.clearMessageView).not.toHaveBeenCalled();
   });
 });

@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
       envelopes: [] as unknown[],
       envelopesLoading: false,
       envelopesLoadingMore: false,
+      incomingPulseIds: [] as string[],
       searching: false,
       savedSearches: [] as unknown[],
       selectedEnvelope: null as unknown,
@@ -35,8 +36,11 @@ const mocks = vi.hoisted(() => ({
     },
   },
   clearMessageSelection: vi.fn(),
+  clearIncomingPulse: vi.fn(),
   deleteSelectedPermanently: vi.fn(),
+  emptyTrash: vi.fn(),
   loadMoreEnvelopes: vi.fn(),
+  markFolderAsRead: vi.fn(),
   moveSelectedToFolder: vi.fn(),
   moveSelectedToRole: vi.fn(),
   selectAllMessages: vi.fn(),
@@ -54,6 +58,7 @@ const mocks = vi.hoisted(() => ({
   recordFolderScroll: vi.fn(),
   restoredFolderScroll: vi.fn(() => null),
   setUnreadOnly: vi.fn(),
+  syncNow: vi.fn(),
   prefetcher: {
     hover: vi.fn(),
     focusMove: vi.fn(),
@@ -108,6 +113,7 @@ describe("ThreadList", () => {
       envelopes: [],
       envelopesLoading: false,
       envelopesLoadingMore: false,
+      incomingPulseIds: [],
       searching: false,
       savedSearches: [],
       selectedEnvelope: null,
@@ -186,6 +192,50 @@ describe("ThreadList", () => {
     expect(unreadLabel).toHaveTextContent("Unread");
     expect(document.querySelector(".unread-pip")).toBeTruthy();
     expect(document.querySelectorAll(".unread-pip")).toHaveLength(1);
+  });
+
+  it("pulses only the arriving row and clears it on animationend", async () => {
+    const base = {
+      mailboxId: "inbox",
+      from: [{ name: "Alice", addr: "alice@example.org" }],
+      to: [],
+      date: null,
+      flags: [],
+      hasAttachment: false,
+      size: 10,
+      keywords: [],
+    };
+    const arrived = {
+      ...base,
+      id: "arrived-1",
+      subject: "Arrived",
+      serverUid: 1,
+      messageId: "arrived@example.org",
+      threadId: "thread-arrived",
+      sources: [{ mailboxId: "inbox", serverUid: 1 }],
+    };
+    const other = {
+      ...base,
+      id: "other-1",
+      subject: "Other",
+      serverUid: 2,
+      messageId: "other@example.org",
+      threadId: "thread-other",
+      sources: [{ mailboxId: "inbox", serverUid: 2 }],
+    };
+    mocks.app.value.envelopes = [arrived, other];
+    // "not-visible" is outside the virtual window: it must not decorate any
+    // rendered row, recycled or otherwise.
+    mocks.app.value.incomingPulseIds = ["arrived-1", "not-visible"];
+    mocks.clearIncomingPulse.mockClear();
+    render(ThreadList);
+
+    const rows = screen.getAllByRole("option");
+    expect(rows[0]).toHaveClass("pulse");
+    expect(rows[1]).not.toHaveClass("pulse");
+
+    await fireEvent.animationEnd(rows[0]);
+    expect(mocks.clearIncomingPulse).toHaveBeenCalledWith("arrived-1");
   });
 
   it("opens quick actions on right click and marks the row read", async () => {
@@ -465,6 +515,38 @@ describe("ThreadList", () => {
 
     await fireEvent.keyDown(document.querySelector(".row")!, { key: "t" });
     expect(document.querySelectorAll(".row")).toHaveLength(2);
+  });
+
+  it("s flags once and ignores held or shifted presses", async () => {
+    mocks.setEnvelopeFlag.mockClear();
+    mocks.app.value.envelopes = [
+      {
+        id: "flag-1",
+        mailboxId: "inbox",
+        subject: "Flag me",
+        from: [],
+        to: [],
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 1,
+        messageId: "flag@example.org",
+        threadId: "thread-flag",
+        keywords: [],
+        sources: [{ mailboxId: "inbox", serverUid: 1 }],
+      },
+    ];
+    render(ThreadList);
+    const row = document.querySelector(".row")!;
+
+    await fireEvent.keyDown(row, { key: "s" });
+    expect(mocks.setEnvelopeFlag).toHaveBeenCalledTimes(1);
+
+    mocks.setEnvelopeFlag.mockClear();
+    await fireEvent.keyDown(row, { key: "s", repeat: true });
+    await fireEvent.keyDown(row, { key: "S", shiftKey: true });
+    expect(mocks.setEnvelopeFlag).not.toHaveBeenCalled();
   });
 
   it("shows row dates in local time", () => {

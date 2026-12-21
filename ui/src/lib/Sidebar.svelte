@@ -17,6 +17,7 @@
   import { flattenFolderTree, folderRoleHue, sidebarTree, type FolderRow } from "./folderNav";
   import { tagColor } from "./tags";
   import { trapFocus } from "./trapFocus";
+  import { tick } from "svelte";
 
   interface Props {
     onadd?: () => void;
@@ -34,6 +35,15 @@
   let folderDelete = $state<Mailbox | null>(null);
   let folderBusy = $state(false);
   let expandedByAccount = $state<Record<string, string[]>>(loadExpandedFolders());
+  // Paths expanded at least once this session. Their children stay mounted
+  // (clipped by `grid-template-rows: 0fr`) so collapsing animates and child
+  // state and focus survive the toggle.
+  let mountedExpanded = $state<Record<string, string[]>>({});
+  // First expansions wait a frame so the freshly mounted children paint in
+  // their collapsed state before the row track animates open.
+  const pendingExpands = new Set<string>();
+
+  type FolderRowNode = { row: FolderRow; open: boolean; children: FolderRowNode[] };
 
   function loadExpandedFolders(): Record<string, string[]> {
     try {
@@ -54,18 +64,72 @@
       .reduce((sum, folder) => sum + folder.unread, 0),
   );
 
-  function rowsFor(accountDbId: string): FolderRow[] {
+  function rowsFor(accountDbId: string): FolderRowNode[] {
     const tree = sidebarTree(app.value.folders.filter((folder) => folder.accountId === accountDbId));
-    return flattenFolderTree(tree, new Set(expandedByAccount[accountDbId] ?? []));
+    const expanded = new Set(expandedByAccount[accountDbId] ?? []);
+    const mounted = new Set([...expanded, ...(mountedExpanded[accountDbId] ?? [])]);
+    // Rows under the current expansion carry the rolled-up counts; rows kept
+    // mounted only for the collapse animation reuse the mounted flatten.
+    const visible = new Map(flattenFolderTree(tree, expanded).map((row) => [row.path, row]));
+    const rows = flattenFolderTree(tree, mounted).map((row) => visible.get(row.path) ?? row);
+    const roots: FolderRowNode[] = [];
+    const stack: FolderRowNode[] = [];
+    for (const row of rows) {
+      while (stack.length > row.depth) stack.pop();
+      const node: FolderRowNode = { row, open: expanded.has(row.path), children: [] };
+      const parent = stack[stack.length - 1];
+      if (row.depth > 0 && parent) parent.children.push(node);
+      else roots.push(node);
+      stack.push(node);
+    }
+    return roots;
+  }
+
+  function rememberMounted(accountDbId: string, path: string) {
+    const mounted = new Set(mountedExpanded[accountDbId] ?? []);
+    if (mounted.has(path)) return;
+    mounted.add(path);
+    mountedExpanded = { ...mountedExpanded, [accountDbId]: [...mounted] };
+  }
+
+  function nextFrame(): Promise<void> {
+    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  }
+
+  async function togglePath(accountDbId: string, path: string) {
+    const key = `${accountDbId}\u0000${path}`;
+    const current = new Set(expandedByAccount[accountDbId] ?? []);
+    if (current.has(path)) {
+      pendingExpands.delete(key);
+      current.delete(path);
+      expandedByAccount = { ...expandedByAccount, [accountDbId]: [...current] };
+      // Remember the path so its children stay mounted while it collapses.
+      rememberMounted(accountDbId, path);
+      return;
+    }
+    if (pendingExpands.has(key)) {
+      // A second click during the wait cancels the queued first expansion.
+      pendingExpands.delete(key);
+      return;
+    }
+    if (!(mountedExpanded[accountDbId] ?? []).includes(path)) {
+      // Mount the children collapsed, let them paint, then open the track so
+      // the very first expansion transitions from 0fr too.
+      rememberMounted(accountDbId, path);
+      pendingExpands.add(key);
+      await tick();
+      await nextFrame();
+      if (!pendingExpands.delete(key)) return;
+    }
+    const latest = new Set(expandedByAccount[accountDbId] ?? []);
+    latest.add(path);
+    expandedByAccount = { ...expandedByAccount, [accountDbId]: [...latest] };
   }
 
   function toggleExpanded(accountDbId: string, path: string, event: MouseEvent) {
     event.preventDefault();
     event.stopPropagation();
-    const current = new Set(expandedByAccount[accountDbId] ?? []);
-    if (current.has(path)) current.delete(path);
-    else current.add(path);
-    expandedByAccount = { ...expandedByAccount, [accountDbId]: [...current] };
+    togglePath(accountDbId, path);
   }
 
   function onFolderRow(row: FolderRow, accountDbId: string) {
@@ -73,10 +137,7 @@
       selectFolder(row.folder.id);
       return;
     }
-    const current = new Set(expandedByAccount[accountDbId] ?? []);
-    if (current.has(row.path)) current.delete(row.path);
-    else current.add(row.path);
-    expandedByAccount = { ...expandedByAccount, [accountDbId]: [...current] };
+    togglePath(accountDbId, row.path);
   }
 
   function onContextMenu(e: MouseEvent, accountId: string) {
@@ -216,6 +277,71 @@
 
 <svelte:window onclick={onGlobalClick} />
 
+{#snippet folderRow(node: FolderRowNode, accountDbId: string)}
+  {@const row = node.row}
+  <div class="folder-node" role="none">
+    <div
+      class="folder"
+      class:selected={row.folder != null && app.value.selectedFolderId === row.folder.id}
+      class:virtual={row.folder == null}
+      class:unsubscribed={row.folder?.subscribed === false}
+      role="treeitem"
+      aria-selected={row.folder != null && app.value.selectedFolderId === row.folder.id}
+      aria-expanded={row.expandable ? node.open : undefined}
+      style:padding-left="{8 + row.depth * 14}px"
+    >
+      {#if row.expandable}
+        <button
+          type="button"
+          class="twist"
+          class:open={node.open}
+          aria-label={node.open ? `Collapse ${row.label}` : `Expand ${row.label}`}
+          onclick={(event) => toggleExpanded(accountDbId, row.path, event)}
+        ></button>
+      {:else}
+        <span class="twist-spacer"></span>
+      {/if}
+      <button
+        type="button"
+        class="folder-select"
+        aria-current={row.folder != null && app.value.selectedFolderId === row.folder.id ? "page" : undefined}
+        onclick={() => onFolderRow(row, accountDbId)}
+        oncontextmenu={(event) => row.folder && openFolderMenu(event, row.folder)}
+      >
+        <span class="folder-name">
+          {#if row.folder}
+            <span
+              class="folder-glyph role-hue-{folderRoleHue(row.folder.role)}"
+              aria-hidden="true"
+            ><ActionIcon name={folderIcon(row.folder.role)} /></span>
+          {/if}
+          {row.folder && roleLabel(row.folder.role) !== "Other" ? roleLabel(row.folder.role) : row.label}
+        </span>
+        <span class="counts">
+          {#if row.unread > 0}
+            <span class="unread">{row.unread}</span>
+          {/if}
+          <span class="total">{row.total}</span>
+        </span>
+      </button>
+    </div>
+    {#if row.expandable}
+      <div
+        class="folder-children"
+        class:open={node.open}
+        aria-hidden={node.open ? undefined : "true"}
+        inert={node.open ? undefined : true}
+      >
+        <div class="folder-children-inner" role="group">
+          {#each node.children as child (child.row.id)}
+            {@render folderRow(child, accountDbId)}
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 <aside class="sidebar" data-navigation="sidebar" use:sidebarKeyboard>
   <div class="account-scroll">
     <button
@@ -228,7 +354,6 @@
       <span class="unified-count" class:unread={unifiedUnread > 0}>{unifiedUnread}</span>
     </button>
     {#each app.value.accounts as account (account.id)}
-      {@const folders = rowsFor(account.dbId)}
       {@const accountError = app.value.accountErrors[account.id]}
       {@const accountStatus = app.value.accountStatuses[account.id]}
       <div class="account-group">
@@ -282,52 +407,8 @@
           </button>
         {/if}
         <div role="tree" aria-label={`${account.name} folders`}>
-          {#each folders as row (row.id)}
-            <div
-              class="folder"
-              class:selected={row.folder != null && app.value.selectedFolderId === row.folder.id}
-              class:virtual={row.folder == null}
-              class:unsubscribed={row.folder?.subscribed === false}
-              role="treeitem"
-              aria-selected={row.folder != null && app.value.selectedFolderId === row.folder.id}
-              aria-expanded={row.expandable ? row.expanded : undefined}
-              style:padding-left="{8 + row.depth * 14}px"
-            >
-              {#if row.expandable}
-                <button
-                  type="button"
-                  class="twist"
-                  class:open={row.expanded}
-                  aria-label={row.expanded ? `Collapse ${row.label}` : `Expand ${row.label}`}
-                  onclick={(event) => toggleExpanded(account.dbId, row.path, event)}
-                ></button>
-              {:else}
-                <span class="twist-spacer"></span>
-              {/if}
-              <button
-                type="button"
-                class="folder-select"
-                aria-current={row.folder != null && app.value.selectedFolderId === row.folder.id ? "page" : undefined}
-                onclick={() => onFolderRow(row, account.dbId)}
-                oncontextmenu={(event) => row.folder && openFolderMenu(event, row.folder)}
-              >
-                <span class="folder-name">
-                  {#if row.folder}
-                    <span
-                      class="folder-glyph role-hue-{folderRoleHue(row.folder.role)}"
-                      aria-hidden="true"
-                    ><ActionIcon name={folderIcon(row.folder.role)} /></span>
-                  {/if}
-                  {row.folder && roleLabel(row.folder.role) !== "Other" ? roleLabel(row.folder.role) : row.label}
-                </span>
-                <span class="counts">
-                  {#if row.unread > 0}
-                    <span class="unread">{row.unread}</span>
-                  {/if}
-                  <span class="total">{row.total}</span>
-                </span>
-              </button>
-            </div>
+          {#each rowsFor(account.dbId) as node (node.row.id)}
+            {@render folderRow(node, account.dbId)}
           {/each}
         </div>
       </div>
@@ -593,6 +674,15 @@
     transition: none;
   }
   .folder.virtual { color: var(--fg-muted); }
+  /* Children stay mounted and the row track animates 0fr <-> 1fr; app.css is
+     the single reduced-motion switch and clamps the duration to 0.01 ms. */
+  .folder-children {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 140ms ease;
+  }
+  .folder-children.open { grid-template-rows: 1fr; }
+  .folder-children-inner { min-height: 0; overflow: hidden; }
   .twist, .twist-spacer {
     width: var(--control-md);
     flex: 0 0 var(--control-md);
