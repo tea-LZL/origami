@@ -17,6 +17,7 @@ import {
 import { withUnreadToken } from "./searchHighlight";
 import { mergeThreadMembers } from "./threads";
 import { createPrefetcher } from "./prefetch";
+import { perfMark, perfMeasure } from "./perf";
 import { insertIncomingEnvelope } from "./incoming";
 import {
   applyUnreadListReload,
@@ -109,6 +110,9 @@ export function applyInterfaceScale(percent: number): void {
 }
 
 export type WorkspaceLayout = "three-pane" | "two-pane" | "reading";
+
+/** Options for opening a message; `reload` forces a fresh body fetch. */
+export type SelectOptions = { reload?: boolean };
 
 export interface ComposerAttachment {
   name: string;
@@ -268,7 +272,14 @@ export const app: { value: State } = $state({ value: { ...initial } });
 
 let envelopeRequest = 0;
 let messageRequest = 0;
+/** Envelope whose body request is in flight; guards against duplicate loads. */
+let loadingEnvelopeId: string | null = null;
+/** Request that owns the in-flight marker; a superseded request's marker is stale. */
+let loadingRequest = 0;
 let markReadTimer: ReturnType<typeof setTimeout> | null = null;
+/** How long the previous body stays visible while the next one loads. */
+const MESSAGE_STALE_GRACE_MS = 400;
+let staleMessageTimer: ReturnType<typeof setTimeout> | null = null;
 let folderRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let catalogRefreshPending = false;
 let undoToken = 0;
@@ -384,6 +395,28 @@ function snapshotFolderView() {
 
 function patch(partial: Partial<State>) {
   Object.assign(app.value, partial);
+}
+
+/** Run a chore after the browser has had a chance to paint the click. */
+function afterPaint(task: () => void) {
+  setTimeout(task, 0);
+}
+
+/**
+ * Patch one list row in place. Replacing only the touched element keeps every
+ * other row referentially stable, so keyed rows do not re-render. Returns false
+ * when the row is missing or every change is already equal.
+ */
+function patchEnvelope(id: string, changes: Partial<Envelope>): boolean {
+  const index = app.value.envelopes.findIndex((item) => item.id === id);
+  if (index === -1) return false;
+  const current = app.value.envelopes[index]!;
+  const keys = Object.keys(changes) as (keyof Envelope)[];
+  if (keys.every((key) => current[key] === changes[key])) return false;
+  const envelopes = [...app.value.envelopes];
+  envelopes[index] = { ...current, ...changes };
+  patch({ envelopes });
+  return true;
 }
 
 /** Mark-as-read delay seconds: 0 = immediately, -1 = never. */
@@ -831,6 +864,10 @@ export async function selectFolder(folderId: string) {
   }
   snapshotFolderView();
   messageRequest += 1;
+  if (staleMessageTimer !== null) {
+    clearTimeout(staleMessageTimer);
+    staleMessageTimer = null;
+  }
   prefetcher.cancel();
   localStorage.setItem("origami-last-folder", folderId);
   const cached = folderViews.get(folderViewKey(folderId));
@@ -863,6 +900,10 @@ export async function selectFolder(folderId: string) {
 
 export async function selectUnifiedInbox() {
   messageRequest += 1;
+  if (staleMessageTimer !== null) {
+    clearTimeout(staleMessageTimer);
+    staleMessageTimer = null;
+  }
   prefetcher.cancel();
   localStorage.setItem("origami-last-folder", "unified");
   patch({
@@ -1010,19 +1051,40 @@ export async function loadMoreEnvelopes() {
   }
 }
 
-export async function selectEnvelope(envelope: Envelope) {
+export async function selectEnvelope(envelope: Envelope, options?: SelectOptions) {
   const sources = envelopeSources(envelope);
   const primary = sources.find((source) =>
     source.mailboxId === envelope.mailboxId && source.serverUid === envelope.serverUid,
   ) ?? sources[0];
   if (!primary) return;
+  // Selecting the row that is already open (or still loading) is a no-op:
+  // rapid j/k or repeated clicks must not refetch the same body.
+  if (
+    !options?.reload
+    && app.value.selectedEnvelope?.id === envelope.id
+    && (app.value.message?.envelope.id === envelope.id
+      || (loadingEnvelopeId === envelope.id && loadingRequest === messageRequest))
+  ) return;
+  perfMark("origami:select:start");
   const request = ++messageRequest;
+  loadingEnvelopeId = envelope.id;
+  loadingRequest = request;
   prefetcher.cancel();
   if (markReadTimer !== null) {
     clearTimeout(markReadTimer);
     markReadTimer = null;
   }
   patch({ selectedEnvelope: envelope, messageLoading: true, activeComposerId: null });
+  perfMark("origami:select:patched");
+  // Keep the previous body visible for a short grace period while the new
+  // one loads; the skeleton only appears if the load outlives the grace.
+  if (app.value.message && app.value.message.envelope.id !== envelope.id) {
+    if (staleMessageTimer !== null) clearTimeout(staleMessageTimer);
+    staleMessageTimer = setTimeout(() => {
+      staleMessageTimer = null;
+      if (request === messageRequest) patch({ message: null });
+    }, MESSAGE_STALE_GRACE_MS);
+  }
   try {
     let message: MessageDto | null = null;
     let loadedSource: EnvelopeSource | null = null;
@@ -1043,7 +1105,6 @@ export async function selectEnvelope(envelope: Envelope) {
       }
     }
     if (!message) {
-      if (app.value.message?.envelope.id !== envelope.id) patch({ message: null });
       for (const source of orderedSources) {
         try {
           message = await api.getMessage(source.mailboxId, source.serverUid);
@@ -1071,6 +1132,10 @@ export async function selectEnvelope(envelope: Envelope) {
         hasAttachment: attachmentState,
       },
     };
+    if (staleMessageTimer !== null) {
+      clearTimeout(staleMessageTimer);
+      staleMessageTimer = null;
+    }
     patch({
       message: messageWithAttachmentState,
       messageLoading: false,
@@ -1078,8 +1143,10 @@ export async function selectEnvelope(envelope: Envelope) {
         item.id === envelope.id ? { ...item, hasAttachment: attachmentState } : item
       ),
     });
+    perfMark("origami:message:patched");
+    perfMeasure("origami:select->message", "origami:select:start");
     prefetcher.focusMove(envelope);
-    void loadThreadMembers(envelope);
+    afterPaint(() => { void loadThreadMembers(envelope); });
     // First-open marks as read per the configured delay: optimistic local
     // flip + command. Delayed flips fire only if the same message is still
     // selected when the timer lands.
@@ -1088,13 +1155,16 @@ export async function selectEnvelope(envelope: Envelope) {
       const markSeen = async () => {
         if (request !== messageRequest || app.value.selectedEnvelope?.id !== envelope.id) return;
         const next: Flag[] = Array.from(new Set([...messageWithAttachmentState.envelope.flags, "Seen"]));
-        const envelopes = retainForUnreadFilter(app.value.envelopes.map((item) =>
-          item.id === envelope.id ? { ...item, flags: next } : item
-        ));
+        patchEnvelope(envelope.id, { flags: next });
+        // The opened row stays in an unread-only list because it is selected,
+        // but rows marked read by an earlier open must still drop out.
+        if (app.value.unreadOnly) {
+          const retained = retainForUnreadFilter(app.value.envelopes);
+          if (retained.length !== app.value.envelopes.length) patch({ envelopes: retained });
+        }
         const selectedNext =
-          envelopes.find((item) => item.id === envelope.id) ?? app.value.selectedEnvelope;
+          app.value.envelopes.find((item) => item.id === envelope.id) ?? app.value.selectedEnvelope;
         patch({
-          envelopes,
           // Keep the selection state in sync with the page patch — a stale
           // unseen copy would otherwise win later merges (see known-drift).
           selectedEnvelope: selectedNext,
@@ -1107,7 +1177,7 @@ export async function selectEnvelope(envelope: Envelope) {
           await Promise.all(
             sources.map((source) => api.storeFlags(source.mailboxId, source.serverUid, next)),
           );
-          await refreshAfterMessageAction();
+          refreshFoldersSoon();
         } catch (e) {
           patch({ lastError: String(e) });
         }
@@ -1119,12 +1189,21 @@ export async function selectEnvelope(envelope: Envelope) {
           void markSeen();
         }, delay * 1000);
       } else {
-        await markSeen();
+        afterPaint(() => { void markSeen(); });
       }
     }
   } catch (e) {
     if (request !== messageRequest) return;
+    if (staleMessageTimer !== null) {
+      clearTimeout(staleMessageTimer);
+      staleMessageTimer = null;
+    }
     patch({ messageLoading: false, lastError: String(e) });
+    if (app.value.message?.envelope.id !== envelope.id) patch({ message: null });
+  } finally {
+    // Only the latest request owns the in-flight marker; a superseded
+    // request must not clear the newer one.
+    if (request === messageRequest) loadingEnvelopeId = null;
   }
 }
 
@@ -1232,11 +1311,11 @@ export async function removeSavedSearch(id: string) {
   }
 }
 
-export function selectEnvelopeExclusive(envelope: Envelope) {
+export function selectEnvelopeExclusive(envelope: Envelope, options?: SelectOptions) {
   // Opening a message is not a bulk selection: the action bar belongs to the
   // checkboxes, while the anchor keeps shift-click ranges starting here.
   patch({ selectionAnchorId: envelope.id });
-  return selectEnvelope(envelope);
+  return selectEnvelope(envelope, options);
 }
 
 function envelopeSources(envelope: Envelope): EnvelopeSource[] {
@@ -1284,6 +1363,10 @@ export function clearMessageSelection() {
 
 export function clearMessageView() {
   messageRequest += 1;
+  if (staleMessageTimer !== null) {
+    clearTimeout(staleMessageTimer);
+    staleMessageTimer = null;
+  }
   patch({ selectedEnvelope: null, message: null, messageLoading: false });
 }
 

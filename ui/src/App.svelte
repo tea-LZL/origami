@@ -265,8 +265,8 @@
     to { opacity: 1; }
   }
   @keyframes reader-in {
-    from { opacity: 0; transform: translateY(6px) scale(0.995); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
+    from { opacity: 0; transform: translateY(3px); }
+    to { opacity: 1; transform: translateY(0); }
   }
   .read-surface { flex: 1; min-height: 0; display: flex; }
   .read-hidden { display: none; }

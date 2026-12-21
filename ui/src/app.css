@@ -89,11 +89,10 @@
   --glass-bg: color-mix(in oklab, var(--bg-raised) 98%, transparent);
   --glass-strong: color-mix(in oklab, var(--bg-raised) 98%, transparent);
   --glass-border: color-mix(in oklab, var(--fg) 13%, transparent);
-  --glass-blur: blur(22px) saturate(160%);
   --glass-shadow: 0 26px 64px rgba(0, 0, 0, 0.3);
   --titlebar-height: 40px;
   --transition-fast: 80ms ease;
-  --transition-med: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --transition-med: 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
   --focus-ring: #164f9e;
 
   /* Typography */
@@ -458,6 +457,11 @@ button {
 
 button:disabled { cursor: not-allowed; }
 
+button:active:not(:disabled) {
+  opacity: 0.85;
+  transition: none;
+}
+
 input,
 textarea,
 select {
@@ -517,8 +521,8 @@ html {
 }
 
 @keyframes surface-in {
-  from { opacity: 0; transform: translateY(7px) scale(0.985); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes skeleton-breathe {

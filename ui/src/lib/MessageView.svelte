@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     app,
@@ -18,7 +18,7 @@
   import { commandChordLabel, dispatchCommand } from "./commands";
   import { api } from "./api";
   import { attachmentAction, imageDataUrl, previewText } from "./attachmentOpen";
-  import { allowedLinkHref, sanitizeMessageHtml } from "./messageHtml";
+  import { acceptedDeferred, allowedLinkHref, SANITIZE_DEFER_BYTES, sanitizeMessageHtml, type SanitizedMessageHtml } from "./messageHtml";
   import {
     allowRemoteOrigins,
     allowRemoteSender,
@@ -27,6 +27,7 @@
     REMOTE_CONTENT_POLICY_EVENT,
   } from "./remoteContent";
   import { mergeThreadMembers, threadMembers } from "./threads";
+  import { perfMark } from "./perf";
   import { handleMessageBodyKeydown, messageBodyKeyboard, scrollMessageBody } from "./navigation";
   import OrigamiArtwork from "./OrigamiArtwork.svelte";
   import ActionIcon from "./ActionIcon.svelte";
@@ -47,6 +48,7 @@
   let measuredMessageId: string | null = null;
   let emailObserver: ResizeObserver | null = null;
   let bodyObserver: ResizeObserver | null = null;
+  let measureFrame: number | null = null;
   let preview = $state<{
     index: number;
     name: string;
@@ -151,6 +153,8 @@
   });
 
   $effect(() => () => {
+    if (measureFrame !== null) cancelAnimationFrame(measureFrame);
+    measureFrame = null;
     emailObserver?.disconnect();
     bodyObserver?.disconnect();
   });
@@ -189,19 +193,73 @@
     return () => window.removeEventListener(REMOTE_CONTENT_POLICY_EVENT, refreshRemoteAllowlist);
   });
 
-  const safeHtml = $derived.by(() => {
-    const html = app.value.message?.html;
-    return html ? sanitizeMessageHtml(html, {
+  function htmlPolicy() {
+    return {
       allowRemoteImages: remoteContentAllowed || senderRemoteContentAllowed,
       allowedOrigins: new Set(allowedRemoteOrigins),
       canvasColor,
-    }, app.value.message?.envelope.id) : {
+    };
+  }
+
+  function emptySanitizedHtml(): SanitizedMessageHtml {
+    return {
       html: "",
       srcdoc: "",
       blockedResources: 0,
       blockedHosts: [],
       blockedOrigins: [],
     };
+  }
+
+  // Small bodies sanitize synchronously so they paint in one go; large ones
+  // are deferred to a timer so the selection click paints first.
+  const immediateHtml = $derived.by((): SanitizedMessageHtml | null => {
+    const html = app.value.message?.html;
+    if (!html || html.length > SANITIZE_DEFER_BYTES) return null;
+    perfMark("origami:sanitize:start");
+    const value = sanitizeMessageHtml(html, htmlPolicy(), app.value.message?.envelope.id);
+    perfMark("origami:sanitize:end");
+    return value;
+  });
+
+  let deferredHtml = $state<{ messageId: string; value: SanitizedMessageHtml } | null>(null);
+  let sanitizingMessageId = $state<string | null>(null);
+
+  const displayedHtml = $derived(
+    immediateHtml
+      ?? acceptedDeferred(deferredHtml, app.value.message?.envelope.id ?? null)?.value
+      ?? null,
+  );
+  const safeHtml = $derived(displayedHtml ?? emptySanitizedHtml());
+
+  $effect(() => {
+    const html = app.value.message?.html;
+    const id = app.value.message?.envelope.id;
+    if (!html || !id || html.length <= SANITIZE_DEFER_BYTES) {
+      sanitizingMessageId = null;
+      return;
+    }
+    const policy = htmlPolicy();
+    sanitizingMessageId = id;
+    // Never show a deferred body from the previous message.
+    if (untrack(() => deferredHtml)?.messageId !== id) deferredHtml = null;
+    const timer = setTimeout(() => {
+      try {
+        perfMark("origami:sanitize:start");
+        const value = sanitizeMessageHtml(html, policy, id);
+        perfMark("origami:sanitize:end");
+        const accepted = acceptedDeferred(
+          { messageId: id, value },
+          app.value.message?.envelope.id ?? null,
+        );
+        if (!accepted) return;
+        deferredHtml = accepted;
+      } finally {
+        // A failed sanitize must not leave the reader on "Rendering…" forever.
+        sanitizingMessageId = null;
+      }
+    }, 0);
+    return () => clearTimeout(timer);
   });
 
   const safeText = $derived(app.value.message?.text ?? "");
@@ -212,6 +270,17 @@
       app.value.threadCrossFolder,
     ),
   );
+
+  // While a newly selected message loads, the previous body stays on screen.
+  // Actions that would act on that stale body wait until the ids line up.
+  const bodyMatchesSelection = $derived(
+    !app.value.message
+    || !app.value.selectedEnvelope
+    || app.value.message.envelope.id === app.value.selectedEnvelope.id,
+  );
+  // A stale body is readable but must not be acted on; with no body loaded
+  // there is nothing to reply to, forward, or attach either.
+  const actionsAvailable = $derived(app.value.message !== null && bodyMatchesSelection);
 
   function openExternalLink(event: MouseEvent) {
     const target = event.target;
@@ -254,7 +323,17 @@
     measuredMessageId = app.value.message?.envelope.id ?? null;
   }
 
+  /** Coalesce iframe load and resize signals into one measurement per frame. */
+  function scheduleEmailMeasure() {
+    if (measureFrame !== null) cancelAnimationFrame(measureFrame);
+    measureFrame = requestAnimationFrame(() => {
+      measureFrame = null;
+      measureEmailFrame();
+    });
+  }
+
   function bindEmailFrame(event: Event) {
+    perfMark("origami:frame:loaded");
     const frame = event.currentTarget;
     if (!(frame instanceof HTMLIFrameElement)) return;
     const document = frame.contentDocument;
@@ -269,15 +348,15 @@
       if (bodyEl) handleMessageBodyKeydown(keyEvent, bodyEl);
     });
 
-    measureEmailFrame();
+    scheduleEmailMeasure();
     emailObserver?.disconnect();
     if (typeof ResizeObserver !== "undefined" && document.documentElement) {
-      emailObserver = new ResizeObserver(() => measureEmailFrame());
+      emailObserver = new ResizeObserver(() => scheduleEmailMeasure());
       emailObserver.observe(document.documentElement);
     }
     bodyObserver?.disconnect();
     if (typeof ResizeObserver !== "undefined" && bodyEl) {
-      bodyObserver = new ResizeObserver(() => measureEmailFrame());
+      bodyObserver = new ResizeObserver(() => scheduleEmailMeasure());
       bodyObserver.observe(bodyEl);
     }
   }
@@ -304,7 +383,7 @@
   );
 
   function headerEnvelope() {
-    return app.value.message?.envelope ?? app.value.selectedEnvelope;
+    return app.value.selectedEnvelope ?? app.value.message?.envelope ?? null;
   }
 
   function fromText(): string {
@@ -508,7 +587,7 @@
             class="icon"
             aria-label="Reply"
             title={replying ? "Preparing reply…" : titled("reply", "Reply")}
-            disabled={replying}
+            disabled={replying || !actionsAvailable}
             onclick={() => void startReply("reply")}
           >
             <ActionIcon name="reply" />
@@ -518,7 +597,7 @@
             class="icon"
             aria-label="Reply all"
             title={replying ? "Preparing reply…" : titled("reply-all", "Reply all")}
-            disabled={replying}
+            disabled={replying || !actionsAvailable}
             onclick={() => void startReply("replyAll")}
           >
             <ActionIcon name="reply-all" />
@@ -528,7 +607,7 @@
             class="icon"
             aria-label="Forward"
             title={forwarding ? "Preparing forward…" : titled("forward", "Forward")}
-            disabled={forwarding}
+            disabled={forwarding || !actionsAvailable}
             onclick={() => void startForward()}
           >
             <ActionIcon name="forward" />
@@ -578,6 +657,7 @@
         <span class="date">{formatMessageDate(env.date)}</span>
         {#if app.value.messageLoading}
           <span role="status" aria-live="polite">Fetching…</span>
+          <span class="progress-line" aria-hidden="true"></span>
         {:else}
           <span>Stored locally</span>
         {/if}
@@ -634,12 +714,12 @@
           <strong>Remote content blocked</strong>
           <span>{safeHtml.blockedResources} image{safeHtml.blockedResources === 1 ? "" : "s"} from {safeHtml.blockedHosts.join(", ") || "unknown sources"}</span>
           <div class="remote-actions">
-            <button type="button" onclick={loadRemoteContentOnce}>Load images once</button>
+            <button type="button" disabled={!actionsAvailable} onclick={loadRemoteContentOnce}>Load images once</button>
             {#if safeHtml.blockedOrigins.length > 0}
-              <button type="button" class="risk" onclick={alwaysAllowBlockedSources}>Always allow these sources</button>
+              <button type="button" class="risk" disabled={!actionsAvailable} onclick={alwaysAllowBlockedSources}>Always allow these sources</button>
             {/if}
             {#if senderAddress()}
-              <button type="button" onclick={alwaysAllowSender}>Always allow this sender</button>
+              <button type="button" disabled={!actionsAvailable} onclick={alwaysAllowSender}>Always allow this sender</button>
             {/if}
           </div>
         </div>
@@ -648,7 +728,7 @@
         <div class="parse-warning" role="status">Some MIME parts could not be decoded completely.</div>
       {/if}
 
-      {#if preview}
+      {#if preview && bodyMatchesSelection}
         <div
           class="attachment-view"
           role="region"
@@ -668,11 +748,12 @@
         </div>
       {/if}
 
-      {#key env.id}
+      {#key message.envelope.id}
       <div
         class="body"
         class:scrollable={!showsFrame}
         class:sheet-fit={showsFrame && frameHeight !== null}
+        class:stale={!bodyMatchesSelection}
         data-navigation="message-body"
         tabindex="-1"
         aria-label="Message body"
@@ -695,6 +776,8 @@
               onload={bindEmailFrame}
             ></iframe>
           </div>
+        {:else if sanitizingMessageId !== null && (contentMode === "html" || !safeText)}
+          <p class="empty" role="status" aria-live="polite">Rendering…</p>
         {:else if safeText}
           <pre class="text">{safeText}</pre>
         {:else}
@@ -721,14 +804,14 @@
                       <button
                         type="button"
                         aria-label={`View ${name}`}
-                        disabled={busyIndex !== null}
+                        disabled={busyIndex !== null || !actionsAvailable}
                         onclick={() => viewAttachment(att.index)}
                       >{busyIndex === att.index && busyMode === "view" ? "Viewing…" : "View"}</button>
                     {/if}
                     <button
                       type="button"
                       aria-label={`Open ${name}`}
-                      disabled={busyIndex !== null}
+                      disabled={busyIndex !== null || !actionsAvailable}
                       onclick={() => openAttachment(att.index)}
                     >{busyIndex === att.index && busyMode === "open" ? "Opening…" : "Open"}</button>
                   </div>
@@ -915,6 +998,40 @@
   .meta .date { margin-left: auto; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
   .meta .date::before { content: none; }
   .meta [role="status"] { color: var(--fg-subtle); }
+  .meta .progress-line {
+    position: relative;
+    align-self: center;
+    width: 72px;
+    height: 2px;
+    margin-left: 8px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--accent) 22%, transparent);
+  }
+  .meta .progress-line::before { content: none; }
+  .meta .progress-line::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 38%;
+    border-radius: inherit;
+    background: var(--accent);
+    animation: progress-line 1.1s ease-in-out infinite;
+  }
+  @keyframes progress-line {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(265%); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(:root:not([data-motion="full"])) .progress-line::after {
+      animation: none;
+      width: 100%;
+    }
+  }
+  :global(:root[data-motion="reduced"]) .progress-line::after {
+    animation: none;
+    width: 100%;
+  }
   .recipients {
     display: flex;
     align-items: center;
@@ -1032,6 +1149,9 @@
   .conversation button:hover { background: var(--bg-sunken); }
   .conversation button.current { background: var(--accent); color: var(--accent-fg); }
   .body { min-width: 0; }
+  /* The previous selection's body stays readable but visibly out of date.
+     Cancel the fade-in fill, which would otherwise pin opacity at 1. */
+  .body.stale { opacity: 0.55; animation: none; }
   /* Short HTML mail ends the sheet after its content instead of painting an
      empty full-height page; long mail still fills and scrolls inside. */
   .body.sheet-fit { flex: 0 1 auto; min-height: 0; }

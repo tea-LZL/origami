@@ -49,6 +49,24 @@ const sanitizationOptions = {
 
 const SANITIZED_CACHE_ENTRIES = 12;
 const SANITIZED_CACHE_BYTES = 16 * 1024 * 1024;
+/**
+ * HTML larger than this is sanitized after the first paint: parsing and
+ * purifying hundreds of kilobytes would otherwise block the click that
+ * selected the message.
+ */
+export const SANITIZE_DEFER_BYTES = 200 * 1024;
+
+/**
+ * A deferred sanitize result may only be shown when it still belongs to the
+ * message on screen; a slow result for a previous selection is discarded.
+ */
+export function acceptedDeferred<T extends { messageId: string }>(
+  result: T | null,
+  currentMessageId: string | null,
+): T | null {
+  return result?.messageId === currentMessageId ? result : null;
+}
+
 const sanitizedCache = new Map<string, { value: SanitizedMessageHtml; bytes: number }>();
 let sanitizedCacheBytes = 0;
 

@@ -12,6 +12,11 @@ export interface Scenario {
   searchResults?: Envelope[];
   /** Keyed by `${mailboxId}:${serverUid}`. */
   messages?: Record<string, MessageDto>;
+  /** Same keys as `messages`, but only `get_message` answers these: the body
+   *  exists on the server and not yet in the local cache. */
+  networkMessages?: Record<string, MessageDto>;
+  /** Milliseconds to wait before answering a command, keyed by command name. */
+  delays?: Record<string, number>;
   /** Answer for `provider_hints` while the add-account wizard detects. */
   providerHints?: Record<string, unknown>;
   /** Answer for `add_account` when the wizard saves. */
@@ -38,6 +43,8 @@ const defaults = (): Required<Scenario> => ({
   envelopes: [],
   searchResults: [],
   messages: {},
+  networkMessages: {},
+  delays: {},
   providerHints: {
     description: "",
     imapHost: null,
@@ -63,6 +70,8 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
     window.__TAURI_CALLS__ = calls;
     const invoke = async (cmd: string, args: Record<string, unknown>) => {
       calls.push({ cmd, args });
+      const delay = seed.delays?.[cmd];
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       switch (cmd) {
         case "app_info":
           return { name: "Origami", coreVersion: "e2e", shellVersion: "e2e" };
@@ -84,8 +93,11 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
         case "search_count":
           return seed.searchResults.length;
         case "get_cached_message":
-        case "get_message":
           return seed.messages[`${String(args.folderId)}:${String(args.serverUid)}`] ?? null;
+        case "get_message":
+          return seed.messages[`${String(args.folderId)}:${String(args.serverUid)}`]
+            ?? seed.networkMessages[`${String(args.folderId)}:${String(args.serverUid)}`]
+            ?? null;
         case "send_message":
           return { accepted: true };
         case "get_notification_settings":

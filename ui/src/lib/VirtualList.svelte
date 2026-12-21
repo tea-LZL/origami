@@ -244,6 +244,12 @@
   .row.unread.active {
     background: color-mix(in oklab, var(--accent) 10%, var(--bg-raised));
   }
+  /* Press feedback stays on the background: no transform, so rows never shift. */
+  .row:active,
+  .row.unread:active,
+  .row.checked:active {
+    background: color-mix(in oklab, var(--accent) 12%, var(--bg-raised));
+  }
   @media (forced-colors: active) {
     .row.unread {
       background: transparent;

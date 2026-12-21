@@ -125,9 +125,7 @@
     align-items: center;
     justify-content: space-between;
     padding-left: 14px;
-    background: var(--glass-bg);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
+    background: var(--bg);
     border-bottom: 1px solid var(--glass-border);
     box-shadow: inset 0 -1px 0 var(--paper-highlight);
     flex-shrink: 0;

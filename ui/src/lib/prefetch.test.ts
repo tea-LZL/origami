@@ -32,7 +32,7 @@ describe("createPrefetcher", () => {
     prefetcher.hover(envelope("a", 1));
     prefetcher.hover(envelope("b", 2));
     prefetcher.hover(envelope("c", 3));
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(250);
 
     expect(mocked).toHaveBeenCalledTimes(1);
     expect(mocked.mock.calls[0][0]).toHaveLength(3);
@@ -41,7 +41,7 @@ describe("createPrefetcher", () => {
   it("sends_predictive_priority", async () => {
     const prefetcher = createPrefetcher();
     prefetcher.hover(envelope("a", 1));
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(250);
 
     expect(mocked).toHaveBeenCalledWith([
       { folderId: "folder-1", serverUid: 1, priority: "predictive" },
@@ -52,9 +52,39 @@ describe("createPrefetcher", () => {
     const prefetcher = createPrefetcher();
     prefetcher.hover(envelope("a", 1));
     prefetcher.cancel();
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(250);
 
     expect(mocked).not.toHaveBeenCalled();
+  });
+
+  it("cancels a pending hover prefetch", () => {
+    vi.useFakeTimers();
+    const prefetcher = createPrefetcher();
+    const target = envelope("a", 1);
+    prefetcher.hover(target);
+    vi.advanceTimersByTime(100);
+    prefetcher.cancelPredictive();
+    vi.advanceTimersByTime(500);
+    expect(mocked).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it("keeps viewport prefetch after cancelling predictive", () => {
+    vi.useFakeTimers();
+    const prefetcher = createPrefetcher();
+    const target = envelope("a", 1);
+    // Hover a different row: hovering the viewport row itself would upgrade
+    // that entry to "predictive", leaving nothing for this test to keep.
+    const hovered = envelope("b", 2);
+    prefetcher.viewport([target], { start: 0, end: 1 });
+    prefetcher.hover(hovered);
+    prefetcher.cancelPredictive();
+    vi.advanceTimersByTime(500);
+    expect(mocked).toHaveBeenCalledTimes(1);
+    expect(mocked.mock.calls[0][0]).toEqual([
+      { folderId: "folder-1", serverUid: 1, priority: "viewport" },
+    ]);
+    vi.useRealTimers();
   });
 });
 
@@ -120,7 +150,7 @@ describe("createPrefetcher viewport", () => {
   it("collapses_repeated_hover", async () => {
     const prefetcher = createPrefetcher();
     for (let i = 0; i < 4; i++) prefetcher.hover(envelope("a", 1));
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(250);
 
     expect(mocked.mock.calls[0][0]).toHaveLength(1);
   });

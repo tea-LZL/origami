@@ -38,7 +38,7 @@ function stubLocalStorage() {
   });
 }
 
-function envelope(id: string, flags: string[] = []): Envelope {
+function envelope(id: string, flags: string[] = [], serverUid = 1): Envelope {
   return {
     id,
     mailboxId: "folder-1",
@@ -51,10 +51,10 @@ function envelope(id: string, flags: string[] = []): Envelope {
     keywords: [],
     hasAttachment: false,
     size: 10,
-    serverUid: 1,
+    serverUid,
     messageId: `<${id}@example.org>`,
     threadId: `<${id}@example.org>`,
-    sources: [{ mailboxId: "folder-1", serverUid: 1 }],
+    sources: [{ mailboxId: "folder-1", serverUid }],
   } as unknown as Envelope;
 }
 
@@ -79,6 +79,11 @@ function message(id: string, flags: string[] = []): MessageDto {
   } as unknown as MessageDto;
 }
 
+/** Cached body for a row the user has not read yet. */
+function withoutSeen(id: string): MessageDto {
+  return message(id, []);
+}
+
 describe("delayed mark as read", () => {
   beforeEach(() => {
     stubLocalStorage();
@@ -89,6 +94,8 @@ describe("delayed mark as read", () => {
     ] as never;
     app.value.selectedFolderId = "folder-1";
     app.value.envelopes = [envelope("row-1")];
+    app.value.selectedEnvelope = null;
+    app.value.message = null;
     app.value.markReadDelay = 0;
     app.value.unreadOnly = false;
     cached.mockReset().mockImplementation(async (folderId: string, serverUid: number) =>
@@ -100,9 +107,57 @@ describe("delayed mark as read", () => {
   it("instant_marks_seen_immediately", async () => {
     app.value.markReadDelay = 0;
     await selectEnvelope(envelope("row-1"));
+    // The mark-read chore runs after the paint boundary, not during the click.
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(storeFlags).toHaveBeenCalledTimes(1);
     expect(app.value.envelopes[0].flags).toContain("Seen");
+  });
+
+  it("marks read after the open, not inside the click handler", async () => {
+    vi.useFakeTimers();
+    cached.mockResolvedValue(withoutSeen("row-1"));
+    const order: string[] = [];
+    setTimeout(() => order.push("paint-boundary"), 0);
+    storeFlags.mockImplementation(async () => { order.push("storeFlags"); });
+    const pending = selectEnvelope(envelope("row-1"));
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(order).toEqual(["paint-boundary", "storeFlags"]);
+  });
+
+  it("coalesces folder refreshes after opening messages", async () => {
+    vi.useFakeTimers();
+    // Each cached body must belong to the row being opened; a body for the
+    // wrong id would short-circuit the open before the mark-read block.
+    cached.mockImplementation(async (_folderId: string, serverUid: number) =>
+      withoutSeen(serverUid === 2 ? "row-2" : "row-1"),
+    );
+    await selectEnvelope(envelope("row-1", [], 1));
+    await vi.advanceTimersByTimeAsync(0);
+    // Letting the first mark run proves both opens reach the refresh request;
+    // otherwise the guard in markSeen would skip the first one and a single
+    // listFolders call would prove nothing about coalescing.
+    expect(storeFlags).toHaveBeenCalledTimes(1);
+    await selectEnvelope(envelope("row-2", [], 2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storeFlags).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(vi.mocked(api.listFolders)).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it("unread_only_drops_the_previous_row_after_opening_another", async () => {
+    app.value.unreadOnly = true;
+    app.value.envelopes = [envelope("row-1"), envelope("row-2", [], 2)];
+    cached.mockImplementation(async (_folderId: string, serverUid: number) =>
+      withoutSeen(serverUid === 2 ? "row-2" : "row-1"),
+    );
+    await selectEnvelope(envelope("row-1"));
+    await vi.advanceTimersByTimeAsync(0);
+    await selectEnvelope(envelope("row-2", [], 2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(app.value.envelopes.map((item) => item.id)).toEqual(["row-2"]);
   });
 
   it("delayed_waits_before_marking", async () => {
@@ -123,6 +178,19 @@ describe("delayed mark as read", () => {
 
   it("delayed_cancelled_when_selection_moves", async () => {
     app.value.markReadDelay = 3;
+    // The coalesced folder refresh now runs during the long advance; keep the
+    // selected folder alive so it reconciles instead of emptying the page.
+    app.value.folders = [{
+      id: "folder-1",
+      accountId: "db-1",
+      name: "INBOX",
+      role: "Inbox",
+      subscribed: true,
+      total: 1,
+      unread: 1,
+      sourceIds: ["folder-1"],
+    }] as never;
+    vi.mocked(api.listFolders).mockResolvedValue(app.value.folders);
     const first = selectEnvelope(envelope("row-1"));
     await vi.advanceTimersByTimeAsync(0);
     await first;

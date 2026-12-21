@@ -336,7 +336,7 @@
 
 </script>
 
-<section class="threadlist" data-navigation="thread-pane" use:messageListKeyboard role="group" aria-label="Messages">
+<section class="threadlist" data-navigation="thread-pane" use:messageListKeyboard role="group" aria-label="Messages" onpointerdowncapture={() => prefetcher.cancelPredictive()}>
   <header class="list-header">
     <div>
       <span class="eyebrow">{app.value.searchQuery.startsWith("tag:") ? "Tag" : app.value.searchQuery.trim() ? "Search" : "Mailbox"}</span>

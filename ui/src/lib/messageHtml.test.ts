@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import DOMPurify from "dompurify";
-import { allowedLinkHref, sanitizeMessageHtml } from "./messageHtml";
+import { acceptedDeferred, allowedLinkHref, sanitizeMessageHtml } from "./messageHtml";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -203,6 +203,23 @@ describe("sanitizeMessageHtml", () => {
 
     expect(sanitize).toHaveBeenCalledTimes(2);
     sanitize.mockRestore();
+  });
+});
+
+describe("acceptedDeferred", () => {
+  it("accepts a deferred result for the message on screen", () => {
+    const result = { messageId: "message-1", value: "sanitized" };
+    expect(acceptedDeferred(result, "message-1")).toBe(result);
+  });
+
+  it("discards a deferred result for a previous message", () => {
+    const result = { messageId: "message-1", value: "sanitized" };
+    expect(acceptedDeferred(result, "message-2")).toBeNull();
+  });
+
+  it("returns null without a deferred result or a current message", () => {
+    expect(acceptedDeferred(null, "message-1")).toBeNull();
+    expect(acceptedDeferred({ messageId: "message-1", value: "sanitized" }, null)).toBeNull();
   });
 });
 

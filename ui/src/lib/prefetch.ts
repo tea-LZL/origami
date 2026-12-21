@@ -20,6 +20,7 @@ export interface Prefetcher {
   hover(envelope: PrefetchTarget): void;
   focusMove(envelope: PrefetchTarget | null): void;
   viewport(envelopes: PrefetchTarget[], visible: { start: number; end: number }): void;
+  cancelPredictive(): void;
   cancel(): void;
 }
 
@@ -27,7 +28,7 @@ export function createPrefetcher(opts?: {
   debounceMs?: number;
   viewportDebounceMs?: number;
 }): Prefetcher {
-  const debounceMs = opts?.debounceMs ?? 150;
+  const debounceMs = opts?.debounceMs ?? 250;
   const viewportDebounceMs = opts?.viewportDebounceMs ?? 200;
   const rank: Record<PrefetchPriority, number> = { open: 4, predictive: 2, viewport: 1 };
   // Keyed by folder + UID so repeated hovers and overlapping viewport windows
@@ -89,6 +90,16 @@ export function createPrefetcher(opts?: {
         if (queue(envelope, "viewport")) added = true;
       }
       if (added) schedule(viewportDebounceMs);
+    },
+    cancelPredictive() {
+      for (const [key, request] of pending) {
+        if (request.priority === "predictive") pending.delete(key);
+      }
+      // Leave the shared timer alone while a viewport batch is still queued.
+      if (pending.size === 0 && timer != null) {
+        clearTimeout(timer);
+        timer = null;
+      }
     },
     cancel() {
       if (timer != null) clearTimeout(timer);

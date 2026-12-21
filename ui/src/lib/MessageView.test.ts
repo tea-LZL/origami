@@ -1,6 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/svelte";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+afterEach(() => vi.useRealTimers());
 
 const mocks = vi.hoisted(() => ({
   app: {
@@ -209,13 +211,12 @@ describe("MessageView", () => {
   });
 
   it("shows the message date in local time", () => {
-    mocks.app.value.message = {
-      ...message,
-      envelope: {
-        ...message.envelope,
-        date: "Fri, 18 Sep 2026 09:52:41 +0000 (UTC)",
-      },
+    const envelope = {
+      ...message.envelope,
+      date: "Fri, 18 Sep 2026 09:52:41 +0000 (UTC)",
     };
+    mocks.app.value.message = { ...message, envelope };
+    mocks.app.value.selectedEnvelope = envelope;
     render(MessageView);
     const expected = new Intl.DateTimeFormat(undefined, {
       dateStyle: "medium",
@@ -368,10 +369,9 @@ describe("MessageView", () => {
   });
 
   it("marks a flagged message's star as pressed and filled", () => {
-    mocks.app.value.message = {
-      ...message,
-      envelope: { ...message.envelope, flags: ["Seen", "Flagged"] },
-    };
+    const envelope = { ...message.envelope, flags: ["Seen", "Flagged"] };
+    mocks.app.value.message = { ...message, envelope };
+    mocks.app.value.selectedEnvelope = envelope;
     render(MessageView);
 
     const star = screen.getByRole("button", { name: "Star" });
@@ -422,17 +422,42 @@ describe("MessageView", () => {
     expect(container.querySelector("header")).toBeTruthy();
   });
 
-  it("header_switches_to_message_when_loaded", () => {
+  it("header_falls_back_to_message_when_nothing_is_selected", () => {
     mocks.app.value.messageLoading = false;
-    mocks.app.value.selectedEnvelope = {
-      ...message.envelope,
-      subject: "Stale envelope subject",
-    };
+    mocks.app.value.selectedEnvelope = null;
     mocks.app.value.message = message;
     render(MessageView);
 
     expect(screen.getByRole("heading", { name: "Remote images" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Stale envelope subject" })).toBeNull();
+  });
+
+  it("keeps the header on the selected envelope and disables reply while its body loads", () => {
+    mocks.app.value.selectedEnvelope = { ...(message.envelope as object), id: "new-1", subject: "New subject" };
+    mocks.app.value.message = {
+      ...message,
+      html: "",
+      text: "old body",
+      attachments: [{
+        index: 0,
+        partPath: "2",
+        name: "photo.png",
+        mime: "image/png",
+        size: 5,
+        inline: false,
+        cid: null,
+      }],
+    };
+    mocks.app.value.messageLoading = true;
+    const { container } = render(MessageView);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("New subject");
+    expect(screen.getByRole("button", { name: "Reply" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reply all" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Forward" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "View photo.png" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open photo.png" })).toBeDisabled();
+    expect(screen.getByText("old body")).toBeInTheDocument();
+    expect(container.querySelector(".body")).toHaveClass("stale");
+    expect(container.querySelector(".progress-line")).not.toBeNull();
   });
 
   it("views an image attachment in the reading pane", async () => {
@@ -522,6 +547,17 @@ describe("MessageView", () => {
 
     expect(screen.queryByRole("button", { name: "View photo.png" })).toBeNull();
     expect(screen.getByRole("button", { name: "Open photo.png" })).toBeInTheDocument();
+  });
+
+  it("defers sanitizing a large message until after the first paint", async () => {
+    vi.useFakeTimers();
+    const big = `<p>${"x".repeat(210 * 1024)}</p>`;
+    mocks.app.value.selectedEnvelope = message.envelope;
+    mocks.app.value.message = { ...message, html: big };
+    render(MessageView);
+    expect(screen.getByText("Rendering…")).toBeInTheDocument();
+    await vi.runAllTimersAsync();
+    expect(screen.queryByText("Rendering…")).not.toBeInTheDocument();
   });
 });
 

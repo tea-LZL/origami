@@ -43,6 +43,8 @@ describe("prefetch cancellation on selection change", () => {
     prefetch.mockClear();
     prefetch.mockResolvedValue(undefined);
     cached.mockReset();
+    app.value.selectedEnvelope = null;
+    app.value.message = null;
   });
 
   it("cancel_on_selection_change", async () => {
@@ -70,7 +72,7 @@ describe("prefetch cancellation on selection change", () => {
 
     prefetcher.hover(rowA);
     await selectEnvelope(rowB);
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(250);
 
     expect(prefetch).toHaveBeenCalledTimes(1);
     const requested = prefetch.mock.calls[0][0] as { serverUid: number }[];
