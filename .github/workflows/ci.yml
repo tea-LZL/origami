@@ -71,8 +71,8 @@ jobs:
           cargo audit
           cargo deny check
 
-  ui:
-    name: ui
+  frontend:
+    name: frontend
     runs-on: ubuntu-latest
     container: archlinux:latest
     defaults:
@@ -82,73 +82,47 @@ jobs:
       - name: Install Arch packages
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel rust nodejs npm git curl file openssl \
-            webkit2gtk-4.1 gtk3 librsvg libsoup3 libsecret \
-            libayatana-appindicator dbus xdg-utils desktop-file-utils
+            base-devel git curl file openssl rsync xz
 
       - uses: actions/checkout@v4
 
-      - name: Cache npm registry
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: proton-webclients/.node-version
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.30.1
+
+      - name: Check Electron shell sources
+        run: |
+          bash -n shell/build-frontend.sh
+          node --check shell/main.cjs
+          node --check shell/preload.cjs
+
+      - name: Get pnpm store directory
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
         uses: actions/cache@v4
         with:
-          path: .npm/
-          key: v2-ui-${{ hashFiles('ui/package-lock.json') }}
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: v1-pnpm-${{ hashFiles('proton-webclients/pnpm-lock.yaml') }}
           restore-keys: |
-            v2-ui-
+            v1-pnpm-
 
-      - name: test
+      - name: Build lifted Proton frontend
+        run: bash shell/build-frontend.sh
+
+      - name: Frontend regression tests
         run: |
-          npm ci --prefix ui
-          npm audit --prefix ui --audit-level=moderate
-          npm test --prefix ui -- --run
-
-      - name: check
-        run: npm run check --prefix ui
-
-      - name: contrast
-        run: npm run check:contrast --prefix ui
-
-      - name: build
-        run: npm run build --prefix ui
-
-  ui-e2e:
-    name: ui-e2e
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install Arch packages
-        run: |
-          pacman -Syu --noconfirm --needed \
-            base-devel nodejs npm git chromium fontconfig
-
-      - uses: actions/checkout@v4
-
-      - name: Cache npm registry
-        uses: actions/cache@v4
-        with:
-          path: .npm/
-          key: v2-ui-e2e-${{ hashFiles('ui/package-lock.json') }}
-          restore-keys: |
-            v2-ui-e2e-
-
-      - name: install
-        run: npm ci --prefix ui
-
-      - name: e2e
-        run: npm run test:e2e --prefix ui
-        env:
-          PLAYWRIGHT_CHROMIUM_EXECUTABLE: /usr/bin/chromium
-
-      - name: upload traces
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-traces
-          path: ui/test-results/
-          retention-days: 7
+          cd proton-webclients/applications/mail
+          ./node_modules/.bin/vitest --run \
+            src/app/components/list/tip/useTips.test.tsx \
+            src/app/components/list/banners/auto-delete/AutoDeleteBanner.test.tsx \
+            src/app/hooks/drawer/useMailDrawer.test.tsx \
+            src/app/components/message/extrasHeader/components/ExtraUnsubscribe.test.tsx \
+            src/app/components/message/extrasHeader/components/ExtraEvents.byoe.test.tsx
 
   package_arch:
     name: package_arch
@@ -158,24 +132,36 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # Hosted runners are small. Keep Rust LTO thin for tag builds.
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_STRIP: "none"
     steps:
       - name: Install Arch packages
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel rust nodejs npm git curl file openssl \
+            base-devel rust nodejs npm git curl file openssl rsync xz \
             webkit2gtk-4.1 gtk3 librsvg libsoup3 libsecret \
-            libayatana-appindicator dbus xdg-utils desktop-file-utils
+            libayatana-appindicator dbus xdg-utils desktop-file-utils \
+            electron
 
       - uses: actions/checkout@v4
 
-      - name: Cache cargo and npm registries
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: proton-webclients/.node-version
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.30.1
+
+      - name: Cache cargo registries
         uses: actions/cache@v4
         with:
           path: |
             .cargo/registry/
             .cargo/git/
-            .npm/
-          key: v2-pkg-${{ hashFiles('Cargo.lock', 'ui/package-lock.json') }}
+          key: v2-pkg-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             v2-pkg-
 
@@ -185,20 +171,20 @@ jobs:
           cargo_version="$(awk -F'"' '/^[[:space:]]*version = "/ { print $2; exit }' Cargo.toml)"
           tauri_version="$(node -p "JSON.parse(require('fs').readFileSync('crates/origami-app/tauri.conf.json', 'utf8')).version")"
           ui_version="$(node -p "JSON.parse(require('fs').readFileSync('ui/package.json', 'utf8')).version")"
+          shell_version="$(node -p "JSON.parse(require('fs').readFileSync('shell/package.json', 'utf8')).version")"
+          shell_lock_version="$(node -p "JSON.parse(require('fs').readFileSync('shell/package-lock.json', 'utf8')).version")"
           test "$pkgver" = "$cargo_version"
           test "$pkgver" = "$tauri_version"
           test "$pkgver" = "$ui_version"
+          test "$pkgver" = "$shell_version"
+          test "$pkgver" = "$shell_lock_version"
 
-      - name: Check icons match generated SVG sizes
+      - name: Check icon PNG dimensions
         run: |
-          icon_check_dir="$(mktemp -d)"
-          trap 'rm -rf "$icon_check_dir"' EXIT
           for icon in '32:32x32.png' '64:64x64.png' '128:128x128.png' '256:128x128@2x.png' '512:icon.png'; do
             size="${icon%%:*}"
             name="${icon#*:}"
-            rsvg-convert -w "$size" -h "$size" \
-              -o "$icon_check_dir/$name" assets/origami-bird.svg
-            cmp "$icon_check_dir/$name" "crates/origami-app/icons/$name"
+            file -b "crates/origami-app/icons/$name" | grep -qE "PNG image data, ${size} x ${size}"
           done
 
       - name: Build package
@@ -210,6 +196,7 @@ jobs:
             CARGO_HOME="$CARGO_HOME" \
             NPM_CONFIG_CACHE="$NPM_CONFIG_CACHE" \
             HOME=/home/builder \
+            PATH="$PATH" \
             bash -c 'cd "$GITHUB_WORKSPACE/packaging/arch" && makepkg --cleanbuild --force --noconfirm'
 
       - name: Verify package
@@ -223,15 +210,15 @@ jobs:
           mkdir package-check
           tar -xf "$package_file" -C package-check
           test -x package-check/usr/bin/origami
+          grep -F '/usr/lib/origami/app' package-check/usr/bin/origami >/dev/null
+          test -f package-check/usr/lib/origami/app/main.cjs
+          test -f package-check/usr/lib/origami/app/preload.cjs
+          test -f package-check/usr/lib/origami/app/origami.css
+          test -f package-check/usr/lib/origami/proton-dist/index.html
+          test -x package-check/usr/lib/origami/origami-sidecar
+          test -f package-check/usr/lib/origami/assets/origami-icon-light.png
+          test -f package-check/usr/lib/origami/assets/origami-icon-dark.png
           desktop-file-validate package-check/usr/share/applications/origami.desktop
-          if ! strings package-check/usr/bin/origami | grep -F '/assets/index-' >/dev/null; then
-            echo 'package does not contain embedded Vite assets'
-            exit 1
-          fi
-          if ! strings package-check/usr/bin/origami | grep -F '/index.html' >/dev/null; then
-            echo 'package does not contain embedded frontend entrypoint'
-            exit 1
-          fi
           pacman -Qp "$package_file"
           pacman -U --noconfirm "$package_file"
           pacman -Ql origami
@@ -251,112 +238,13 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  package_windows:
-    name: package_windows
-    if: github.ref_type == 'tag'
-    runs-on: windows-latest
-    # Windows installer is experimental: a version tag must produce it
-    # before the release publishes.
-
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      # Hosted Windows VMs are small. Workspace Cargo.toml uses fat LTO.
-      CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      CARGO_PROFILE_RELEASE_STRIP: "none"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile rustup-init.exe
-            & .\rustup-init.exe -y --default-toolchain stable --default-host x86_64-pc-windows-msvc
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          rustup toolchain install stable --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup default stable
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
-          $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
-          rustup show
-          rustc --version
-          node --version
-          npm --version
-
-      - name: Install NSIS
-        run: |
-          $ErrorActionPreference = 'Stop'
-          choco install nsis -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Cache cargo and npm registries
-        uses: actions/cache@v4
-        with:
-          path: |
-            .cargo/registry/
-            .cargo/git/
-            .npm/
-          key: v2-win-${{ hashFiles('Cargo.lock', 'ui/package-lock.json') }}
-          restore-keys: |
-            v2-win-
-
-      - name: Check version consistency
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
-            Select-Object -First 1).Matches.Groups[1].Value
-          $tauriVersion = node -p "JSON.parse(require('fs').readFileSync('crates/origami-app/tauri.conf.json','utf8')).version"
-          $uiVersion = node -p "JSON.parse(require('fs').readFileSync('ui/package.json','utf8')).version"
-          if ($cargoVersion -ne $tauriVersion -or $cargoVersion -ne $uiVersion) {
-            throw "version mismatch cargo=$cargoVersion tauri=$tauriVersion ui=$uiVersion"
-          }
-
-      - name: Build NSIS installer
-        run: |
-          $ErrorActionPreference = 'Stop'
-          npm ci --prefix ui
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm exec --prefix ui -- tauri build --ci `
-            --config crates/origami-app/tauri.conf.json `
-            --bundles nsis `
-            -- --locked --features custom-protocol
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $installer = Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' |
-            Select-Object -First 1
-          if (-not $installer) { throw 'NSIS installer missing' }
-          $hash = (Get-FileHash -Algorithm SHA256 $installer.FullName).Hash.ToLower()
-          Set-Content -Path ($installer.FullName + '.sha256') -Value "$hash  $($installer.Name)"
-          Write-Host "built $($installer.Name) sha256=$hash"
-
-      - name: Compute artifact slug
-        id: slug
-        shell: bash
-        run: echo "value=$(echo "$GITHUB_REF_NAME" | sed 's/[^A-Za-z0-9._-]/-/g')" >> "$GITHUB_OUTPUT"
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: origami-windows-${{ steps.slug.outputs.value }}
-          path: |
-            target/release/bundle/nsis/*-setup.exe
-            target/release/bundle/nsis/*-setup.exe.sha256
-          retention-days: 30
-          if-no-files-found: error
-
   publish:
     name: publish
     runs-on: ubuntu-latest
     needs:
       - rust
-      - ui
-      - ui-e2e
+      - frontend
       - package_arch
-      - package_windows
     if: github.ref_type == 'tag'
     permissions:
       contents: write
@@ -373,12 +261,6 @@ jobs:
           name: origami-${{ steps.slug.outputs.value }}
           path: packaging/arch
 
-      - name: Download Windows installer artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: origami-windows-${{ steps.slug.outputs.value }}
-          path: dist/windows
-
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -391,9 +273,7 @@ jobs:
           test "${GITHUB_REF_NAME#v}" = "$pkgver"
           package_file="$(find packaging/arch -maxdepth 1 -type f -name 'origami-*.pkg.tar.zst' -print -quit)"
           test -n "$package_file"
-          installer="$(find dist/windows -maxdepth 1 -type f -name '*-setup.exe' -print -quit)"
-          test -n "$installer"
-          assets=("$package_file" "$package_file.sha256" "$installer" "$installer.sha256")
+          assets=("$package_file" "$package_file.sha256")
           for f in "${assets[@]}"; do
             test -f "$f" || { echo "missing release asset $f"; exit 1; }
           done

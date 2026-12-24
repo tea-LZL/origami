@@ -1,0 +1,12 @@
+:where(:root[data-ngc]) {
+	.DashboardCard {
+		background-color: var(--drawerappsection-background-color);
+		box-shadow: none;
+
+		.field,
+		.input-element,
+		.checkbox-fakecheck {
+			background-color: var(--background-norm);
+		}
+	}
+}

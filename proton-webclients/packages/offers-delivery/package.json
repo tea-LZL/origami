@@ -1,0 +1,73 @@
+{
+    "name": "@proton/offers-delivery",
+    "description": "Server-driven in-app offer/notification delivery, consumable across Proton web applications",
+    "license": "GPL-3.0",
+    "sideEffects": false,
+    "exports": {
+        "./components/OfferBanner": "./components/OfferBanner.tsx",
+        "./components/OfferDealModal": "./components/OfferDealModal.tsx",
+        "./components/OfferNavbarButton": "./components/OfferNavbarButton.tsx",
+        "./components/OfferStartupModal": "./components/OfferStartupModal.tsx",
+        "./components/OfferTopBanner": "./components/OfferTopBanner.tsx",
+        "./components/useActiveOffer": "./components/useActiveOffer.ts",
+        "./components/useOfferNavbarEntry": "./components/useOfferNavbarEntry.tsx",
+        "./components/useOfferStartupModal": "./components/useOfferStartupModal.tsx",
+        "./components/useOfferUpgrade": "./components/useOfferUpgrade.ts",
+        "./interface": "./interface.ts",
+        "./store/listener": "./store/listener.ts",
+        "./store/slice": "./store/slice.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "i18n:validate": "proton-i18n validate lint-functions",
+        "lint": "oxlint --quiet",
+        "test": "vitest",
+        "test:ci": "pnpm run test --run",
+        "test:watch": "pnpm run test --watch"
+    },
+    "dependencies": {
+        "@proton/app-context": "workspace:^",
+        "@proton/atoms": "workspace:^",
+        "@proton/components": "workspace:^",
+        "@proton/icons": "workspace:^",
+        "@proton/payments": "workspace:^",
+        "@proton/payments-hooks": "workspace:^",
+        "@proton/react-redux-store": "workspace:^",
+        "@proton/redux-shared-store-types": "workspace:^",
+        "@proton/redux-utilities": "workspace:^",
+        "@proton/shared": "workspace:^",
+        "@proton/styles": "workspace:^",
+        "@proton/unleash": "workspace:^",
+        "@proton/utils": "workspace:^",
+        "@reduxjs/toolkit": "catalog:",
+        "react-redux": "catalog:",
+        "ttag": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/i18n": "workspace:^",
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@testing-library/dom": "catalog:",
+        "@testing-library/react": "catalog:",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "@vitejs/plugin-react": "catalog:",
+        "@vitest/coverage-v8": "catalog:",
+        "happy-dom": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    },
+    "peerDependencies": {
+        "react": "^18.3.1 || ^19.0.0",
+        "react-dom": "^18.3.1 || ^19.0.0"
+    }
+}

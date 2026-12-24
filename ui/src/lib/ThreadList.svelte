@@ -6,6 +6,7 @@
     deleteSelectedPermanently,
     emptyTrash,
     forwardAsAttachment,
+    getThreadCounts,
     loadMoreEnvelopes,
     markFolderAsRead,
     moveEnvelopeToRole,
@@ -182,24 +183,82 @@
         .flatMap((envelope) => envelope.keywords),
     )).sort();
   });
-  const threadCounts = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const envelope of app.value.envelopes) {
-      const key = threadKey(envelope);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    return counts;
+  const threadCounts = $derived(getThreadCounts());
+  const listViewKey = $derived.by(() => {
+    const folder = app.value.unifiedInbox
+      ? "unified"
+      : app.value.selectedFolderId ?? "";
+    return `${folder}:${app.value.unreadOnly ? "unread" : "all"}:${app.value.searchQuery}`;
   });
+  // Visible rows are recomputed only on structural list/view changes or thread
+  // expand/collapse. Row-only patches (open/mark-read flags, attachment state)
+  // keep the cached row indices and swap in the patched row objects, so no
+  // full filter + threadKey scan runs on open.
+  type VisibleMemo = {
+    version: number;
+    viewKey: string;
+    length: number;
+    firstId: string | null;
+    lastId: string | null;
+    expandedKey: string;
+    indices: number[];
+    rows: Envelope[];
+  };
+  let visibleMemo: VisibleMemo | null = null;
   const visibleEnvelopes = $derived.by(() => {
-    const seen = new Set<string>();
-    const expanded = new Set(expandedThreads);
-    return app.value.envelopes.filter((envelope) => {
-      const key = threadKey(envelope);
-      if (expanded.has(key)) return true;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    const envelopes = app.value.envelopes;
+    const version = app.value.envelopeListVersion ?? 0;
+    const viewKey = listViewKey;
+    const length = envelopes.length;
+    const firstId = envelopes[0]?.id ?? null;
+    const lastId = envelopes[length - 1]?.id ?? null;
+    const expandedKey = expandedThreads.join("\u0000");
+    let memo = visibleMemo;
+    if (
+      !memo
+      || memo.version !== version
+      || memo.viewKey !== viewKey
+      || memo.length !== length
+      || memo.firstId !== firstId
+      || memo.lastId !== lastId
+      || memo.expandedKey !== expandedKey
+    ) {
+      const seen = new Set<string>();
+      const expanded = new Set(expandedThreads);
+      const indices: number[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const envelope = envelopes[index]!;
+        const key = threadKey(envelope);
+        if (expanded.has(key)) {
+          indices.push(index);
+          continue;
+        }
+        if (seen.has(key)) continue;
+        seen.add(key);
+        indices.push(index);
+      }
+      const rows = indices.map((index) => envelopes[index]!);
+      memo = { version, viewKey, length, firstId, lastId, expandedKey, indices, rows };
+      visibleMemo = memo;
+    }
+    const rows = memo.indices.map((index) => envelopes[index]!);
+    if (
+      rows.length === memo.rows.length
+      && rows.every((row, index) => row === memo.rows[index])
+    ) {
+      return memo.rows;
+    }
+    memo.rows = rows;
+    return rows;
+  });
+  // Search mode (a query is present), not the in-flight IPC flag. Keystrokes
+  // within one search keep this true, so the restore key stays stable.
+  const searching = $derived(app.value.searchQuery.trim() !== "");
+  const listRestoreKey = $derived.by(() => {
+    const folder = app.value.unifiedInbox
+      ? "unified"
+      : app.value.selectedFolderId ?? "";
+    return `${folder}:${app.value.unreadOnly ? "unread" : "all"}:${searching ? "search" : "browse"}`;
   });
 
   function addLabel() {
@@ -316,15 +375,35 @@
         return;
       }
     }
-    if (!["j", "k", "ArrowDown", "ArrowUp"].includes(event.key)) return;
+    if (
+      ![
+        "j",
+        "k",
+        "ArrowDown",
+        "ArrowUp",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+      ].includes(event.key)
+    ) return;
 
     const envelopes = visibleEnvelopes;
     if (envelopes.length === 0) return;
     event.preventDefault();
     const current = envelopes.findIndex((item) => item.id === app.value.selectedEnvelope?.id);
-    const nextIndex = event.key === "j" || event.key === "ArrowDown"
-      ? Math.min(current + 1, envelopes.length - 1)
-      : Math.max(current - 1, 0);
+    const scroller = listEl?.querySelector<HTMLElement>(".virtual");
+    const pageRows = scroller && scroller.clientHeight > 0
+      ? Math.max(1, Math.floor(scroller.clientHeight / Math.max(1, rowHeight)))
+      : 10;
+    let nextIndex = current;
+    if (event.key === "j" || event.key === "ArrowDown") nextIndex = current + 1;
+    else if (event.key === "k" || event.key === "ArrowUp") nextIndex = current - 1;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = envelopes.length - 1;
+    else if (event.key === "PageDown") nextIndex = Math.max(0, current) + pageRows;
+    else if (event.key === "PageUp") nextIndex = Math.max(0, current) - pageRows;
+    nextIndex = Math.max(0, Math.min(nextIndex, envelopes.length - 1));
     const next = envelopes[nextIndex];
     if (event.shiftKey) {
       toggleEnvelopeSelection(next, true);
@@ -333,9 +412,11 @@
       selectEnvelopeExclusive(next);
     }
     requestAnimationFrame(() => {
-      listEl
-        ?.querySelector<HTMLButtonElement>(`[data-item-id="${CSS.escape(next.id)}"]`)
-        ?.focus();
+      const row = listEl?.querySelector<HTMLElement>(
+        `[data-item-id="${CSS.escape(next.id)}"]`,
+      );
+      row?.scrollIntoView?.({ block: "nearest" });
+      row?.focus({ preventScroll: true });
     });
   }
 
@@ -399,11 +480,8 @@
       toggleEnvelopeSelection(envelope);
       selectEnvelope(envelope);
     } else if (narrowWidth()) {
-      // Record the live scroll before the reader replaces the list: the
-      // scroll handler is rAF-coalesced, so a click right after a scroll
-      // could otherwise snapshot a stale position.
-      const scroller = listEl?.querySelector<HTMLElement>(".virtual");
-      if (scroller) recordFolderScroll(scroller.scrollTop);
+      // The passive scroll listener keeps the absolute offset snapshot current;
+      // opening the reader must not overwrite it with a local scrollTop.
       openEnvelopeFullApp(envelope);
     } else {
       selectEnvelopeExclusive(envelope);
@@ -658,8 +736,8 @@
         onHover={(e) => prefetcher.hover(e)}
         onVisibleRange={(range) => prefetcher.viewport(visibleEnvelopes, range)}
         onEndReached={loadMoreEnvelopes}
-        restoreScroll={restoredFolderScroll()}
-        restoreKey={app.value.selectedFolderId ?? ""}
+        restoreScroll={searching ? 0 : restoredFolderScroll()}
+        restoreKey={listRestoreKey}
         onScrollPosition={recordFolderScroll}
         isPulsing={(item) => app.value.incomingPulseIds.includes(item.id)}
         onPulseEnd={(item) => clearIncomingPulse(item.id)}
@@ -1054,7 +1132,6 @@
     color: var(--fg-subtle);
     cursor: pointer;
     opacity: 0;
-    transition: opacity var(--transition-fast), color var(--transition-fast);
   }
   .star-control svg {
     width: 14px;

@@ -1,0 +1,3126 @@
+// Origami bridge adapter for the lifted Proton Mail frontend.
+//
+// Intercepts Proton API fetch requests at window.fetch (the single
+// createApi seam in bootstrap) and answers from Origami's Rust command
+// layer via Tauri invokes. Outside Tauri (WK harness / plain browser
+// dev) it falls back to in-memory fixtures with the same shapes, so the
+// frontend can be exercised end to end without a shell.
+//
+// Proton response envelope: { Code: 1000, ...payload } on HTTP 200.
+
+import { notifyOrigamiAccountsChanged } from './accountsManager';
+import { origamiAttachmentHeaders } from './attachments';
+import { resolveAccountFolder } from './folders';
+import { PROTON_THEMES } from './protonThemes';
+
+export { PROTON_THEMES };
+
+type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<any>;
+
+interface OrigamiAccount {
+    id: string;
+    dbId: string;
+    name: string;
+    email: string;
+}
+interface OrigamiMailbox {
+    id: string;
+    accountId: string; // account dbId
+    name: string;
+    role: string;
+    total: number;
+    unread: number;
+    subscribed: boolean;
+}
+interface OrigamiSource {
+    mailboxId: string;
+    serverUid: number;
+}
+interface LocalLabel {
+    id: string;
+    name: string;
+    color: string;
+    order: number;
+}
+
+interface OrigamiEnvelope {
+    id: string;
+    mailboxId: string;
+    subject: string;
+    from: { name: string | null; addr: string }[];
+    to: { name: string | null; addr: string }[];
+    receivedAt?: number | null;
+    date?: string | null;
+    flags: string[];
+    hasAttachment: boolean;
+    size: number;
+    messageId?: string | null;
+    threadId?: string | null;
+    keywords: string[];
+    sources: OrigamiSource[];
+}
+
+// ---------------------------------------------------------------- fixtures
+
+const FIXTURE_ACCOUNTS: OrigamiAccount[] = [
+    { id: 'acc-1', dbId: 'db-1', name: 'Work', email: 'me@example.org' },
+];
+
+const FIXTURE_FOLDERS: OrigamiMailbox[] = [
+    { id: 'inbox', accountId: 'db-1', name: 'Inbox', role: 'Inbox', total: 3, unread: 1, subscribed: true },
+    { id: 'drafts', accountId: 'db-1', name: 'Drafts', role: 'Drafts', total: 0, unread: 0, subscribed: true },
+    { id: 'sent', accountId: 'db-1', name: 'Sent', role: 'Sent', total: 1, unread: 0, subscribed: true },
+    { id: 'archive', accountId: 'db-1', name: 'Archive', role: 'Archive', total: 0, unread: 0, subscribed: true },
+    { id: 'junk', accountId: 'db-1', name: 'Junk', role: 'Junk', total: 0, unread: 0, subscribed: true },
+    { id: 'trash', accountId: 'db-1', name: 'Trash', role: 'Trash', total: 0, unread: 0, subscribed: true },
+    { id: 'projects', accountId: 'db-1', name: 'Projects', role: 'Other', total: 1, unread: 0, subscribed: true },
+];
+
+function fixtureEnvelope(partial: Partial<OrigamiEnvelope>): OrigamiEnvelope {
+    return {
+        id: 'env-0',
+        mailboxId: 'inbox',
+        subject: '',
+        from: [],
+        to: [],
+        receivedAt: 1793000000,
+        date: null,
+        flags: [],
+        hasAttachment: false,
+        size: 2048,
+        messageId: null,
+        threadId: null,
+        keywords: [],
+        sources: [],
+        ...partial,
+    };
+}
+
+const FIXTURE_ENVELOPES: OrigamiEnvelope[] = [
+    fixtureEnvelope({
+        id: 'env-1',
+        subject: 'Welcome aboard',
+        threadId: 'thread-1',
+        from: [{ name: 'Ada Lovelace', addr: 'ada@example.org' }],
+        to: [{ name: 'Work', addr: 'me@example.org' }],
+        receivedAt: 1793000000,
+        flags: [],
+        sources: [{ mailboxId: 'inbox', serverUid: 101 }],
+    }),
+    fixtureEnvelope({
+        id: 'env-2',
+        subject: 'Re: Welcome aboard',
+        threadId: 'thread-1',
+        from: [{ name: null, addr: 'me@example.org' }],
+        to: [{ name: 'Ada Lovelace', addr: 'ada@example.org' }],
+        receivedAt: 1793003600,
+        flags: ['Seen'],
+        mailboxId: 'sent',
+        sources: [{ mailboxId: 'sent', serverUid: 55 }],
+    }),
+    fixtureEnvelope({
+        id: 'env-3',
+        subject: 'Invoice ready',
+        from: [{ name: 'Billing', addr: 'billing@example.org' }],
+        to: [{ name: 'Work', addr: 'me@example.org' }],
+        receivedAt: 1792990000,
+        flags: ['Seen'],
+        hasAttachment: true,
+        sources: [{ mailboxId: 'inbox', serverUid: 102 }],
+    }),
+    fixtureEnvelope({
+        id: 'env-4',
+        subject: 'Project notes',
+        mailboxId: 'projects',
+        from: [{ name: 'Ada Lovelace', addr: 'ada@example.org' }],
+        to: [{ name: 'Work', addr: 'me@example.org' }],
+        receivedAt: 1792980000,
+        flags: ['Seen'],
+        sources: [{ mailboxId: 'projects', serverUid: 201 }],
+    }),
+];
+
+const FIXTURE_MESSAGES: Record<string, any> = {
+    'inbox:101': {
+        text: 'Welcome to Origami.\nSecond line.',
+        html: '<p>Welcome to Origami.</p><p>Second line with <strong>formatting</strong>.</p>',
+        attachments: [],
+        headers: { cc: [], bcc: [] },
+    },
+    'sent:55': {
+        text: 'Thanks for the welcome.',
+        html: '<p>Thanks for the welcome.</p>',
+        attachments: [],
+        headers: { cc: [], bcc: [] },
+    },
+    'inbox:102': {
+        text: 'Your invoice is attached.',
+        html: '<p>Your invoice is attached.</p>',
+        attachments: [
+            { index: 0, partPath: '1.2', name: 'invoice.pdf', mime: 'application/pdf', size: 4096, inline: false, cid: null },
+        ],
+        headers: { cc: [], bcc: [] },
+    },
+};
+
+async function fixtureInvoke(cmd: string, args: any = {}): Promise<any> {
+    switch (cmd) {
+        case 'list_accounts':
+            return FIXTURE_ACCOUNTS;
+        case 'list_folders':
+            return FIXTURE_FOLDERS.filter(
+                (f) => !args.accountDbId || f.accountId === args.accountDbId,
+            );
+        case 'list_unified_inbox':
+            return FIXTURE_ENVELOPES.filter((e) => e.mailboxId === 'inbox');
+        case 'list_envelopes':
+            return FIXTURE_ENVELOPES.filter((e) => e.mailboxId === args.folderId);
+        case 'thread_envelopes':
+            return FIXTURE_ENVELOPES.filter(
+                (e) => e.threadId === args.threadId || e.id === args.threadId,
+            );
+        case 'get_message_any': {
+            for (const s of args.sources ?? []) {
+                const dto = FIXTURE_MESSAGES[`${s.mailboxId}:${s.serverUid}`];
+                if (dto) {
+                    const env = FIXTURE_ENVELOPES.find(
+                        (e) => e.id === (args.sources[0] ? undefined : undefined) || e.sources.some((x) => x.mailboxId === s.mailboxId && x.serverUid === s.serverUid),
+                    );
+                    return { envelope: env, ...dto, parts: [], parseWarnings: [], verificationCode: null };
+                }
+            }
+            return null;
+        }
+        case 'get_cached_message':
+        case 'get_message': {
+            const dto = FIXTURE_MESSAGES[`${args.folderId}:${args.serverUid}`];
+            const env = FIXTURE_ENVELOPES.find((e) => e.sources.some((x) => x.mailboxId === args.folderId && x.serverUid === args.serverUid));
+            return dto ? { envelope: env, ...dto, parts: [], parseWarnings: [], verificationCode: null } : null;
+        }
+        case 'search_page':
+        case 'search': {
+            const q = String(args.query ?? '').toLowerCase();
+            return FIXTURE_ENVELOPES.filter((e) => e.subject.toLowerCase().includes(q));
+        }
+        case 'search_count':
+            return FIXTURE_ENVELOPES.length;
+        case 'app_info':
+            return { name: 'Origami', coreVersion: 'lift', shellVersion: 'lift' };
+        default:
+            return null;
+    }
+}
+
+// ------------------------------------------------------------------- bridge
+
+function tauriInvoke(): Invoke | null {
+    const internals = (window as any).__TAURI_INTERNALS__;
+    if (internals?.invoke) {
+        return (cmd, args) => internals.invoke(cmd, args ?? {});
+    }
+    return null;
+}
+
+const invoke: Invoke = (cmd, args) => {
+    const tauri = tauriInvoke();
+    if (tauri) return tauri(cmd, args);
+    return fixtureInvoke(cmd, args);
+};
+
+/** Direct Origami command access for lift panels (contacts/settings/security). */
+export function origamiInvoke(cmd: string, args?: Record<string, unknown>): Promise<any> {
+    return invoke(cmd, args ?? {});
+}
+
+// ------------------------------------------------------------- preferences
+// Proton settings persisted through the adapter's GET responses: stored
+// fields merge over the static defaults in the settings routes below.
+// Keys live under `origami-pref-<key>` in localStorage.
+
+export function getOrigamiPref<T>(key: string, fallback: T): T {
+    try {
+        const raw = localStorage.getItem(`origami-pref-${key}`);
+        return raw === null ? fallback : (JSON.parse(raw) as T);
+    } catch {
+        return fallback;
+    }
+}
+
+export function setOrigamiPref(key: string, value: unknown): boolean {
+    try {
+        localStorage.setItem(`origami-pref-${key}`, JSON.stringify(value));
+        return true;
+    } catch {
+        // storage unavailable/quota; pref simply does not persist
+        return false;
+    }
+}
+
+// Local storage limit shown in the sidebar meter (GB, default 10).
+export function getStorageLimitGb(): number {
+    const raw = Number(getOrigamiPref<number>('storage-limit-gb', 10));
+    return Number.isFinite(raw) && raw > 0 ? raw : 10;
+}
+
+export function getStorageLimitBytes(): number {
+    return Math.round(getStorageLimitGb() * 1024 ** 3);
+}
+
+export function setStorageLimitGb(gb: number): boolean {
+    const clamped = Math.max(1, Math.min(10000, Math.round(gb * 100) / 100));
+    return setOrigamiPref('storage-limit-gb', clamped);
+}
+
+export const ORIGAMI_SECURITY_STATS_EVENT = 'origami:security-stats-changed';
+
+export function notifyOrigamiSecurityStatsChanged() {
+    try {
+        window.dispatchEvent(new Event(ORIGAMI_SECURITY_STATS_EVENT));
+    } catch {
+        // window unavailable (should not happen in renderer)
+    }
+}
+
+// ---------------------------------------------------------- identity image
+// Custom avatar per scope (`all` for the unified view, else account
+// dbId), stored as a downscaled data URL in prefs.
+
+export function getIdentityImage(scope: string): string | null {
+    return getOrigamiPref<string>(`identity-image-${scope}`, '') || null;
+}
+
+export function saveIdentityImage(scope: string, dataUrl: string): boolean {
+    const ok = setOrigamiPref(`identity-image-${scope}`, dataUrl);
+    if (ok) notifyOrigamiAccountsChanged();
+    return ok;
+}
+
+export function clearIdentityImage(scope: string) {
+    try {
+        localStorage.removeItem(`origami-pref-identity-image-${scope}`);
+    } catch {
+        // ignore
+    }
+    notifyOrigamiAccountsChanged();
+}
+
+/** Downscale an uploaded image file to a square data URL (max 128px). */
+export async function fileToDownscaledDataUrl(file: File, size = 128): Promise<string> {
+    const url = URL.createObjectURL(file);
+    try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => reject(new Error('Could not read that image'));
+            im.src = url;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Image processing unavailable');
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        ctx.drawImage(
+            img,
+            (img.naturalWidth - side) / 2,
+            (img.naturalHeight - side) / 2,
+            side,
+            side,
+            0,
+            0,
+            size,
+            size,
+        );
+        return canvas.toDataURL('image/png');
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+// ------------------------------------------------------------------ themes
+// Origami's five themes (ui/src/app.css) mapped onto Proton semantic
+// CSS variables. Inline styles on <html> beat Proton's runtime theme
+// stylesheet, so the selected theme wins regardless of base theme.
+
+interface OrigamiThemeTokens {
+    bg: string;
+    raised: string;
+    elevated: string;
+    sunken: string;
+    fg: string;
+    muted: string;
+    subtle: string;
+    border: string;
+    borderStrong: string;
+    accent: string;
+    accentHover: string;
+    accentActive: string;
+    accentFg: string;
+    focus: string;
+    dark: boolean;
+}
+
+export const ORIGAMI_THEMES: Record<string, OrigamiThemeTokens> = {
+    paper: {
+        bg: '#e8e3d8', raised: '#fbf8f0', elevated: '#fbf8f0', sunken: '#f1ece0', fg: '#252b38',
+        muted: '#5c6272', subtle: '#60636a', border: '#d8d0c2', borderStrong: '#bdb29f',
+        accent: '#1d65c1', accentHover: '#1554a6', accentActive: '#104485', accentFg: '#ffffff',
+        focus: '#164f9e', dark: false,
+    },
+    midnight: {
+        bg: '#101827', raised: '#182235', elevated: '#182235', sunken: '#121b2b', fg: '#edf0e9',
+        muted: '#b0bbca', subtle: '#8e9caf', border: '#324058', borderStrong: '#4c5c77',
+        accent: '#83b4ff', accentHover: '#a9cbff', accentActive: '#c8ddff', accentFg: '#102143',
+        focus: '#b8d5ff', dark: true,
+    },
+    ember: {
+        bg: '#1c1815', raised: '#262019', elevated: '#262019', sunken: '#16120f', fg: '#f2ebe0',
+        muted: '#b8aa98', subtle: '#a09080', border: '#3e3427', borderStrong: '#5c4c36',
+        accent: '#d99a3d', accentHover: '#e5aa52', accentActive: '#c8882f', accentFg: '#241a08',
+        focus: '#e5aa52', dark: true,
+    },
+    cyberpunk: {
+        bg: '#05070d', raised: '#0b1019', elevated: '#0b1019', sunken: '#03050a', fg: '#eafcff',
+        muted: '#9db4c6', subtle: '#7f96aa', border: '#1d2a3a', borderStrong: '#2e4258',
+        accent: '#fcee0a', accentHover: '#fff95e', accentActive: '#d9cc00', accentFg: '#0a0a00',
+        focus: '#00f0ff', dark: true,
+    },
+    synthwave: {
+        bg: '#10061c', raised: '#1a0c2c', elevated: '#1a0c2c', sunken: '#090310', fg: '#f7e9ff',
+        muted: '#c2a6de', subtle: '#a888c8', border: '#2f1c47', borderStrong: '#4a2d6b',
+        accent: '#ff2e97', accentHover: '#ff62b1', accentActive: '#d4006f', accentFg: '#1a0010',
+        focus: '#00e5ff', dark: true,
+    },
+};
+
+export const ORIGAMI_THEME_LABELS: Record<string, string> = {
+    paper: 'Paper (light)',
+    midnight: 'Midnight (dark)',
+    ember: 'Ember',
+    cyberpunk: 'Cyberpunk',
+    synthwave: 'Synthwave',
+};
+
+export function getOrigamiTheme(): string {
+    try {
+        return localStorage.getItem('origami-theme') || 'paper';
+    } catch {
+        return 'paper';
+    }
+}
+
+function themeVarValue(name: string, t: OrigamiThemeTokens): string | null {
+    const n = name.replace(/^--optional-/, '');
+    const has = (...parts: string[]) => parts.every((p) => n.includes(p));
+    // Specific exceptions first.
+    if (n === 'text-invert' || n === 'tooltip-text-color') return t.bg;
+    if (n === 'tooltip-background-color') return t.fg;
+    if (n === 'background-invert') return t.fg;
+    if (n === 'logo-text-product-color' || n === 'promotion-interaction-hover') return t.accent;
+    if (n === 'selection-text-color' || n === 'navigation-item-count-text-color') return t.accentFg;
+    if (n === 'text-promotion-bw-button') return t.accentFg;
+    if (has('mark')) return null;
+    // Backgrounds.
+    if (has('icon', 'background')) return has('selected') ? t.accent : t.sunken;
+    if (n === 'email-list-background-color' || n === 'email-item-read-background-color') return t.sunken;
+    if (n === 'email-item-selected-background-color') return t.accent;
+    if (n === 'background-weak' || n === 'background-lowered' || n === 'background-strong') return t.sunken;
+    if (n === 'canvas-background') return t.sunken;
+    if (n === 'navigation-current-item-background-color') return t.sunken;
+    if (n === 'navigation-item-count-background-color') return t.accent;
+    if (n === 'field-disabled-background-color') return t.sunken;
+    if (n === 'cat-background' || n === 'cat-background-dark') return t.sunken;
+    if (n === 'button-hover-background-color') return t.accentHover;
+    if (n === 'button-active-background-color') return t.accentActive;
+    if (n === 'button-default-background-color') return t.accent;
+    if (n === 'selection-background-color' || n === 'highlight-background-norm') return t.accent;
+    // Proton chains: unread rows and elevated surfaces resolve through
+    // --background-elevated (not --background-norm).
+    if (n === 'email-item-unread-background-color' || n === 'background-elevated') return t.elevated;
+    if (has('background')) return t.raised;
+    // Text.
+    if (n === 'text-norm') return t.fg;
+    if (n === 'text-weak' || n === 'promotion-text-weak') return t.muted;
+    if (n === 'text-hint' || n === 'text-disabled' || has('placeholder')) return t.subtle;
+    if (has('disabled', 'text')) return t.subtle;
+    if (has('text') && !has('background')) return t.fg;
+    // Borders.
+    if (n === 'border-strong') return t.borderStrong;
+    if (n === 'toolbar-separator-color' || has('border')) return t.border;
+    // Accent family.
+    if (n === 'primary-contrast' || n === 'interaction-norm-contrast') return t.accentFg;
+    if (n === 'interaction-norm-major-1' || n === 'link-hover') return t.accentHover;
+    if (n === 'interaction-norm-major-2' || n === 'link-active') return t.accentActive;
+    if (has('interaction-ngc-secondary')) {
+        if (has('darker')) return t.borderStrong;
+        if (has('active')) return t.accentActive;
+        if (has('hover')) return t.border;
+        return t.sunken;
+    }
+    if (n === 'focus-ring') return t.focus;
+    if (n === 'shadow-primary-color') return t.border;
+    if (n === 'primary' || has('interaction-norm') || has('interaction-ngc-control') || n === 'link-norm') {
+        return t.accent;
+    }
+    return null;
+}
+
+const THEME_VAR_NAMES = [
+    'background-elevated', 'background-invert', 'background-lowered', 'background-norm',
+    'background-strong', 'background-weak', 'button-active-background-color',
+    'button-default-background-color', 'button-hover-background-color', 'canvas-background',
+    'canvas-border', 'cat-background', 'cat-background-dark', 'drawerappsection-background-color',
+    'email-item-read-background-color', 'email-item-read-icon-background-color',
+    'email-item-read-icon-text-color', 'email-item-read-text-color',
+    'email-item-selected-background-color', 'email-item-selected-icon-background-color',
+    'email-item-selected-icon-text-color', 'email-item-selected-text-color',
+    'email-item-unread-background-color', 'email-item-unread-icon-background-color',
+    'email-item-unread-icon-text-color', 'email-item-unread-text-color',
+    'email-list-background-color', 'email-message-view-background-color',
+    'email-message-view-comfort-background-color', 'field-background-color',
+    'field-disabled-background-color', 'field-disabled-text-color', 'field-focus-background-color',
+    'field-focus-text-color', 'field-hover-background-color', 'field-hover-text-color',
+    'field-placeholder-color', 'field-text-color', 'file-preview-background-color',
+    'file-preview-text-color', 'header-background-color', 'highlight-background-norm',
+    'interaction-ngc-control-strong', 'interaction-ngc-control-stronger',
+    'interaction-ngc-secondary', 'interaction-ngc-secondary-active',
+    'interaction-ngc-secondary-darker', 'interaction-ngc-secondary-darker-active',
+    'interaction-ngc-secondary-darker-hover', 'interaction-ngc-secondary-hover',
+    'interaction-norm', 'interaction-norm-contrast', 'interaction-norm-major-1',
+    'interaction-norm-major-2', 'item-icon-background-color', 'link-active', 'link-hover',
+    'link-norm', 'logo-text-product-color', 'logo-text-proton-color', 'modal-background-color',
+    'modal-text-color', 'navigation-current-item-background-color',
+    'navigation-current-item-text-color', 'navigation-item-count-background-color',
+    'navigation-item-count-text-color', 'primary', 'primary-contrast',
+    'promotion-background-end', 'promotion-background-start', 'promotion-interaction-hover',
+    'promotion-text-color', 'promotion-text-weak', 'search-field-focus-background',
+    'select-background-color', 'selection-background-color', 'selection-text-color',
+    'shadow-primary-color', 'sidebar-background-color', 'text-disabled', 'text-hint',
+    'text-invert', 'text-norm', 'text-promotion-bw-button', 'text-weak',
+    'toolbar-background-color', 'toolbar-border-bottom-color', 'toolbar-separator-color',
+    'toolbar-text-color', 'tooltip-background-color', 'tooltip-text-color', 'border-norm',
+    'border-weak', 'border-strong', 'focus-ring',
+];
+
+export function applyOrigamiTheme(name: string) {
+    const decls: string[] = [];
+    let dark: boolean;
+    let extraRules = '';
+    const proton = PROTON_THEMES[name];
+    if (proton) {
+        // Proton's own themes: apply their var map verbatim, mirroring
+        // plain <-> --optional-* counterparts the theme doesn't define.
+        dark = proton.dark;
+        const vars = proton.vars;
+        for (const [k, v] of Object.entries(vars)) {
+            decls.push(`${k}:${v} !important;`);
+        }
+        for (const [k, v] of Object.entries(vars)) {
+            if (k.startsWith('--optional-')) {
+                const plain = k.slice('--optional-'.length);
+                if (!(plain in vars)) decls.push(`${plain}:${v} !important;`);
+            } else if (!(`--optional-${k}` in vars)) {
+                decls.push(`--optional-${k}:${v} !important;`);
+            }
+        }
+        // Fill-ins: vars a theme doesn't define still carry Snow values
+        // from the base theme's inline vars (e.g. Carbon defines no
+        // --optional-email-item-*-background-color, so list rows stayed
+        // white). Derive missing surfaces from the theme's own anchors.
+        const anchor = (...names: string[]) => {
+            for (const n of names) {
+                const v = vars[n];
+                if (v && !v.includes('var(')) return v;
+            }
+            return undefined;
+        };
+        const bgNorm = anchor('--background-norm', '--optional-background-norm');
+        const pseudo: OrigamiThemeTokens = {
+            bg: anchor('--optional-canvas-background', '--background-weak', '--background-lowered') ?? bgNorm ?? '#ffffff',
+            raised: bgNorm ?? '#ffffff',
+            elevated: anchor('--optional-background-elevated', '--background-elevated') ?? bgNorm ?? '#ffffff',
+            sunken:
+                anchor('--optional-background-lowered', '--background-lowered', '--background-weak') ??
+                bgNorm ??
+                '#ffffff',
+            fg: anchor('--text-norm', '--optional-text-norm') ?? '#000000',
+            muted: anchor('--text-weak', '--optional-text-weak', '--text-norm') ?? '#000000',
+            subtle: anchor('--text-hint', '--text-disabled', '--text-weak', '--text-norm') ?? '#000000',
+            border: anchor('--border-norm', '--optional-border-norm', '--border-weak') ?? '#888888',
+            borderStrong: anchor('--border-strong', '--border-norm', '--optional-border-norm') ?? '#888888',
+            accent: anchor('--primary', '--interaction-norm', '--optional-link-norm') ?? '#6d4aff',
+            accentHover: anchor('--primary-major-1', '--interaction-norm-major-1', '--primary') ?? '#6d4aff',
+            accentActive: anchor('--primary-major-2', '--interaction-norm-major-2', '--primary') ?? '#6d4aff',
+            accentFg: anchor('--primary-contrast', '--interaction-norm-contrast') ?? '#ffffff',
+            focus: anchor('--focus-ring', '--optional-link-norm', '--primary') ?? '#6d4aff',
+            dark: proton.dark,
+        };
+        for (const base of THEME_VAR_NAMES) {
+            if (base in vars || `--optional-${base}` in vars) continue;
+            const value = themeVarValue(base, pseudo);
+            if (!value) continue;
+            decls.push(`--${base}:${value} !important;`);
+            decls.push(`--optional-${base}:${value} !important;`);
+        }
+        // Proton web runs the NGC canvas layout: panels sit on the
+        // canvas tone. Legacy .main paints --background-norm; point it
+        // (and the settings area) at the theme's canvas color so the
+        // reading pane blends into the canvas like Proton's.
+        const canvas = vars['--optional-canvas-background'] ?? vars['--canvas-background'];
+        if (canvas && canvas !== 'transparent' && !canvas.includes('var(')) {
+            extraRules = `.main,.main-area-content,.main header{background-color:${canvas} !important}`;
+        }
+        // Native Proton themes are applied by Proton's own
+        // ThemeProvider (driven by the userSettings Theme payload);
+        // our var sheet would only fight its stylesheet with
+        // hand-derived values. Clear it and let the provider govern.
+        decls.length = 0;
+        extraRules = '';
+    } else {
+        const t = ORIGAMI_THEMES[name] ?? ORIGAMI_THEMES.paper;
+        dark = t.dark;
+        for (const base of THEME_VAR_NAMES) {
+            const value = themeVarValue(base, t);
+            if (!value) continue;
+            decls.push(`--${base}:${value} !important;`);
+            decls.push(`--optional-${base}:${value} !important;`);
+        }
+    }
+    // Proton's ThemeProvider writes vars inline on the .ui-standard
+    // wrapper, which shadows :root values. An !important stylesheet
+    // targeting both layers beats those inline writes.
+    let style = document.getElementById('origami-theme-vars') as HTMLStyleElement | null;
+    if (!style) {
+        style = document.createElement('style');
+        style.id = 'origami-theme-vars';
+        document.head.appendChild(style);
+    }
+    style.textContent =
+        `:root,body,.ui-standard,.ui-prominent{${decls.join('')}}` +
+        `:root{color-scheme:${dark ? 'dark' : 'light'}}` +
+        extraRules;
+    try {
+        localStorage.setItem('origami-theme', name);
+    } catch {
+        // storage unavailable (rare); theme still applies this session
+    }
+}
+
+// ------------------------------------------------------- theme day/night
+// Proton-style Day/Night theme slots with optional sync to the system
+// color scheme. With sync off, the last manually applied theme
+// (`origami-theme`) wins, matching Proton's ThemeModeSetting modes.
+
+export function isDarkThemeName(name: string): boolean {
+    return ORIGAMI_THEMES[name]?.dark ?? PROTON_THEMES[name]?.dark ?? false;
+}
+
+export interface OrigamiThemeSlots {
+    day: string;
+    night: string;
+    sync: boolean;
+}
+
+export function getOrigamiThemeSlots(): OrigamiThemeSlots {
+    const legacy = getOrigamiTheme();
+    const legacyDark = isDarkThemeName(legacy);
+    return {
+        // Proton's defaults: Duotone ("Proton") by day, Carbon by night.
+        day: getOrigamiPref<string>('theme-day', 'proton-duotone'),
+        night: getOrigamiPref<string>('theme-night', legacyDark ? legacy : 'proton-carbon'),
+        sync: getOrigamiPref<boolean>('theme-sync', false),
+    };
+}
+
+export function resolveOrigamiTheme(): string {
+    const { day, night, sync } = getOrigamiThemeSlots();
+    if (!sync) {
+        return getOrigamiTheme();
+    }
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? night : day;
+}
+
+export function setOrigamiThemeSlot(slot: 'day' | 'night', value: string) {
+    setOrigamiPref(`theme-${slot}`, value);
+}
+
+export function setOrigamiThemeSync(on: boolean) {
+    setOrigamiPref('theme-sync', on);
+}
+
+// Proton ThemeTypes indexes (packages/theme/constants.ts) for slot
+// themes that are native Proton themes; Origami themes fall back to
+// Snow (day) / Carbon (night) for the native provider underneath our
+// var sheet.
+const PROTON_THEME_TYPES: Record<string, number> = {
+    'proton-duotone': 0,
+    'proton-carbon': 1,
+    'proton-snow': 2,
+    'proton-monokai': 3,
+    'proton-contrast-light': 4,
+    'proton-legacy': 5,
+    'proton-classic': 6,
+    'proton-contrast-dark': 7,
+};
+
+export function protonThemeTypeOf(name: string, fallback: number): number {
+    return PROTON_THEME_TYPES[name] ?? fallback;
+}
+
+/** ThemeSettingPayload for Proton's native ThemeProvider, derived from
+ *  the day/night slots. Mode: 0 Auto, 1 Dark, 2 Light. */
+export function nativeThemeSettingPayload(slots: OrigamiThemeSlots, applied: string) {
+    return {
+        Mode: slots.sync ? 0 : isDarkThemeName(applied) ? 1 : 2,
+        LightTheme: protonThemeTypeOf(slots.day, 2),
+        DarkTheme: protonThemeTypeOf(slots.night, 1),
+        FontSize: 0,
+        FontFace: 0,
+        Features: 0,
+    };
+}
+
+// ------------------------------------------------------------ account filter
+// null = all accounts. Read by the list/count handlers below.
+
+let accountFilterDbId: string | null = null;
+
+export function setOrigamiAccountFilter(dbId: string | null) {
+    accountFilterDbId = dbId;
+    notifyOrigamiAccountsChanged();
+}
+
+export function getOrigamiAccountFilter(): string | null {
+    return accountFilterDbId;
+}
+
+// --------------------------------------------------------------- date filter
+// Calendar day/range filter: inclusive local day keys (YYYY-MM-DD), null = off.
+
+export const ORIGAMI_DATE_FILTER_EVENT = 'origami:date-filter-changed';
+
+let dateFilter: { startKey: string; endKey: string; begin: number; end: number } | null = null;
+
+function dayStartMs(dayKey: string): number {
+    const [year, month, day] = dayKey.split('-').map(Number);
+    return new Date(year || 1970, (month || 1) - 1, day || 1, 0, 0, 0, 0).getTime();
+}
+
+/** Unix-second bounds for an inclusive local day or date range. */
+export function origamiRangeBounds(startKey: string, endKey = startKey): { begin: number; end: number } {
+    let first = startKey;
+    let last = endKey;
+    if (last < first) [first, last] = [last, first];
+    const beginMs = dayStartMs(first);
+    const endMs = new Date(dayStartMs(last)).setDate(new Date(dayStartMs(last)).getDate() + 1);
+    return { begin: Math.floor(beginMs / 1000), end: Math.floor(endMs / 1000) };
+}
+
+export function origamiDayBounds(dayKey: string): { begin: number; end: number } {
+    return origamiRangeBounds(dayKey, dayKey);
+}
+
+export function setOrigamiDateFilter(startKey: string | null, endKey?: string | null) {
+    if (!startKey) {
+        dateFilter = null;
+    } else {
+        let first = startKey;
+        let last = endKey || startKey;
+        if (last < first) [first, last] = [last, first];
+        dateFilter = { startKey: first, endKey: last, ...origamiRangeBounds(first, last) };
+    }
+    try {
+        window.dispatchEvent(new Event(ORIGAMI_DATE_FILTER_EVENT));
+    } catch {
+        // window unavailable (should not happen in renderer)
+    }
+}
+
+export function getOrigamiDateFilter(): string | null {
+    return dateFilter?.startKey ?? null;
+}
+
+export function getOrigamiDateRange(): { startKey: string; endKey: string } | null {
+    return dateFilter ? { startKey: dateFilter.startKey, endKey: dateFilter.endKey } : null;
+}
+
+function filterByDate(envs: OrigamiEnvelope[]): OrigamiEnvelope[] {
+    if (!dateFilter) return envs;
+    const { begin, end } = dateFilter;
+    return envs.filter((env) => {
+        const time = envelopeTime(env);
+        return time >= begin && time < end;
+    });
+}
+
+// Warm the Rust display cache in the background for the visible list page and
+// hovered rows. This keeps the first click on older/uncached mail a local hit.
+const prefetchedKeys = new Set<string>();
+
+function prefetchEnvelopes(envs: OrigamiEnvelope[]) {
+    if (prefetchedKeys.size > 4000) prefetchedKeys.clear();
+    const requests: { folderId: string; serverUid: number }[] = [];
+    for (const env of envs) {
+        const source = env.sources?.[0];
+        if (!source) continue;
+        const key = `${source.mailboxId}:${source.serverUid}`;
+        if (prefetchedKeys.has(key)) continue;
+        prefetchedKeys.add(key);
+        requests.push({ folderId: source.mailboxId, serverUid: source.serverUid });
+    }
+    if (requests.length === 0) return;
+    invoke('prefetch_messages', { requests }).catch(() => {});
+}
+
+export interface OrigamiDownloadProgress {
+    total: number;
+    downloaded: number;
+    remaining: number;
+    done: boolean;
+}
+
+let downloadProgressState: OrigamiDownloadProgress | null = null;
+const downloadProgressListeners = new Set<() => void>();
+let downloadLoopStarted = false;
+let downloadCancelled = false;
+let downloadTimer: ReturnType<typeof setTimeout> | null = null;
+let downloadPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopDownloadPoll() {
+    if (downloadPollTimer) {
+        clearInterval(downloadPollTimer);
+        downloadPollTimer = null;
+    }
+}
+
+function setDownloadProgress(next: OrigamiDownloadProgress | null) {
+    downloadProgressState = next;
+    for (const listener of [...downloadProgressListeners]) {
+        try {
+            listener();
+        } catch {
+            // a subscriber must not break the downloader
+        }
+    }
+}
+
+export function getOrigamiDownloadProgress(): OrigamiDownloadProgress | null {
+    return downloadProgressState;
+}
+
+export function subscribeOrigamiDownloadProgress(listener: () => void): () => void {
+    downloadProgressListeners.add(listener);
+    return () => {
+        downloadProgressListeners.delete(listener);
+    };
+}
+
+const downloadSleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+    });
+
+function toDownloadProgress(status: any, fallbackTotal = 0, done = false): OrigamiDownloadProgress | null {
+    if (!status) return null;
+    const rawTotal = Number(status.total);
+    const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.round(rawTotal) : fallbackTotal;
+    if (!Number.isFinite(total) || total <= 0) return null;
+    const rawRemaining = Number(status.remaining);
+    const remaining = Number.isFinite(rawRemaining)
+        ? Math.max(0, Math.min(total, Math.round(rawRemaining)))
+        : 0;
+    const rawDownloaded = Number(status.downloaded);
+    const downloaded = Number.isFinite(rawDownloaded)
+        ? Math.max(0, Math.min(total, Math.round(rawDownloaded)))
+        : Math.max(0, total - remaining);
+    return { total, downloaded, remaining, done };
+}
+
+/** Progressively cache message bodies for offline use and local content
+ *  search. Shows live progress through the Origami download toaster. */
+export function startOrigamiDownload() {
+    if (downloadLoopStarted || downloadCancelled) return;
+    if (typeof window !== 'undefined' && (window as any).__ORIGAMI_E2E__) return;
+    downloadLoopStarted = true;
+    const run = async () => {
+        try {
+            const status = await invoke('download_progress').catch(() => null);
+            const initial = toDownloadProgress(status);
+            if (!initial || initial.remaining <= 0) return;
+            let progress = initial;
+            setDownloadProgress(progress);
+            // A batch can take a few seconds on a slow IMAP connection. Poll the
+            // lightweight progress counter while it runs so the toast keeps
+            // moving instead of looking frozen between batch responses.
+            let pollInFlight = false;
+            const pollProgress = () => {
+                if (pollInFlight || downloadCancelled || downloadProgressState?.done) return;
+                pollInFlight = true;
+                void invoke('download_progress')
+                    .then((status) => {
+                        if (downloadCancelled || downloadProgressState?.done) return;
+                        const next = toDownloadProgress(status, progress.total);
+                        if (
+                            next &&
+                            progress.remaining > 0 &&
+                            next.downloaded >= progress.downloaded
+                        ) {
+                            progress = next;
+                            setDownloadProgress(progress);
+                        }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                        pollInFlight = false;
+                    });
+            };
+            downloadPollTimer = setInterval(pollProgress, 1_000);
+            while (!downloadCancelled && progress.remaining > 0) {
+                const result = await invoke('prefetch_history', { limit: 100 }).catch(() => null);
+                if (downloadCancelled) break;
+                const next = toDownloadProgress(result, progress.total);
+                if (next) {
+                    progress = next;
+                    setDownloadProgress(progress);
+                }
+                if (progress.remaining <= 0) break;
+                const waitMs = !result || (result.failed && !result.cached) ? 10_000 : 100;
+                await downloadSleep(waitMs);
+            }
+            stopDownloadPoll();
+            if (!downloadCancelled && progress.remaining <= 0) {
+                const completed: OrigamiDownloadProgress = {
+                    ...progress,
+                    downloaded: progress.total,
+                    remaining: 0,
+                    done: true,
+                };
+                setDownloadProgress(completed);
+                setTimeout(() => {
+                    if (downloadProgressState?.done) setDownloadProgress(null);
+                }, 2_500);
+            }
+        } finally {
+            stopDownloadPoll();
+            downloadLoopStarted = false;
+        }
+    };
+    downloadTimer = setTimeout(() => {
+        downloadTimer = null;
+        void run();
+    }, 2_500);
+}
+
+export function stopOrigamiDownload() {
+    downloadCancelled = true;
+    if (downloadTimer) {
+        clearTimeout(downloadTimer);
+        downloadTimer = null;
+    }
+    stopDownloadPoll();
+    setDownloadProgress(null);
+}
+
+export function origamiPrefetchElement(element: { ID?: string; ConversationID?: string } | undefined) {
+    const id = element?.ID;
+    if (!id) return;
+    void loadState()
+        .then((state) => {
+            const matches = [...state.envelopeById.values()].filter(
+                (env) => env.id === id || env.id === element?.ConversationID || (env.threadId ?? env.id) === id,
+            );
+            if (matches.length > 0) prefetchEnvelopes(matches.slice(0, 4));
+        })
+        .catch(() => {});
+}
+
+function filterByAccount(state: BridgeState, envs: OrigamiEnvelope[]): OrigamiEnvelope[] {
+    if (!accountFilterDbId) return envs;
+    const folderAccount = new Map(state.folders.map((f) => [f.id, f.accountId]));
+    return envs.filter((e) => folderAccount.get(e.mailboxId) === accountFilterDbId);
+}
+
+// -------------------------------------------------------------------- state
+
+interface CategoryOverrides {
+    messages: Map<string, CategoryLabelId>;
+    threads: Map<string, CategoryLabelId>;
+    senders: Map<string, CategoryLabelId>;
+}
+
+interface BridgeState {
+    accounts: OrigamiAccount[];
+    folders: OrigamiMailbox[];
+    envelopeById: Map<string, OrigamiEnvelope>;
+    labelByMailboxId: Map<string, string>;
+    mailboxByLabelId: Map<string, string[]>;
+    localLabels: LocalLabel[];
+    labelAssignments: Record<string, string[]>;
+    categoryOverrides: CategoryOverrides;
+    storageUsed: number;
+    // Drafts created in the composer (Proton-shaped Message payloads),
+    // keyed by server ID assigned in the create-draft handler.
+    localDrafts: Map<string, any>;
+    // Composer attachments uploaded this session, keyed by message ID.
+    // Bytes live here until the next draft save/send folds them in.
+    composerAttachments: Map<string, ComposerAttachment[]>;
+}
+
+interface ComposerAttachment {
+    id: string;
+    name: string;
+    mime: string;
+    size: number;
+    dataBase64: string;
+    contentId: string;
+}
+
+let statePromise: Promise<BridgeState> | null = null;
+
+const SYSTEM_LABELS: Record<string, { id: string; name: string; role: string }> = {
+    Inbox: { id: '0', name: 'Inbox', role: 'Inbox' },
+    Drafts: { id: '8', name: 'Drafts', role: 'Drafts' },
+    Sent: { id: '7', name: 'Sent', role: 'Sent' },
+    Archive: { id: '6', name: 'Archive', role: 'Archive' },
+    Junk: { id: '4', name: 'Spam', role: 'Junk' },
+    Trash: { id: '3', name: 'Trash', role: 'Trash' },
+};
+const ALL_DRAFTS_ID = '1';
+const ALL_SENT_ID = '2';
+const ALL_MAIL_ID = '5';
+const STARRED_ID = '10';
+
+const CATEGORY_PRIMARY_ID = '24';
+const CATEGORY_SOCIAL_ID = '20';
+const CATEGORY_PROMOTIONS_ID = '21';
+const CATEGORY_NEWSLETTERS_ID = '25';
+const CATEGORY_UPDATES_ID = '22';
+const CATEGORY_TRANSACTIONS_ID = '26';
+type CategoryLabelId = '24' | '20' | '21' | '25';
+const CATEGORY_LABEL_ID_SET = new Set([
+    CATEGORY_PRIMARY_ID,
+    CATEGORY_SOCIAL_ID,
+    CATEGORY_PROMOTIONS_ID,
+    CATEGORY_NEWSLETTERS_ID,
+    CATEGORY_UPDATES_ID,
+    CATEGORY_TRANSACTIONS_ID,
+    '23',
+]);
+
+const CATEGORY_SOCIAL_PATTERNS = [
+    'facebook.com',
+    'facebookmail.com',
+    'instagram.com',
+    'twitter.com',
+    'linkedin.com',
+    'pinterest.com',
+    'pinterestmail.com',
+    'reddit.com',
+    'tiktok.com',
+    'youtube.com',
+    'discord.com',
+    'discordapp.com',
+    'telegram.org',
+    'telegram.me',
+    'whatsapp.',
+    'snapchat.com',
+    'quora.com',
+    'meetup.com',
+    'nextdoor.com',
+    'strava.com',
+    'goodreads.com',
+    'threads.net',
+    'bsky.app',
+    'mastodon',
+    'flickr.com',
+    'vimeo.com',
+    'twitch.tv',
+    'tumblr.com',
+    '@x.com',
+];
+const CATEGORY_NEWSLETTER_PATTERNS = [
+    'newsletter',
+    'digest',
+    'briefing',
+    'bulletin',
+    'substack.com',
+    'mailchi.mp',
+    'mailchimp',
+    'beehiiv',
+    'convertkit',
+    'tinyletter',
+    'buttondown',
+    'ghost.io',
+    'weekly roundup',
+    'weekly update',
+    'daily brief',
+    'this week in',
+    'morning brew',
+];
+const CATEGORY_PROMOTION_PATTERNS = [
+    'promo',
+    'marketing',
+    'offers@',
+    'deals@',
+    'sales@',
+    'shop@',
+    'store@',
+    '% off',
+    'sale',
+    'discount',
+    'coupon',
+    'voucher',
+    'free shipping',
+    'limited time',
+    'shop now',
+    'buy now',
+    'clearance',
+    'black friday',
+    'cyber monday',
+    'save up to',
+    'special offer',
+    'special price',
+    'new arrivals',
+    'exclusive deal',
+    'giveaway',
+    'deal of the day',
+    'lowest price',
+    'flash sale',
+    'boxing day',
+    'free delivery',
+    'savings',
+];
+const CATEGORY_TRANSACTIONAL_PATTERNS = [
+    'order delivery',
+    'order #',
+    'order number',
+    'order confirmation',
+    'order shipped',
+    'order dispatched',
+    'order status',
+    'your order',
+    'out for delivery',
+    'delivery confirmation',
+    'delivery update',
+    'delivery date',
+    'estimated delivery',
+    'your delivery',
+    'has shipped',
+    'has been shipped',
+    'tracking number',
+    'tracking link',
+    'track your',
+    'tax invoice',
+    'receipt',
+    'payment successful',
+    'payment received',
+    'refund',
+    'return request',
+    'verification code',
+    'one-time code',
+    'password reset',
+    'security alert',
+    'booking confirmation',
+    'reservation confirmation',
+    'itinerary',
+    'e-ticket',
+];
+
+function emptyCategoryOverrides(): CategoryOverrides {
+    return { messages: new Map(), threads: new Map(), senders: new Map() };
+}
+
+function parseCategoryOverrides(rows: any[]): CategoryOverrides {
+    const overrides = emptyCategoryOverrides();
+    for (const row of rows ?? []) {
+        if (!Array.isArray(row)) continue;
+        const [scope, key, value] = row;
+        const category =
+            value === CATEGORY_PRIMARY_ID ||
+            value === CATEGORY_SOCIAL_ID ||
+            value === CATEGORY_PROMOTIONS_ID ||
+            value === CATEGORY_NEWSLETTERS_ID
+                ? (value as CategoryLabelId)
+                : null;
+        if (!category) continue;
+        if (scope === 'message') overrides.messages.set(String(key), category);
+        else if (scope === 'thread') overrides.threads.set(String(key), category);
+        else if (scope === 'sender') overrides.senders.set(String(key).toLowerCase(), category);
+    }
+    return overrides;
+}
+
+async function refreshCategoryOverrides(state: BridgeState) {
+    const rows: any[] = (await invoke('category_overrides').catch(() => [])) ?? [];
+    state.categoryOverrides = parseCategoryOverrides(rows);
+}
+
+function categoryForEnvelope(state: BridgeState, env: OrigamiEnvelope): CategoryLabelId {
+    const folderId = env.sources[0]?.mailboxId ?? env.mailboxId;
+    const accountId = state.folders.find((folder) => folder.id === folderId)?.accountId;
+    if (accountId) {
+        const rawMessageId = env.messageId?.trim();
+        const normalizedMessageId = rawMessageId
+            ? rawMessageId.replace(/^<+/, '').replace(/>+$/, '')
+            : '';
+        const messageKey = `${accountId}:${normalizedMessageId || env.id}`;
+        const messageOverride = state.categoryOverrides.messages.get(messageKey);
+        if (messageOverride) return messageOverride;
+        if (env.threadId) {
+            const threadOverride = state.categoryOverrides.threads.get(`${accountId}:${env.threadId}`);
+            if (threadOverride) return threadOverride;
+        }
+    }
+    if (state.categoryOverrides.senders.size > 0) {
+        const senderAddr = env.from[0]?.addr?.toLowerCase();
+        if (senderAddr) {
+            const senderOverride = state.categoryOverrides.senders.get(senderAddr);
+            if (senderOverride) return senderOverride;
+        }
+    }
+    const text = `${env.from.map((f) => `${f.name ?? ''} ${f.addr}`).join(' ')} ${env.subject}`.toLowerCase();
+    const has = (patterns: string[]) => patterns.some((pattern) => text.includes(pattern));
+    if (has(CATEGORY_SOCIAL_PATTERNS)) return CATEGORY_SOCIAL_ID;
+    if (has(CATEGORY_NEWSLETTER_PATTERNS)) return CATEGORY_NEWSLETTERS_ID;
+    if (has(CATEGORY_TRANSACTIONAL_PATTERNS)) return CATEGORY_PRIMARY_ID;
+    if (has(CATEGORY_PROMOTION_PATTERNS)) return CATEGORY_PROMOTIONS_ID;
+    return CATEGORY_PRIMARY_ID;
+}
+
+function categoryLabels() {
+    const overrides = getOrigamiPref<Record<string, Record<string, any>>>('category-settings', {});
+    const definitions = [
+        { ID: CATEGORY_PRIMARY_ID, Name: 'Primary', Display: 1, Notify: 1, Order: 5 },
+        { ID: CATEGORY_SOCIAL_ID, Name: 'Social', Display: 1, Notify: 0, Order: 6 },
+        { ID: CATEGORY_PROMOTIONS_ID, Name: 'Promotions', Display: 1, Notify: 0, Order: 7 },
+        { ID: CATEGORY_NEWSLETTERS_ID, Name: 'Newsletters', Display: 1, Notify: 0, Order: 8 },
+        { ID: CATEGORY_UPDATES_ID, Name: 'Updates', Display: 0, Notify: 0, Order: 9 },
+        { ID: CATEGORY_TRANSACTIONS_ID, Name: 'Transactions', Display: 0, Notify: 0, Order: 10 },
+    ];
+    return definitions.map((definition) => ({
+        ...definition,
+        Color: '#888888',
+        Type: 4,
+        Path: '',
+        Priority: 0,
+        ...(overrides[definition.ID] ?? {}),
+        ID: definition.ID,
+    }));
+}
+
+async function loadState(): Promise<BridgeState> {
+    if (!statePromise) {
+        statePromise = (async () => {
+            const accounts: OrigamiAccount[] = (await invoke('list_accounts')) ?? [];
+            const folders: OrigamiMailbox[] = (await invoke('list_folders', { accountDbId: null })) ?? [];
+            const usage = await invoke('storage_usage').catch(() => null);
+            const storageUsed = Number(usage?.usedBytes) || 0;
+            const overrideRows: any[] = (await invoke('category_overrides').catch(() => [])) ?? [];
+            const categoryOverrides = parseCategoryOverrides(overrideRows);
+            const labelByMailboxId = new Map<string, string>();
+            const mailboxByLabelId = new Map<string, string[]>();
+            const push = (labelId: string, mailboxId: string) => {
+                labelByMailboxId.set(mailboxId, labelId);
+                const arr = mailboxByLabelId.get(labelId) ?? [];
+                arr.push(mailboxId);
+                mailboxByLabelId.set(labelId, arr);
+            };
+            for (const folder of folders) {
+                const system = SYSTEM_LABELS[folder.role];
+                if (system) {
+                    push(system.id, folder.id);
+                } else {
+                    push(`origami:${folder.id}`, folder.id);
+                }
+            }
+            return {
+                accounts,
+                folders,
+                envelopeById: new Map(),
+                labelByMailboxId,
+                mailboxByLabelId,
+                localDrafts: new Map(),
+                composerAttachments: new Map(),
+                localLabels: getOrigamiPref<LocalLabel[]>('local-labels', []),
+                labelAssignments: getOrigamiPref<Record<string, string[]>>('label-assignments', {}),
+                categoryOverrides,
+                storageUsed,
+            };
+        })();
+    }
+    return statePromise;
+}
+
+function primaryAccount(state: BridgeState): OrigamiAccount {
+    return (
+        state.accounts[0] ?? { id: 'acc-1', dbId: 'db-1', name: 'Origami User', email: 'me@example.org' }
+    );
+}
+
+export function fakeUser(state: BridgeState) {
+    const primary = primaryAccount(state);
+    const usedSpace = state.storageUsed || 0;
+    const maxSpace = getStorageLimitBytes();
+    return {
+        ID: 'origami-user',
+        Name: primary.name,
+        DisplayName: primary.name,
+        Email: primary.email,
+        Role: 0,
+        Type: 0,
+        Currency: 'USD',
+        Credit: 0,
+        UsedSpace: usedSpace,
+        UsedBaseSpace: usedSpace,
+        UsedDriveSpace: 0,
+        MaxSpace: maxSpace,
+        MaxBaseSpace: maxSpace,
+        MaxDriveSpace: maxSpace,
+        MaxUpload: 0,
+        NumAI: 0,
+        NumLumo: 0,
+        Private: 0,
+        // Local client: treat as a paid mailbox so Proton's free-plan
+        // label/folder limit upsell never intercepts actions.
+        Subscribed: 1,
+        isFree: false,
+        isPaid: true,
+        hasPaidMail: true,
+        canPay: false,
+        isMember: false,
+        isAdmin: false,
+        isDelinquent: false,
+        hasPassLifetime: false,
+        hasPaidVpn: false,
+        hasPaidDrive: false,
+        hasPaidPass: false,
+        hasPaidLumo: false,
+        hasPaidMeet: false,
+        Services: 0,
+        Delinquent: 0,
+        Keys: [],
+        DriveEarlyAccess: 0,
+        ToMigrate: 0,
+        MnemonicStatus: 0,
+        ProductUsedSpace: { Calendar: 0, Contact: 0, Drive: 0, Mail: usedSpace, Pass: 0 },
+        Idle: 0,
+        CreateTime: 0,
+        Flags: {
+            protected: false,
+            'drive-early-access': false,
+            'onboard-checklist-storage-granted': false,
+            'has-temporary-password': false,
+            'test-account': true,
+            'no-login': false,
+            'no-proton-address': false,
+            'recovery-attempt': false,
+            'pass-lifetime': false,
+            'pass-from-sl': false,
+            sso: false,
+            'has-a-byoe-address': false,
+            'delegated-access': false,
+            'org-access': false,
+        },
+        AccountRecovery: null,
+    };
+}
+
+export async function getFakeUser() {
+    const state = await loadState();
+    return fakeUser(state);
+}
+
+// ------------------------------------------------------------------ mapping
+
+const recip = (a: { name: string | null; addr: string }) => ({
+    Name: a.name ?? a.addr,
+    Address: a.addr,
+    // Allow ContactImage to attempt a sender logo (served locally by the
+    // shell from a cached favicon; falls back to initials when 404).
+    DisplaySenderImage: 1,
+});
+
+function envelopeTime(env: OrigamiEnvelope): number {
+    if (typeof env.receivedAt === 'number') return env.receivedAt;
+    const parsed = env.date ? Date.parse(env.date) / 1000 : 0;
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isUnread(env: OrigamiEnvelope): boolean {
+    return !env.flags.includes('Seen');
+}
+
+function labelsForEnvelope(state: BridgeState, env: OrigamiEnvelope) {
+    const ids = new Set<string>();
+    for (const source of env.sources) {
+        const labelId = state.labelByMailboxId.get(source.mailboxId);
+        if (labelId) ids.add(labelId);
+    }
+    if (env.flags.includes('Flagged')) ids.add(STARRED_ID);
+    if (ids.size === 0) {
+        const fallback = state.labelByMailboxId.get(env.mailboxId);
+        if (fallback) ids.add(fallback);
+    }
+    if (ids.has(SYSTEM_LABELS.Inbox.id)) {
+        ids.add(categoryForEnvelope(state, env));
+    }
+    for (const label of state.localLabels) {
+        const id = `origami-label:${label.id}`;
+        const assigned = state.labelAssignments[id] ?? [];
+        if (assigned.includes(env.id) || (env.threadId && assigned.includes(env.threadId))) {
+            ids.add(id);
+        }
+    }
+    return [...ids].map((ID) => ({
+        ID,
+        ContextNumMessages: 1,
+        ContextNumUnread: isUnread(env) ? 1 : 0,
+        ContextTime: envelopeTime(env),
+        ContextSize: env.size,
+    }));
+}
+
+function conversationFromEnvelopes(state: BridgeState, envs: OrigamiEnvelope[]) {
+    const sorted = [...envs].sort((a, b) => envelopeTime(a) - envelopeTime(b));
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    const senders = new Map<string, any>();
+    const recipients = new Map<string, any>();
+    for (const env of sorted) {
+        for (const from of env.from) senders.set(from.addr, recip(from));
+        for (const to of env.to) recipients.set(to.addr, recip(to));
+    }
+    const labelMap = new Map<string, any>();
+    for (const env of sorted) {
+        for (const label of labelsForEnvelope(state, env)) {
+            const existing = labelMap.get(label.ID);
+            if (existing) {
+                existing.ContextNumMessages += 1;
+                existing.ContextNumUnread += label.ContextNumUnread;
+                existing.ContextTime = Math.max(existing.ContextTime, label.ContextTime);
+                existing.ContextSize += label.ContextSize;
+            } else {
+                labelMap.set(label.ID, { ...label });
+            }
+        }
+    }
+    return {
+        ID: first.threadId ?? first.id,
+        Subject: last.subject,
+        Size: sorted.reduce((sum, e) => sum + (e.size || 0), 0),
+        Time: envelopeTime(last),
+        ContextTime: envelopeTime(last),
+        NumUnread: sorted.filter(isUnread).length,
+        NumMessages: sorted.length,
+        ContextNumUnread: sorted.filter(isUnread).length,
+        ContextNumMessages: sorted.length,
+        Senders: [...senders.values()],
+        Recipients: [...recipients.values()],
+        Labels: [...labelMap.values()],
+        NumAttachments: sorted.filter((e) => e.hasAttachment).length,
+        ContextNumAttachments: sorted.filter((e) => e.hasAttachment).length,
+        AttachmentsMetadata: [],
+    };
+}
+
+async function messageFromEnvelope(state: BridgeState, env: OrigamiEnvelope) {
+    let dto: any = null;
+    try {
+        dto = await invoke('get_message_any', { sources: env.sources });
+    } catch {
+        dto = null;
+    }
+    const headers = dto?.headers ?? {};
+    const dtoAttachments = Array.isArray(dto?.attachments) ? dto.attachments : [];
+    const attachMeta = dtoAttachments.map((a: any, i: number) => ({
+        ID: `${env.id}:${a.index ?? i}`,
+        Disposition: a.inline ? 'inline' : 'attachment',
+        Name: a.name ?? 'attachment',
+        MIMEType: a.mime,
+        Size: a.size,
+    }));
+    const mailbox = state.folders.find((f) => f.id === env.mailboxId);
+    let flags = 1; // FLAG_RECEIVED
+    if (mailbox?.role === 'Sent') flags |= 2;
+    if (env.flags.includes('Answered')) flags |= 32;
+    const bodyHtml =
+        dto?.html ??
+        (dto?.text
+            ? `<p>${String(dto.text)
+                  .replace(/&/g, '&amp;')
+                  .replace(/</g, '&lt;')
+                  .replace(/\n/g, '</p><p>')}</p>`
+            : '');
+    // Record tracker/link-cleanup counts only when a received message is
+    // opened (adapter resolves message detail on demand). The core upserts
+    // per (account, message), so reopening never double-counts.
+    const securityAccount = mailbox?.accountId;
+    if (securityAccount && mailbox?.role !== 'Drafts' && mailbox?.role !== 'Sent') {
+        invoke('record_message_security', {
+            accountDbId: securityAccount,
+            messageId: env.id,
+            html: bodyHtml,
+        })
+            .then(() => notifyOrigamiSecurityStatsChanged())
+            .catch(() => {});
+    }
+    return {
+        ID: env.id,
+        ConversationID: env.threadId ?? env.id,
+        Subject: env.subject,
+        Unread: isUnread(env) ? 1 : 0,
+        Sender: env.from[0] ? recip(env.from[0]) : { Name: '', Address: '' },
+        ToList: env.to.map(recip),
+        CCList: (headers.cc ?? []).map((c: any) =>
+            typeof c === 'string' ? { Name: c, Address: c } : recip(c),
+        ),
+        BCCList: (headers.bcc ?? []).map((c: any) =>
+            typeof c === 'string' ? { Name: c, Address: c } : recip(c),
+        ),
+        Time: envelopeTime(env),
+        Size: env.size,
+        IsReplied: env.flags.includes('Answered') ? 1 : 0,
+        IsRepliedAll: 0,
+        IsForwarded: 0,
+        AddressID: mailbox?.accountId ?? primaryAccount(state).dbId,
+        LabelIDs: labelsForEnvelope(state, env).map((l) => l.ID),
+        ExternalID: env.messageId ?? '',
+        NumAttachments: attachMeta.length,
+        Flags: flags,
+        SnoozeTime: 0,
+        DisplaySnoozedReminder: false,
+        NewsletterSubscriptionID: null,
+        Body: bodyHtml,
+        Header: '',
+        // Marker consumed by the patched decryptMessage in the vendored
+        // @proton/mail-message: Origami bodies are already plaintext.
+        ParsedHeaders: { 'x-origami-plain': '1' },
+        Attachments: attachMeta.map((a: any, i: number) => ({
+            ...a,
+            Headers: origamiAttachmentHeaders(dtoAttachments[i] ?? {}),
+            AddressID: mailbox?.accountId ?? '',
+            MessageID: env.id,
+            ConversationID: env.threadId ?? env.id,
+            IsAutoForwardee: false,
+            OrigamiPlain: 1,
+        })),
+        AttachmentsMetadata: attachMeta,
+        MIMEType: 'text/html',
+        ReplyTo: env.from[0] ? recip(env.from[0]) : { Name: '', Address: '' },
+        ReplyTos: env.from.map(recip),
+    };
+}
+
+async function envelopesForLabel(state: BridgeState, labelId: string): Promise<OrigamiEnvelope[]> {
+    if (labelId === '0' || labelId === ALL_MAIL_ID) {
+        const unified: OrigamiEnvelope[] = (await invoke('list_unified_inbox', { page: 1, pageSize: 200, unreadOnly: false })) ?? [];
+        for (const e of unified) state.envelopeById.set(e.id, e);
+        return filterByAccount(state, unified);
+    }
+    if (labelId === ALL_DRAFTS_ID) {
+        return envelopesForRole(state, 'Drafts');
+    }
+    if (labelId === ALL_SENT_ID) {
+        return envelopesForRole(state, 'Sent');
+    }
+    if (labelId === STARRED_ID) {
+        const all = await envelopesForLabel(state, ALL_MAIL_ID);
+        return all.filter((e) => e.flags.includes('Flagged'));
+    }
+    if (labelId.startsWith('origami-label:')) {
+        const all = await envelopesForLabel(state, ALL_MAIL_ID);
+        const assigned = new Set(state.labelAssignments[labelId] ?? []);
+        return all.filter((e) => assigned.has(e.id) || (e.threadId && assigned.has(e.threadId)));
+    }
+    const mailboxIds = state.mailboxByLabelId.get(labelId) ?? [];
+    const out: OrigamiEnvelope[] = [];
+    for (const mailboxId of mailboxIds) {
+        const list: OrigamiEnvelope[] = (await invoke('list_envelopes', { folderId: mailboxId, page: 1, pageSize: 200, unreadOnly: false })) ?? [];
+        for (const e of list) state.envelopeById.set(e.id, e);
+        out.push(...list);
+    }
+    return filterByAccount(state, out);
+}
+
+const anchorNextPages = new Map<string, number>();
+
+function allListLabelIds(query: URLSearchParams): string[] {
+    const raw = [...query.getAll('LabelID[]'), ...query.getAll('LabelID')];
+    return raw
+        .flatMap((value) => value.split(','))
+        .map((value) => value.trim())
+        .filter((value) => value && value !== 'undefined');
+}
+
+function resolveListLabelId(query: URLSearchParams): string {
+    const first = allListLabelIds(query).find((value) => value);
+    if (first) return first;
+    return query.get('Location') ?? '0';
+}
+
+function resolveListCategory(query: URLSearchParams): CategoryLabelId | null {
+    const ids = allListLabelIds(query);
+    if (ids.includes(CATEGORY_PRIMARY_ID)) return CATEGORY_PRIMARY_ID;
+    if (ids.includes(CATEGORY_SOCIAL_ID)) return CATEGORY_SOCIAL_ID;
+    if (ids.includes(CATEGORY_PROMOTIONS_ID)) return CATEGORY_PROMOTIONS_ID;
+    if (ids.includes(CATEGORY_NEWSLETTERS_ID)) return CATEGORY_NEWSLETTERS_ID;
+    if (ids.includes(CATEGORY_UPDATES_ID) || ids.includes(CATEGORY_TRANSACTIONS_ID) || ids.includes('23')) {
+        return CATEGORY_PRIMARY_ID;
+    }
+    return null;
+}
+
+function parseListQuery(query: URLSearchParams) {
+    const labelId = resolveListLabelId(query);
+    const categoryId = resolveListCategory(query);
+    const rawUnread = query.get('Unread');
+    const unreadOnly = rawUnread === '1' || rawUnread === 'true';
+    const readOnly = rawUnread === '0' || rawUnread === 'false';
+    const attachmentsOnly =
+        query.get('Attachments') === '1' || query.get('Attachments') === 'true';
+    const starredOnly = query.get('Starred') === '1' || query.get('Starred') === 'true';
+    const rawSize = Number(query.get('PageSize') ?? query.get('Limit') ?? 50);
+    const pageSize = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(200, Math.floor(rawSize)) : 50;
+    const rawPage = query.get('Page');
+    const anchorId = query.get('AnchorID') ?? '';
+    let page = 1;
+    if (rawPage !== null && rawPage !== undefined && rawPage !== '') {
+        const parsed = Number(rawPage);
+        page = Number.isFinite(parsed) ? Math.max(1, Math.floor(parsed) + 1) : 1;
+    } else if (anchorId && anchorNextPages.has(anchorId)) {
+        page = anchorNextPages.get(anchorId) || 1;
+    }
+    return {
+        labelId,
+        categoryId,
+        unreadOnly,
+        readOnly,
+        attachmentsOnly,
+        starredOnly,
+        pageSize,
+        page,
+        anchorId,
+    };
+}
+
+function totalForLabel(state: BridgeState, labelId: string, unreadOnly: boolean): number {
+    const row = countsFor(state).find((entry) => entry.LabelID === labelId);
+    if (!row) return 0;
+    return unreadOnly ? row.Unread : row.Total;
+}
+
+function folderIdsForListLabel(state: BridgeState, labelId: string): string[] {
+    const resolvedLabel = labelId === ALL_MAIL_ID ? '0' : labelId;
+    return (state.mailboxByLabelId.get(resolvedLabel) ?? []).filter((folderId) => {
+        if (!accountFilterDbId) return true;
+        return state.folders.some((folder) => folder.id === folderId && folder.accountId === accountFilterDbId);
+    });
+}
+
+interface ListFilters {
+    unreadOnly: boolean;
+    readOnly: boolean;
+    attachmentsOnly: boolean;
+    starredOnly: boolean;
+    categoryId: CategoryLabelId | null;
+}
+
+function matchesClientFilters(env: OrigamiEnvelope, filters: ListFilters): boolean {
+    if (filters.unreadOnly && !isUnread(env)) return false;
+    if (filters.readOnly && isUnread(env)) return false;
+    if (filters.attachmentsOnly && !env.hasAttachment) return false;
+    if (filters.starredOnly && !env.flags.includes('Flagged')) return false;
+    return true;
+}
+
+function buildSearchQuery(keyword: string, query: URLSearchParams, filters: ListFilters): string {
+    const tokens = [keyword];
+    if (filters.attachmentsOnly) tokens.push('has:attachment');
+    if (filters.unreadOnly) tokens.push('is:unread');
+    else if (filters.readOnly) tokens.push('is:read');
+    if (filters.starredOnly) tokens.push('is:starred');
+    const from = (query.get('From') || '').trim().replace(/\s+/g, '');
+    if (from) tokens.push(`from:${from}`);
+    const to = (query.get('Recipients') || query.get('To') || '').trim().replace(/\s+/g, '');
+    if (to) tokens.push(`to:${to}`);
+    const subject = (query.get('Subject') || '').trim();
+    if (subject) tokens.push(`subject:${subject.replace(/\s+/g, ' ')}`);
+    return tokens.join(' ');
+}
+
+function listFilterArgs(filters: ListFilters) {
+    return {
+        unreadOnly: filters.unreadOnly,
+        readOnly: filters.readOnly,
+        attachmentsOnly: filters.attachmentsOnly,
+        starredOnly: filters.starredOnly,
+        ...(filters.categoryId ? { category: filters.categoryId } : {}),
+        ...(dateFilter ? { begin: dateFilter.begin, end: dateFilter.end } : {}),
+    };
+}
+
+async function envelopesForListPage(
+    state: BridgeState,
+    labelId: string,
+    filters: ListFilters,
+    page: number,
+    pageSize: number,
+): Promise<OrigamiEnvelope[]> {
+    const folderIds = folderIdsForListLabel(state, labelId);
+    if (folderIds.length === 0) return [];
+    const list: OrigamiEnvelope[] =
+        (await invoke('list_label_envelopes', {
+            folderIds,
+            page,
+            pageSize,
+            ...listFilterArgs(filters),
+        })) ?? [];
+    for (const env of list) state.envelopeById.set(env.id, env);
+    return [...list].sort((a, b) => envelopeTime(b) - envelopeTime(a));
+}
+
+async function totalForListLabel(
+    state: BridgeState,
+    labelId: string,
+    filters: ListFilters,
+): Promise<number> {
+    if (
+        !dateFilter &&
+        !filters.unreadOnly &&
+        !filters.readOnly &&
+        !filters.attachmentsOnly &&
+        !filters.starredOnly &&
+        !filters.categoryId
+    ) {
+        return totalForLabel(state, labelId, false);
+    }
+    const folderIds = folderIdsForListLabel(state, labelId);
+    if (folderIds.length === 0) return 0;
+    const count = await invoke('count_label_envelopes', {
+        folderIds,
+        ...listFilterArgs(filters),
+    }).catch(() => null);
+    return typeof count === 'number' ? count : 0;
+}
+
+async function envelopesForRole(state: BridgeState, role: string): Promise<OrigamiEnvelope[]> {
+    const labelId = Object.values(SYSTEM_LABELS).find((s) => s.role === role)?.id;
+    if (!labelId) return [];
+    return envelopesForLabel(state, labelId);
+}
+
+function groupConversations(envs: OrigamiEnvelope[]): OrigamiEnvelope[][] {
+    const groups = new Map<string, OrigamiEnvelope[]>();
+    for (const env of envs) {
+        const key = env.threadId ?? env.id;
+        const arr = groups.get(key) ?? [];
+        arr.push(env);
+        groups.set(key, arr);
+    }
+    return [...groups.values()];
+}
+
+function paginate<T>(items: T[], page: number, pageSize: number): T[] {
+    const start = (Math.max(1, page) - 1) * pageSize;
+    return items.slice(start, start + pageSize);
+}
+
+function systemLabels(state: BridgeState) {
+    const labels: any[] = [];
+    const rolesPresent = new Set(state.folders.map((f) => f.role));
+    // Proton LABEL_TYPE: 1 label, 2 contact group, 3 folder, 4 system
+    // folder. Selectors filter by exact Type, so system folders must
+    // be 4 and custom folders 3 (Type 2 made them all invisible).
+    // Display=1 puts Inbox/Drafts/Sent in the top group; rest go under
+    // "More".
+    for (const system of Object.values(SYSTEM_LABELS)) {
+        if (rolesPresent.has(system.role)) {
+            labels.push({
+                ID: system.id,
+                Name: system.name,
+                Color: '#888888',
+                Type: 4,
+                Display: ['0', '8', '7'].includes(system.id) ? 1 : 0,
+                Order: 0,
+                Path: '',
+                Priority: 0,
+            });
+        }
+    }
+    // Proton expects aggregate pseudo-labels to exist as well.
+    labels.push({ ID: ALL_DRAFTS_ID, Name: 'All Drafts', Color: '#888888', Type: 4, Display: 0, Order: 1, Path: '', Priority: 0 });
+    labels.push({ ID: ALL_SENT_ID, Name: 'All Sent', Color: '#888888', Type: 4, Display: 0, Order: 2, Path: '', Priority: 0 });
+    labels.push({ ID: ALL_MAIL_ID, Name: 'All Mail', Color: '#888888', Type: 4, Display: 0, Order: 3, Path: '', Priority: 0 });
+    labels.push({ ID: STARRED_ID, Name: 'Starred', Color: '#888888', Type: 4, Display: 0, Order: 4, Path: '', Priority: 0 });
+    labels.push(...categoryLabels());
+    for (const folder of state.folders) {
+        if (!SYSTEM_LABELS[folder.role]) {
+            labels.push({
+                ID: `origami:${folder.id}`,
+                Name: folder.name,
+                Color: '#888888',
+                Type: 3,
+                Order: 10,
+                Path: '',
+                Priority: 0,
+                // Lift-only field (ignored by Proton): which account this
+                // folder belongs to, for the sidebar account filter.
+                AccountID: folder.accountId,
+            });
+        }
+    }
+    // Origami-local labels (adapter-persisted; applied as message tags).
+    for (const label of state.localLabels) {
+        labels.push({
+            ID: `origami-label:${label.id}`,
+            Name: label.name,
+            Color: label.color,
+            Type: 1,
+            Display: 1,
+            Order: 10 + label.order,
+            Path: '',
+            Priority: 0,
+        });
+    }
+    return labels;
+}
+
+function countsFor(state: BridgeState) {
+    const byLabel = new Map<string, { LabelID: string; Total: number; Unread: number }>();
+    const add = (labelId: string, total: number, unread: number) => {
+        const cur = byLabel.get(labelId) ?? { LabelID: labelId, Total: 0, Unread: 0 };
+        cur.Total += total;
+        cur.Unread += unread;
+        byLabel.set(labelId, cur);
+    };
+    for (const folder of state.folders) {
+        if (accountFilterDbId && folder.accountId !== accountFilterDbId) continue;
+        const labelId = state.labelByMailboxId.get(folder.id);
+        if (labelId) add(labelId, folder.total, folder.unread);
+    }
+    const drafts = byLabel.get(SYSTEM_LABELS.Drafts.id);
+    if (drafts) add(ALL_DRAFTS_ID, drafts.Total, drafts.Unread);
+    const sent = byLabel.get(SYSTEM_LABELS.Sent.id);
+    if (sent) add(ALL_SENT_ID, sent.Total, sent.Unread);
+    // All Mail: inbox+archive+sent+drafts (approximation; excludes spam/trash).
+    let total = 0;
+    let unread = 0;
+    for (const id of ['0', '6', '7', '8']) {
+        const c = byLabel.get(id);
+        if (c) {
+            total += c.Total;
+            unread += c.Unread;
+        }
+    }
+    byLabel.set(ALL_MAIL_ID, { LabelID: ALL_MAIL_ID, Total: total, Unread: unread });
+    byLabel.set(STARRED_ID, { LabelID: STARRED_ID, Total: 0, Unread: 0 });
+    for (const label of state.localLabels) {
+        const id = `origami-label:${label.id}`;
+        byLabel.set(id, {
+            LabelID: id,
+            Total: (state.labelAssignments[id] ?? []).length,
+            Unread: 0,
+        });
+    }
+    return [...byLabel.values()];
+}
+
+async function countsWithCategories(state: BridgeState) {
+    const base = countsFor(state).filter((row) => !CATEGORY_LABEL_ID_SET.has(row.LabelID));
+    const folderIds = folderIdsForListLabel(state, SYSTEM_LABELS.Inbox.id);
+    const rows = (await invoke('category_counts', { folderIds }).catch(() => [])) ?? [];
+    for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        base.push({
+            LabelID: String(row[0]),
+            Total: Number(row[1]) || 0,
+            Unread: Number(row[2]) || 0,
+        });
+    }
+    return base;
+}
+
+// ------------------------------------------------------------------- routes
+
+const requestLog: string[] = [];
+(window as any).__origamiLog = requestLog;
+
+function logRoute(route: string) {
+    // Counts poll constantly and would drown out real errors.
+    if (route.includes('/count')) return;
+    if (requestLog.length < 600) requestLog.push(route);
+}
+
+/** Re-read folders from the core and rebuild label maps (after CRUD). */
+async function refreshFolders(state: BridgeState) {
+    try {
+        const folders: OrigamiMailbox[] = (await invoke('list_folders', { accountDbId: null })) ?? [];
+        state.folders = folders;
+        state.labelByMailboxId.clear();
+        state.mailboxByLabelId.clear();
+        for (const folder of folders) {
+            const system = SYSTEM_LABELS[folder.role];
+            const labelId = system ? system.id : `origami:${folder.id}`;
+            state.labelByMailboxId.set(folder.id, labelId);
+            const arr = state.mailboxByLabelId.get(labelId) ?? [];
+            arr.push(folder.id);
+            state.mailboxByLabelId.set(labelId, arr);
+        }
+    } catch {
+        // keep cached folders on failure
+    }
+}
+
+async function handleRoute(method: string, path: string, query: URLSearchParams, body: any): Promise<any> {
+    const state = await loadState();
+    const seg = path.split('/').filter(Boolean);
+
+    // Users / settings / addresses (bootstrap preloads)
+    if (path.endsWith('core/v4/users') || path.endsWith('core/v4/users/me')) {
+        return { User: fakeUser(state) };
+    }
+    if (path.endsWith('core/v4/organizations') && method === 'GET') {
+        return {
+            Organization: {
+                ID: 'origami-local',
+                Name: 'Origami',
+                DisplayName: 'Origami',
+                Settings: { MailCategoryViewEnabled: true },
+            },
+        };
+    }
+    if (path.endsWith('core/v4/organizations/settings') && method === 'GET') {
+        return { MailCategoryViewEnabled: true };
+    }
+    if (path.includes('core/v4/settings') && method === 'GET') {
+        // Empty object crashes listeners doing BigInt(UsedClientFlags)
+        // and Flags.PasswordReminderOptOut checks.
+        const userDefaults = {
+                '2FA': { Enabled: 0, Allowed: 0, ExpirationTime: null, RegisteredKeys: [], MaxRegisteredKeys: 0 },
+                AIAssistantFlags: 1,
+                AppWelcome: {},
+                BreachAlerts: { Eligible: 0, Value: 0, EmailNotifications: 0 },
+                CrashReports: 0,
+                DateFormat: 1,
+                DeviceRecovery: 0,
+                Density: 1,
+                EarlyAccess: 0,
+                Email: { Value: '', Status: 0, Notify: 0, Reset: 0, UpdateTime: null },
+                Flags: {
+                    Welcomed: 1,
+                    SupportPgpV6Keys: 0,
+                    EdmOptOut: 1,
+                    DisplayTrialEndModal: 0,
+                    PasswordReminderOptOut: 1,
+                    Fido2CredentialsPinOptIn: 0,
+                },
+                HideSidePanel: 0,
+                InvoiceText: '',
+                Locale: 'en-US',
+                LogAuth: 0,
+                News: 0,
+                Phone: { Value: '', Status: 0, Notify: 0, Reset: 0, UpdateTime: null },
+                Password: { Mode: 1, ExpirationTime: 0 },
+                Mnemonic: { UpdateTime: null },
+                HighSecurity: { Eligible: 0, Value: 0, SummaryEmail: 0 },
+                SessionAccountRecovery: 0,
+                LoginIdentifierPolicy: 0,
+                Telemetry: 0,
+                // Origami lift: force Proton's Snow light base theme;
+                // Origami paper tokens are layered on top by the shell
+                // (shell/origami.css). Mode 2 = Light, LightTheme 2 = Snow.
+                Theme: { Mode: 2, LightTheme: 2, DarkTheme: 0, FontSize: 0, FontFace: 0, Features: 0 },
+                ThemeType: 2,
+                TimeFormat: 1,
+                WeekStart: 1,
+                WelcomeFlag: 1,
+                Welcome: 0,
+                ProductDisabled: { Mail: 0, VPN: 0, Calendar: 0, Drive: 0, Pass: 0, Wallet: 0 },
+                UsedClientFlags: 0,
+                OrganizationPolicy: { Enforced: 0 },
+                NextPasswordReminderTime: null,
+                EmergencyContactsLastModifiedTime: null,
+                QrCodeSignInLastModifiedTime: null,
+                RecoveryContactsLastModifiedTime: null,
+                SignedInResetLastModifiedTime: null,
+                UsedClients: [],
+            };
+        const storedUser = getOrigamiPref<Record<string, any>>('userSettings', {});
+        return {
+            UserSettings: {
+                ...userDefaults,
+                ...storedUser,
+                // Native Proton theming is driven from the day/night
+                // slots so Proton's own ThemeProvider loads the exact
+                // theme stylesheet (see nativeThemeSettingPayload).
+                Theme: nativeThemeSettingPayload(getOrigamiThemeSlots(), resolveOrigamiTheme()),
+            },
+        };
+    }
+    if (path.startsWith('core/v4/settings') && method === 'PUT') {
+        // Per-key sub-paths (e.g. settings/density) all land here; Proton
+        // update flows expect the full merged UserSettings back. Some
+        // flows send Theme fields flat — nest them before storing.
+        const stored = getOrigamiPref<Record<string, any>>('userSettings', {});
+        const normalized: Record<string, any> = { ...(body ?? {}) };
+        const themeKeys = ['Mode', 'LightTheme', 'DarkTheme', 'FontSize', 'FontFace'];
+        if (themeKeys.some((k) => k in normalized)) {
+            const theme: Record<string, any> = { ...(stored.Theme ?? {}) };
+            for (const k of themeKeys) {
+                if (k in normalized) {
+                    theme[k] = normalized[k];
+                    delete normalized[k];
+                }
+            }
+            normalized.Theme = theme;
+        }
+        setOrigamiPref('userSettings', { ...stored, ...normalized });
+        return handleRoute('GET', 'core/v4/settings', query, undefined);
+    }
+    if (path.includes('core/v4/users/apps')) {
+        return { Apps: [] };
+    }
+    if (path.includes('core/v4/keys/all')) {
+        return { Address: { Keys: [] }, Unverified: { Keys: [] } };
+    }
+    if (path.includes('account/v1/session-verifications') && method === 'GET') {
+        return { SessionVerificationRequests: [] };
+    }
+    // Bootstrap preloads that otherwise return {} and crash renderers
+    // (e.g. hasEntitlement doing OrganizationEntitlements.find).
+    if (path.includes('entitlements') && path.includes('core/v')) {
+        return { UserEntitlements: [], OrganizationEntitlements: [], MemberEntitlements: [] };
+    }
+    if (path.includes('core/v4/users/invitations') && method === 'GET') {
+        return { UserInvitations: [] };
+    }
+    if (path.endsWith('mail/v4/filters') && method === 'GET') {
+        return { Filters: [] };
+    }
+    if (path.includes('payments/v6/subscription/latest')) {
+        return { Subscription: null };
+    }
+    if (path.includes('newsletter-subscriptions') && method === 'GET') {
+        return { NewsletterSubscriptions: [], NextPage: null, Total: 0 };
+    }
+    if (path.endsWith('calendar/v1/user-settings')) {
+        return {
+            CalendarUserSettings: {
+                DefaultCalendarID: null,
+                WeekLength: 7,
+                DisplayWeekNumber: 0,
+                AutoDetectPrimaryTimezone: 1,
+                PrimaryTimezone: 'UTC',
+                DisplaySecondaryTimezone: 0,
+                SecondaryTimezone: null,
+                ViewPreference: 0,
+                InviteLocale: null,
+                AutoImportInvite: 0,
+            },
+        };
+    }
+    if (path.endsWith('calendar/v1') && method === 'GET') {
+        return { Calendars: [] };
+    }
+    if (path.includes('core/v4/addresses') && method === 'GET') {
+        return {
+            Addresses: state.accounts.map((a) => ({
+                ID: a.dbId,
+                Email: a.email,
+                Name: a.name,
+                DisplayName: a.name,
+                Status: 1,
+                Type: 1,
+                Send: 1,
+                Receive: 1,
+                Order: 0,
+                Signature: '',
+                Keys: [],
+            })),
+        };
+    }
+    if (path.endsWith('core/v4/labels/available') && method === 'GET') {
+        const name = query.get('Name') ?? '';
+        return { Available: !systemLabels(state).some((l: any) => l.Name === name) };
+    }
+    if (path.endsWith('core/v4/labels/order') || path.endsWith('core/v4/labels/order/tree')) {
+        // Local order follows the core folder order / label creation order;
+        // accept Proton's reorder request without erroring.
+        return {};
+    }
+    if (path.includes('core/v4/labels') && method === 'GET') {
+        // Proton fetches labels once per Type and concatenates; honor
+        // the filter so entries are not duplicated fourfold.
+        const typeParam = Number(query.get('Type'));
+        const all = systemLabels(state);
+        return { Labels: typeParam ? all.filter((l: any) => l.Type === typeParam) : all };
+    }
+    // Folder CRUD: Proton labels Type=3 map to Origami folders. Core
+    // failures return a non-1000 Code so Proton surfaces the error
+    // instead of treating the envelope as success.
+    const folderError = (e: any) => ({ Code: 2001, Error: String(e?.message ?? e) });
+    if (path === 'core/v4/labels' && method === 'POST') {
+        const name = String(body?.Name ?? '').trim();
+        const labelType = Number(body?.Type ?? 3);
+        if (!name) {
+            return { Code: 2001, Error: labelType === 1 ? 'Label name is required' : 'Folder name is required' };
+        }
+        if (labelType === 1) {
+            const label: LocalLabel = {
+                id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+                name,
+                color: String(body?.Color ?? '#6d4aff'),
+                order: state.localLabels.length + 1,
+            };
+            state.localLabels.push(label);
+            setOrigamiPref('local-labels', state.localLabels);
+            return {
+                Label: {
+                    ID: `origami-label:${label.id}`,
+                    Name: label.name,
+                    Color: label.color,
+                    Type: 1,
+                    Display: 1,
+                    Order: 10 + label.order,
+                    Path: '',
+                    Priority: 0,
+                },
+            };
+        }
+        if (labelType !== 3) {
+            return { Code: 2001, Error: 'Unsupported label type' };
+        }
+        const account = accountFilterDbId
+            ? (state.accounts.find((a) => a.dbId === accountFilterDbId) ?? primaryAccount(state))
+            : primaryAccount(state);
+        try {
+            await invoke('create_folder', { accountId: account.id, name });
+        } catch (e) {
+            return folderError(e);
+        }
+        await refreshFolders(state);
+        const created = state.folders.find((f) => f.name === name && f.accountId === account.dbId);
+        if (!created) {
+            return { Code: 2001, Error: `Folder "${name}" was not created` };
+        }
+        return {
+            Label: {
+                ID: `origami:${created.id}`,
+                Name: created.name,
+                Color: body?.Color ?? '#888888',
+                Type: 3,
+                Order: 10,
+                Path: '',
+                Priority: 0,
+                AccountID: created.accountId,
+            },
+        };
+    }
+    const labelIdMatch = path.match(/core\/v4\/labels\/([^/]+)$/);
+    if (labelIdMatch && method === 'PUT') {
+        const labelId = decodeURIComponent(labelIdMatch[1]);
+        const name = String(body?.Name ?? '').trim();
+        if (labelId.startsWith('origami-label:')) {
+            const id = labelId.slice('origami-label:'.length);
+            const label = state.localLabels.find((l) => l.id === id);
+            if (!label) return { Code: 2001, Error: 'Label not found' };
+            if (name) label.name = name;
+            if (body?.Color) label.color = String(body.Color);
+            setOrigamiPref('local-labels', state.localLabels);
+            return {
+                Label: {
+                    ID: labelId,
+                    Name: label.name,
+                    Color: label.color,
+                    Type: 1,
+                    Display: 1,
+                    Order: 10 + label.order,
+                    Path: '',
+                    Priority: 0,
+                },
+            };
+        }
+        if (CATEGORY_LABEL_ID_SET.has(labelId)) {
+            const overrides = { ...getOrigamiPref<Record<string, any>>('category-settings', {}) };
+            const current = overrides[labelId] ?? {};
+            const next: Record<string, any> = { ...current };
+            if (name) next.Name = name;
+            if (body?.Color) next.Color = String(body.Color);
+            if (body?.Display !== undefined) next.Display = Number(body.Display) ? 1 : 0;
+            if (body?.Notify !== undefined) next.Notify = Number(body.Notify) ? 1 : 0;
+            overrides[labelId] = next;
+            setOrigamiPref('category-settings', overrides);
+            return { Label: systemLabels(state).find((l: any) => l.ID === labelId) ?? {} };
+        }
+        const folderId = labelId.startsWith('origami:') ? labelId.slice('origami:'.length) : null;
+        if (!folderId) {
+            return { Code: 2001, Error: 'Only custom labels or folders can be renamed' };
+        }
+        if (!name) {
+            return { Code: 2001, Error: 'Folder name is required' };
+        }
+        try {
+            await invoke('rename_folder', { folderId, name });
+        } catch (e) {
+            return folderError(e);
+        }
+        await refreshFolders(state);
+        const folder = state.folders.find((f) => f.id === folderId);
+        return {
+            Label: folder
+                ? {
+                      ID: `origami:${folder.id}`,
+                      Name: folder.name,
+                      Color: body?.Color ?? '#888888',
+                      Type: 3,
+                      Order: 10,
+                      Path: '',
+                      Priority: 0,
+                      AccountID: folder.accountId,
+                  }
+                : {},
+        };
+    }
+    if (labelIdMatch && method === 'DELETE') {
+        const labelId = decodeURIComponent(labelIdMatch[1]);
+        if (labelId.startsWith('origami-label:')) {
+            const id = labelId.slice('origami-label:'.length);
+            state.localLabels = state.localLabels.filter((l) => l.id !== id);
+            delete state.labelAssignments[labelId];
+            setOrigamiPref('local-labels', state.localLabels);
+            setOrigamiPref('label-assignments', state.labelAssignments);
+            return {};
+        }
+        const folderId = labelId.startsWith('origami:') ? labelId.slice('origami:'.length) : null;
+        if (!folderId) {
+            return { Code: 2001, Error: 'Only custom labels or folders can be deleted' };
+        }
+        try {
+            await invoke('delete_folder', { folderId });
+        } catch (e) {
+            return folderError(e);
+        }
+        await refreshFolders(state);
+        return {};
+    }
+    // Applying / removing local labels on messages or conversations.
+    if (
+        method === 'PUT' &&
+        (path === 'mail/v4/messages/label' ||
+            path === 'mail/v4/messages/unlabel' ||
+            path === 'mail/v4/conversations/label' ||
+            path === 'mail/v4/conversations/unlabel')
+    ) {
+        const labelId = String(body?.LabelID ?? '');
+        const ids: string[] = Array.isArray(body?.IDs) ? body.IDs.map(String) : [];
+        const isCategory = CATEGORY_LABEL_ID_SET.has(labelId);
+        const isLocalLabel = labelId.startsWith('origami-label:');
+        const isCustomFolder = labelId.startsWith('origami:');
+        // System folder moves (Trash/Archive/Spam/Inbox...) are handled by
+        // the mutation section below. Only custom labels and categories are
+        // local-only metadata here; swallowing system labels left messages
+        // in their source folder after a bogus successful move response.
+        if (isCategory || isLocalLabel || isCustomFolder) {
+            if (isCategory && !path.endsWith('/unlabel')) {
+                const isConversation = path.includes('/conversations/');
+                const entries: { folderId: string; serverUid: number; conversationId?: string }[] = [];
+                const seen = new Set<string>();
+                for (const envelope of state.envelopeById.values()) {
+                    const conversationId = envelope.threadId ?? envelope.id;
+                    const matched = isConversation
+                        ? ids.includes(conversationId)
+                        : ids.includes(envelope.id);
+                    if (!matched) continue;
+                    for (const source of envelope.sources ?? []) {
+                        const key = `${source.mailboxId}:${source.serverUid}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        entries.push({
+                            folderId: source.mailboxId,
+                            serverUid: source.serverUid,
+                            ...(isConversation ? { conversationId } : {}),
+                        });
+                    }
+                }
+                if (entries.length > 0) {
+                    await invoke('set_category_overrides', { entries, category: labelId });
+                    await refreshCategoryOverrides(state);
+                }
+                return {};
+            }
+            if (isLocalLabel) {
+                const set = new Set(state.labelAssignments[labelId] ?? []);
+                if (path.endsWith('/unlabel')) {
+                    for (const id of ids) set.delete(id);
+                } else {
+                    for (const id of ids) set.add(id);
+                }
+                state.labelAssignments[labelId] = [...set];
+                setOrigamiPref('label-assignments', state.labelAssignments);
+                return {};
+            }
+            if (isCustomFolder) {
+                // Fall through so custom folders use a real IMAP move.
+            }
+        }
+    }
+    if (path.includes('mail/v4/incomingdefaults') && method === 'GET') {
+        return { IncomingDefaults: [], Total: 0 };
+    }
+    if (path.includes('contacts/v4/contacts/emails') && method === 'GET') {
+        return { ContactEmails: [], Total: 0 };
+    }
+    if (path.includes('calendar/v1/timezones') && method === 'GET') {
+        return { TimeZones: [{ Timezone: 'UTC' }, { Timezone: 'Europe/Paris' }] };
+    }
+    if (path.includes('mail/v4/settings') && method === 'GET') {
+        // Empty object leaves DraftMIMEType undefined, so new drafts
+        // never render an editor (composer stuck at "Loading message").
+        const mailDefaults = {
+                DisplayName: '',
+                Signature: '',
+                Theme: '',
+                AutoResponder: {
+                    StartTime: 0,
+                    EndTime: 0,
+                    Repeat: 0,
+                    DaysSelected: [],
+                    Subject: 'Auto',
+                    Message: '',
+                    IsEnabled: false,
+                    Zone: 'Europe/Zurich',
+                },
+                AutoSaveContacts: 1,
+                ComposerMode: 0,
+                MessageButtons: 0,
+                HideRemoteImages: 0,
+                HideEmbeddedImages: 0,
+                ShowMoved: 0,
+                ViewMode: 0,
+                ViewLayout: 0,
+                SwipeLeft: 3,
+                SwipeRight: 0,
+                Shortcuts: 1,
+                PMSignature: 0,
+                ImageProxy: 2,
+                RightToLeft: 0,
+                AttachPublicKey: 0,
+                Sign: 0,
+                PGPScheme: 16,
+                PromptPin: 0,
+                NumMessagePerPage: 50,
+                DraftMIMEType: 'text/html',
+                StickyLabels: 0,
+                ConfirmLink: 1,
+                DelaySendSeconds: 10,
+                EnableFolderColor: 0,
+                InheritParentFolderColor: 1,
+                FontFace: null,
+                FontSize: null,
+                PMSignatureReferralLink: 0,
+                SpamAction: null,
+                BlockSenderConfirmation: null,
+                HideSenderImages: 0,
+                AutoDeleteSpamAndTrashDays: null,
+                UnreadFavicon: 0,
+                RecipientLimit: 100,
+                AlmostAllMail: 0,
+                ReceiveMIMEType: 'text/html',
+                ShowMIMEType: 'text/html',
+                PageSize: 50,
+                NextMessageOnMove: 1,
+                RemoveImageMetadata: false,
+                KT: 0,
+                MailCategoryView: true,
+                MailCategoryViewCountersEnabled: true,
+                ByoeNewMessageReminder: false,
+            };
+        return {
+            MailSettings: { ...mailDefaults, ...getOrigamiPref<Record<string, any>>('mailSettings', {}) },
+        };
+    }
+    if (path.startsWith('mail/v4/settings') && method === 'PUT') {
+        // Per-key sub-paths (settings/viewlayout, settings/shortcuts, ...)
+        // land here; Proton's updateMailSetting thunk expects the full
+        // merged MailSettings back. Normalize Proton's aliased wire
+        // field names (DraftMIMEType arrives as MIMEType, auto-delete
+        // window as Days) so stored keys match the GET payload shape.
+        const stored = getOrigamiPref<Record<string, any>>('mailSettings', {});
+        const normalized: Record<string, any> = { ...(body ?? {}) };
+        if ('MIMEType' in normalized) {
+            normalized.DraftMIMEType = normalized.MIMEType;
+            delete normalized.MIMEType;
+        }
+        if ('Days' in normalized) {
+            normalized.AutoDeleteSpamAndTrashDays = normalized.Days;
+            delete normalized.Days;
+        }
+        setOrigamiPref('mailSettings', { ...stored, ...normalized });
+        return handleRoute('GET', 'mail/v4/settings', query, undefined);
+    }
+    if (path.includes('/events') || path.endsWith('/events')) {
+        if (path.endsWith('/latest')) {
+            return { EventID: 'origami-0' };
+        }
+        // Long-poll like the real backend: hold the request so the
+        // event loop (and counts refreshes it triggers) stay quiet.
+        await new Promise((r) => setTimeout(r, 15000));
+        // V6 event responses: every collection field present as an
+        // empty array (= no changes). null crashes subscribers that
+        // iterate the collection directly (contacts listener).
+        return {
+            More: false,
+            Refresh: false,
+            EventID: 'origami-0',
+            Users: [],
+            Addresses: [],
+            UserSettings: [],
+            Organizations: [],
+            OrganizationSettings: [],
+            OrganizationEntitlements: [],
+            Subscriptions: [],
+            MemberEntitlements: [],
+            Members: [],
+            GroupMembers: [],
+            Domains: [],
+            PaymentsMethods: [],
+            UserInvitations: [],
+            Sso: [],
+            Groups: [],
+            Imports: [],
+            ImportReports: [],
+            ImporterSyncs: [],
+            Invoices: [],
+            OutgoingDelegatedAccess: [],
+            IncomingDelegatedAccess: [],
+            GroupOwners: [],
+            AuthDevices: [],
+            MemberAuthDevices: [],
+            LumoCredits: [],
+            SessionVerification: [],
+            MailSettings: [],
+            Labels: [],
+            Filters: [],
+            IncomingForwardings: [],
+            OutgoingForwardings: [],
+            Contacts: [],
+            ContactEmails: [],
+            Calendars: [],
+            CalendarMembers: [],
+            CalendarUserSettings: [],
+        };
+    }
+    if (path.includes('core/v4/features') && method === 'GET') {
+        const requested = (query.get('Code') ?? '')
+            .split(',')
+            .map((code) => code.trim())
+            .filter(Boolean);
+        return {
+            Features: requested.map((code) => ({
+                Code: code,
+                Type: 'boolean',
+                DefaultValue: false,
+                Value: code === 'NumAttachmentsWithoutEmbedded',
+                Minimum: 0,
+                Maximum: 0,
+                Global: true,
+                Writable: false,
+                ExpirationTime: 0,
+                UpdateTime: 0,
+            })),
+        };
+    }
+    if (path.includes('importer/v1/sync') && method === 'GET') {
+        return { Syncs: [] };
+    }
+    if (path.includes('feature/v2/frontend') || path.includes('unleash')) {
+        // Proton's coloured sender-initial avatars are behind these flags.
+        return {
+            toggles: [
+                { name: 'AvatarColorWeb', enabled: true, variant: null },
+                { name: 'AvatarColorWebUserDropDown', enabled: true, variant: null },
+            ],
+            version: 1,
+        };
+    }
+    if (path.includes('feature')) {
+        return {};
+    }
+
+    // Counts
+    // Proton's counts thunks read `{ Counts }`; returning the wrong
+    // key left the model value undefined, so its 5-day cache never
+    // populated and every render refetched (~12x/sec busy loop).
+    if (path.endsWith('mail/v4/conversations/count')) {
+        return { Counts: await countsWithCategories(state) };
+    }
+    if (path.endsWith('mail/v4/messages/count')) {
+        return { Counts: await countsWithCategories(state) };
+    }
+
+    // Conversation detail
+    const convMatch = path.match(/mail\/v4\/conversations\/([^/]+)$/);
+    if (convMatch && method === 'GET') {
+        const conversationId = decodeURIComponent(convMatch[1]);
+        let envs: OrigamiEnvelope[] = [];
+        const cached = [...state.envelopeById.values()].filter(
+            (e) => (e.threadId ?? e.id) === conversationId,
+        );
+        if (cached.length > 0) {
+            envs = cached;
+        } else {
+            const inbox = await envelopesForLabel(state, '0');
+            envs = inbox.filter((e) => (e.threadId ?? e.id) === conversationId);
+            if (envs.length === 0 && state.envelopeById.has(conversationId)) {
+                envs = [state.envelopeById.get(conversationId)!];
+            }
+        }
+        if (envs.length > 1 && envs[0].threadId) {
+            try {
+                const threaded: OrigamiEnvelope[] =
+                    (await invoke('thread_envelopes', {
+                        folderId: envs[0].mailboxId,
+                        threadId: envs[0].threadId,
+                    })) ?? [];
+                if (threaded.length > 0) envs = threaded;
+            } catch {
+                // keep cached group
+            }
+        }
+        envs.sort((a, b) => envelopeTime(a) - envelopeTime(b));
+        const messages = await Promise.all(envs.map((e) => messageFromEnvelope(state, e)));
+        return {
+            Conversation: conversationFromEnvelopes(state, envs),
+            Messages: messages,
+        };
+    }
+
+    // Local remote-image proxy: Proton's tracker-protection UI asks for
+    // core/v4/images?Url=... (DryRun=1 to classify). Keep all fetching in
+    // the Rust sidecar so trackers are never requested and no cookies or
+    // referrer leak from the renderer.
+    if (path === 'core/v4/images' && method === 'GET') {
+        const imageUrl = query.get('Url') ?? '';
+        const dryRun = query.get('DryRun') === '1' || query.get('DryRun') === 'true';
+        let result: any = null;
+        try {
+            result = await invoke('proxy_remote_image', { url: imageUrl, dryRun });
+        } catch {
+            result = null;
+        }
+        if (!result) {
+            return {
+                __origamiBinaryBase64: '',
+                __origamiStatus: 204,
+                __origamiCode: 2902,
+                __origamiContentType: 'image/png',
+                __origamiTracker: '',
+            };
+        }
+        return {
+            __origamiBinaryBase64: result.dataBase64 ?? '',
+            __origamiStatus: 200,
+            __origamiCode: 1000,
+            __origamiContentType: result.contentType || 'image/png',
+            __origamiTracker: result.tracker || '',
+        };
+    }
+
+    // Message detail. Proton's element fetcher also calls this with a
+    // conversation ID in message mode, so resolve thread ids to their
+    // first message and include the thread's Messages array.
+    const msgMatch = path.match(/mail\/v4\/messages\/([^/]+)$/);
+    if (msgMatch && method === 'GET') {
+        const id = decodeURIComponent(msgMatch[1]);
+        const localDraft = state.localDrafts.get(id);
+        if (localDraft) {
+            return { Message: localDraft };
+        }
+        let env = state.envelopeById.get(id);
+        if (!env) {
+            await envelopesForLabel(state, '0');
+            env = state.envelopeById.get(id);
+        }
+        if (!env) {
+            const inThread = [...state.envelopeById.values()]
+                .filter((e) => (e.threadId ?? e.id) === id)
+                .sort((a, b) => envelopeTime(a) - envelopeTime(b));
+            if (inThread.length > 0) {
+                const messages = await Promise.all(inThread.map((e) => messageFromEnvelope(state, e)));
+                // The element fetcher in message mode requests
+                // messages/:conversationID and keys its store stub by
+                // that ID; load.fulfilled no-ops unless Message.ID
+                // matches the requested ID. Alias the first message.
+                return { Message: { ...messages[0], ID: id }, Messages: messages };
+            }
+            return { Message: undefined };
+        }
+        return { Message: await messageFromEnvelope(state, env) };
+    }
+
+    // Conversation list. Proton sends Page zero-based and batches follow-up
+    // pages with AnchorID/Limit; map anchors to the next page and let the
+    // Rust store filter/paginate by folder ids + unread so old unread mail
+    // is never cut off by a fixed 200-envelope window.
+    if (path.endsWith('mail/v4/conversations') && method === 'GET') {
+        const keyword = query.get('Keyword');
+        const { labelId, categoryId, unreadOnly, readOnly, attachmentsOnly, starredOnly, pageSize, page } =
+            parseListQuery(query);
+        const filters = { unreadOnly, readOnly, attachmentsOnly, starredOnly, categoryId };
+        let envs: OrigamiEnvelope[];
+        let total: number;
+        if (keyword) {
+            const searchQuery = buildSearchQuery(keyword, query, filters);
+            const categoryArg = categoryId ? { category: categoryId } : {};
+            envs =
+                (await invoke('search_page', {
+                    query: searchQuery,
+                    page,
+                    pageSize,
+                    ...categoryArg,
+                })) ?? [];
+            for (const e of envs) state.envelopeById.set(e.id, e);
+            envs = filterByDate(filterByAccount(state, envs));
+            const count = await invoke('search_count', { query: searchQuery, ...categoryArg }).catch(
+                () => null,
+            );
+            total = typeof count === 'number' ? count : envs.length;
+        } else if (labelId.startsWith('origami-label:') || labelId === STARRED_ID) {
+            const all = filterByDate(await envelopesForLabel(state, labelId));
+            const filtered = all.filter((env) => matchesClientFilters(env, filters));
+            total = filtered.length;
+            envs = paginate(filtered, page, pageSize);
+        } else {
+            envs = await envelopesForListPage(state, labelId, filters, page, pageSize);
+            total = Math.max(await totalForListLabel(state, labelId, filters), envs.length);
+        }
+        prefetchEnvelopes(envs.slice(0, 50));
+        const groups = groupConversations(envs).map((g) => conversationFromEnvelopes(state, g));
+        const conversations = groups.slice(0, pageSize);
+        const lastConversation = conversations[conversations.length - 1];
+        if (lastConversation) {
+            if (anchorNextPages.size > 500) anchorNextPages.clear();
+            anchorNextPages.set(lastConversation.ID, page + 1);
+        }
+        return { Conversations: conversations, Total: total };
+    }
+
+    // Messages list (Proton list view)
+    if (path.endsWith('mail/v4/messages') && method === 'GET') {
+        const keyword = query.get('Keyword');
+        const { labelId, categoryId, unreadOnly, readOnly, attachmentsOnly, starredOnly, pageSize, page } =
+            parseListQuery(query);
+        const filters = { unreadOnly, readOnly, attachmentsOnly, starredOnly, categoryId };
+        let envs: OrigamiEnvelope[];
+        let total: number;
+        if (keyword) {
+            const searchQuery = buildSearchQuery(keyword, query, filters);
+            const categoryArg = categoryId ? { category: categoryId } : {};
+            envs =
+                (await invoke('search_page', {
+                    query: searchQuery,
+                    page,
+                    pageSize,
+                    ...categoryArg,
+                })) ?? [];
+            for (const e of envs) state.envelopeById.set(e.id, e);
+            envs = filterByDate(filterByAccount(state, envs));
+            const count = await invoke('search_count', { query: searchQuery, ...categoryArg }).catch(
+                () => null,
+            );
+            total = typeof count === 'number' ? count : envs.length;
+        } else if (labelId.startsWith('origami-label:') || labelId === STARRED_ID) {
+            const all = filterByDate(await envelopesForLabel(state, labelId));
+            const filtered = all.filter((env) => matchesClientFilters(env, filters));
+            total = filtered.length;
+            envs = paginate(filtered, page, pageSize);
+        } else {
+            envs = await envelopesForListPage(state, labelId, filters, page, pageSize);
+            total = Math.max(await totalForListLabel(state, labelId, filters), envs.length);
+        }
+        const slice = envs.slice(0, pageSize);
+        const messages = await Promise.all(slice.map((e) => messageFromEnvelope(state, e)));
+        const lastMessage = messages[messages.length - 1];
+        if (lastMessage) {
+            if (anchorNextPages.size > 500) anchorNextPages.clear();
+            anchorNextPages.set(String(lastMessage.ID), page + 1);
+        }
+        return { Messages: messages, Total: total };
+    }
+
+    // Mutations: flags / move (label) / delete. Proton treats folder
+    // labels as moves; custom Origami folders are exposed as labels.
+    // Each handler mutates cached envelopes (fixture fidelity) and
+    // invokes the matching Origami command per source, best-effort.
+    const responsesFor = (ids: string[]) => ({ Responses: ids.map((ID) => ({ Response: { Code: 1000, ID } })) });
+    const resolveEnvelopes = (ids: string[]): OrigamiEnvelope[] => {
+        const out: OrigamiEnvelope[] = [];
+        for (const id of ids) {
+            const byId = state.envelopeById.get(id);
+            if (byId) {
+                out.push(byId);
+                continue;
+            }
+            const inThread = [...state.envelopeById.values()].filter((e) => (e.threadId ?? e.id) === id);
+            out.push(...inThread);
+        }
+        return out;
+    };
+    const applyFlags = async (envs: OrigamiEnvelope[], add: string[], remove: string[]) => {
+        for (const env of envs) {
+            env.flags = [...env.flags.filter((f) => !remove.includes(f)), ...add.filter((f) => !env.flags.includes(f))];
+            for (const source of env.sources) {
+                try {
+                    await invoke('store_flags', { folderId: source.mailboxId, serverUid: source.serverUid, flags: env.flags });
+                } catch {
+                    // fixture mode
+                }
+            }
+        }
+    };
+    const canInvokeCore = Boolean(tauriInvoke());
+    const destinationForLabel = (labelId: string, sourceFolderId?: string) =>
+        resolveAccountFolder(state.folders, state.mailboxByLabelId, labelId, sourceFolderId);
+    const applyMove = async (
+        envs: OrigamiEnvelope[],
+        destinationFor: (env: OrigamiEnvelope) => string | undefined
+    ) => {
+        const routes = new Map<
+            string,
+            { folderId: string; destMailboxId: string; serverUids: number[]; envs: OrigamiEnvelope[] }
+        >();
+        for (const env of envs) {
+            const first = env.sources[0];
+            if (!first) continue;
+            const destMailboxId = destinationFor(env);
+            if (!destMailboxId || first.mailboxId === destMailboxId) continue;
+            const key = `${first.mailboxId}\u0000${destMailboxId}`;
+            const route = routes.get(key) ?? {
+                folderId: first.mailboxId,
+                destMailboxId,
+                serverUids: [],
+                envs: [],
+            };
+            route.serverUids.push(first.serverUid);
+            route.envs.push(env);
+            routes.set(key, route);
+        }
+        let changed = false;
+        for (const route of routes.values()) {
+            let moved = false;
+            try {
+                await invoke('move_messages', {
+                    folderId: route.folderId,
+                    destinationFolderId: route.destMailboxId,
+                    serverUids: route.serverUids,
+                });
+                moved = true;
+            } catch (error) {
+                logRoute(`move_messages failed ${route.folderId} -> ${route.destMailboxId}: ${String(error)}`);
+            }
+            // Fixture mode has no Rust core; keep optimistic local updates there.
+            if (!moved && canInvokeCore) continue;
+            for (const env of route.envs) {
+                const first = env.sources[0];
+                if (!first) continue;
+                env.sources = [{ mailboxId: route.destMailboxId, serverUid: first.serverUid }];
+                env.mailboxId = route.destMailboxId;
+            }
+            changed = true;
+        }
+        // Folder counts drive list totals and empty-state handling; refresh
+        // them or Proton keeps polling a deleted folder for phantom pages.
+        if (changed) await refreshFolders(state);
+    };
+    const applyDelete = async (envs: OrigamiEnvelope[], permanent: boolean) => {
+        if (!permanent) {
+            await applyMove(envs, (env) =>
+                destinationForLabel('3', env.sources[0]?.mailboxId)
+            );
+            return;
+        }
+        const byFolder = new Map<string, { serverUids: number[]; envs: OrigamiEnvelope[] }>();
+        for (const env of envs) {
+            const first = env.sources[0];
+            if (!first) continue;
+            const group = byFolder.get(first.mailboxId) ?? { serverUids: [], envs: [] };
+            group.serverUids.push(first.serverUid);
+            group.envs.push(env);
+            byFolder.set(first.mailboxId, group);
+        }
+        let changed = false;
+        for (const [folderId, group] of byFolder) {
+            let deleted = false;
+            try {
+                await invoke('delete_messages', {
+                    folderId,
+                    serverUids: group.serverUids,
+                });
+                deleted = true;
+            } catch (error) {
+                logRoute(`delete_messages failed ${folderId}: ${String(error)}`);
+            }
+            if (!deleted && canInvokeCore) continue;
+            for (const env of group.envs) state.envelopeById.delete(env.id);
+            changed = true;
+        }
+        if (changed) await refreshFolders(state);
+    };
+    const mutMatch = path.match(/^mail\/v4\/(conversations|messages)\/(read|unread|label|unlabel|delete)$/);
+    if (mutMatch && method === 'PUT') {
+        const [, kind, action] = mutMatch;
+        const ids: string[] = body?.IDs ?? [];
+        const labelID: string | undefined = body?.LabelID ?? body?.CurrentLabelID;
+        // Draft deletes are handled by the drafts section below when
+        // every ID is a local draft; fall through in that case.
+        const allLocalDrafts = kind === 'messages' && action === 'delete' && ids.length > 0 && ids.every((i) => state.localDrafts.has(i));
+        if (!allLocalDrafts) {
+            const envs = resolveEnvelopes(ids);
+            if (action === 'read') await applyFlags(envs, ['Seen'], []);
+            else if (action === 'unread') await applyFlags(envs, [], ['Seen']);
+            else if (action === 'label') {
+                if (labelID === STARRED_ID) await applyFlags(envs, ['Flagged'], []);
+                else if (labelID) {
+                    await applyMove(envs, (env) =>
+                        destinationForLabel(labelID, env.sources[0]?.mailboxId)
+                    );
+                }
+            } else if (action === 'unlabel') {
+                if (labelID === STARRED_ID) await applyFlags(envs, [], ['Flagged']);
+            } else if (action === 'delete') {
+                await applyDelete(envs, labelID === '3');
+            }
+            return responsesFor(ids);
+        }
+    }
+    if (path === 'mail/v4/messages/empty' && method === 'DELETE') {
+        const labelID = query.get('LabelID') ?? '';
+        const dest = state.mailboxByLabelId.get(labelID) ?? [];
+        const envs = [...state.envelopeById.values()].filter((e) => dest.includes(e.mailboxId));
+        await applyDelete(envs, true);
+        return {};
+    }
+
+    // Composer attachments: Proton uploads encrypted packets; the lift
+    // uploads plaintext bytes (patched attachmentUploader). Bytes are
+    // kept in memory keyed by message ID and folded into draft saves
+    // and sends below.
+    if (path === 'mail/v4/attachments' && method === 'POST') {
+        const dataPacket = body?.DataPacket;
+        const att: ComposerAttachment = {
+            id: `origami-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: body?.Filename ?? dataPacket?.name ?? 'attachment',
+            mime: body?.MIMEType ?? dataPacket?.type ?? 'application/octet-stream',
+            size: dataPacket?.dataBase64 ? Math.floor((dataPacket.dataBase64.length * 3) / 4) : 0,
+            dataBase64: dataPacket?.dataBase64 ?? '',
+            contentId: body?.ContentID ?? '',
+        };
+        const messageId = body?.MessageID ?? '';
+        const list = state.composerAttachments.get(messageId) ?? [];
+        list.push(att);
+        state.composerAttachments.set(messageId, list);
+        return {
+            Attachment: {
+                ID: att.id,
+                Name: att.name,
+                MIMEType: att.mime,
+                Size: att.size,
+                MessageID: messageId,
+                ContentID: att.contentId,
+                Disposition: att.contentId ? 'inline' : 'attachment',
+                Headers: att.contentId
+                    ? { 'content-id': att.contentId, 'content-disposition': 'inline' }
+                    : {},
+            },
+        };
+    }
+    const attachmentMatch = path.match(/mail\/v4\/attachments\/([^/]+)$/);
+    if (attachmentMatch && method === 'DELETE') {
+        const attId = decodeURIComponent(attachmentMatch[1]);
+        for (const [messageId, list] of state.composerAttachments) {
+            state.composerAttachments.set(
+                messageId,
+                list.filter((a) => a.id !== attId),
+            );
+        }
+        return {};
+    }
+    if (attachmentMatch && method === 'GET') {
+        // Download: session uploads first, then stored messages via
+        // `${envelopeId}:${index}` attachment IDs from the DTO mapper.
+        const attId = decodeURIComponent(attachmentMatch[1]);
+        for (const list of state.composerAttachments.values()) {
+            const found = list.find((a) => a.id === attId);
+            if (found) return { __origamiBinaryBase64: found.dataBase64 };
+        }
+        const sep = attId.lastIndexOf(':');
+        const envId = sep > 0 ? attId.slice(0, sep) : '';
+        const index = sep > 0 ? Number(attId.slice(sep + 1)) : NaN;
+        const env = envId ? state.envelopeById.get(envId) : undefined;
+        const source = env?.sources?.[0];
+        if (source && Number.isFinite(index)) {
+            try {
+                const dataBase64 = await invoke('get_attachment', {
+                    folderId: source.mailboxId,
+                    serverUid: source.serverUid,
+                    index,
+                });
+                if (typeof dataBase64 === 'string') return { __origamiBinaryBase64: dataBase64 };
+            } catch {
+                // fall through to empty payload
+            }
+        }
+        return { __origamiBinaryBase64: '' };
+    }
+
+    // Drafts: composer autosave creates/updates a server draft. Bodies
+    // arrive plaintext (patched prepareAndEncryptBody); persist via
+    // Origami's save_composer_draft and keep an in-memory copy so the
+    // composer store can re-read the message by its server ID.
+    const persistDraft = async (id: string, msg: any) => {
+        try {
+            const fmt = (list: any[]) =>
+                (list ?? []).map((r: any) => (typeof r === 'string' ? r : r.Address ?? '')).filter(Boolean).join(', ');
+            await invoke('save_composer_draft', {
+                id,
+                draft: {
+                    accountId: msg.AddressID ?? primaryAccount(state).dbId,
+                    draft: {
+                        to: fmt(msg.ToList),
+                        cc: fmt(msg.CCList),
+                        bcc: fmt(msg.BCCList),
+                        subject: msg.Subject ?? '',
+                        html: typeof msg.Body === 'string' ? msg.Body : '',
+                    },
+                    attachments: (state.composerAttachments.get(id) ?? []).map((a) => ({
+                        name: a.name,
+                        mime: a.mime,
+                        dataBase64: a.dataBase64,
+                    })),
+                },
+            });
+        } catch (e) {
+            logRoute(`save_composer_draft failed ${String(e)}`);
+        }
+    };
+    if (path === 'mail/v4/messages' && method === 'POST') {
+        const msg = body?.Message ?? {};
+        const id = msg.ID || `draft-${Date.now()}`;
+        const stored = {
+            ...msg,
+            ID: id,
+            ConversationID: msg.ConversationID ?? id,
+            Time: msg.Time ?? Math.floor(Date.now() / 1000),
+            AddressID: msg.AddressID ?? primaryAccount(state).dbId,
+            ParsedHeaders: { 'x-origami-plain': '1' },
+            Attachments: msg.Attachments ?? [],
+            NumAttachments: (msg.Attachments ?? []).length,
+        };
+        state.localDrafts.set(id, stored);
+        await persistDraft(id, stored);
+        return { Message: stored };
+    }
+    if (path === 'mail/v4/messages/delete' && method === 'PUT') {
+        const ids: string[] = body?.IDs ?? [];
+        for (const draftId of ids) {
+            state.localDrafts.delete(draftId);
+            state.composerAttachments.delete(draftId);
+        }
+        try {
+            for (const draftId of ids) await invoke('delete_composer_draft', { id: draftId });
+        } catch {
+            // fixture mode: nothing persisted
+        }
+        return { Responses: ids.map((ID) => ({ Response: { Code: 1000, ID } })) };
+    }
+    // Send: form-encoded POST mail/v4/messages/:id (Packages ignored;
+    // the stored plaintext draft is sent through Origami's Rust layer).
+    const sendMatch = path.match(/mail\/v4\/messages\/([^/]+)$/);
+    if (sendMatch && method === 'POST') {
+        const id = decodeURIComponent(sendMatch[1]);
+        const draft = state.localDrafts.get(id);
+        if (draft) {
+            const addrs = (list: any[]) =>
+                (list ?? []).map((r: any) => (typeof r === 'string' ? r : r.Address ?? '')).filter(Boolean);
+            try {
+                await invoke('send_message', {
+                    draft: {
+                        fromName: draft.Sender?.Name ?? null,
+                        fromAddr: draft.Sender?.Address ?? primaryAccount(state).email,
+                        to: addrs(draft.ToList),
+                        cc: addrs(draft.CCList),
+                        bcc: addrs(draft.BCCList),
+                        subject: draft.Subject ?? '',
+                        html: typeof draft.Body === 'string' ? draft.Body : '',
+                        text: null,
+                        inReplyTo: null,
+                        references: [],
+                        attachments: (state.composerAttachments.get(id) ?? []).map((a) => ({
+                            name: a.name,
+                            mime: a.mime,
+                            dataBase64: a.dataBase64,
+                        })),
+                    },
+                });
+                await invoke('delete_composer_draft', { id });
+            } catch (e) {
+                logRoute(`send_message failed ${String(e)}`);
+            }
+            state.localDrafts.delete(id);
+            state.composerAttachments.delete(id);
+            return { Sent: { ...draft, Flags: (draft.Flags ?? 0) | 2 } };
+        }
+        return {};
+    }
+    const draftUpdateMatch = path.match(/mail\/v4\/messages\/([^/]+)$/);
+    if (draftUpdateMatch && method === 'PUT') {
+        const id = decodeURIComponent(draftUpdateMatch[1]);
+        const msg = body?.Message ?? {};
+        const stored = {
+            ...(state.localDrafts.get(id) ?? {}),
+            ...msg,
+            ID: id,
+            ParsedHeaders: { 'x-origami-plain': '1' },
+        };
+        state.localDrafts.set(id, stored);
+        await persistDraft(id, stored);
+        return { Message: stored };
+    }
+
+    // Remaining mutations are Phase 2; acknowledge so the UI stays up.
+    logRoute(`unhandled ${method} ${path}`);
+    return {};
+}
+
+async function fileToBase64(file: File): Promise<string> {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let bin = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+}
+
+function jsonResponse(payload: any, status = 200): Response {
+    return new Response(JSON.stringify(payload), {
+        status,
+        // createApi throws "Could not fetch server time" without this.
+        headers: { 'Content-Type': 'application/json', Date: new Date().toUTCString() },
+    });
+}
+
+let installed = false;
+
+export function installOrigamiAdapter() {
+    if (installed || typeof window === 'undefined') return;
+    installed = true;
+    applyOrigamiTheme(resolveOrigamiTheme());
+    try {
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+            if (getOrigamiThemeSlots().sync) {
+                applyOrigamiTheme(resolveOrigamiTheme());
+            }
+        });
+    } catch {
+        // matchMedia unavailable; theme sync simply never triggers
+    }
+    // Dev/e2e hook (also handy for support scripts).
+    (window as any).__origamiApplyTheme = applyOrigamiTheme;
+    window.addEventListener('error', (e) => logRoute(`PAGEERROR ${e.message}`));
+    const origConsoleError = console.error.bind(console);
+    console.error = (...args: any[]) => {
+        try {
+            const text = args
+                .map((a) => (a instanceof Error ? a.stack ?? a.message : String(a)))
+                .join(' ')
+                .split('\n')
+                .slice(0, 3)
+                .join(' | ');
+            logRoute(`CONSOLEERR ${text.slice(0, 500)}`);
+        } catch {
+            // ignore logging failures
+        }
+        origConsoleError(...args);
+    };
+    window.addEventListener('unhandledrejection', (e) => {
+        const reason: any = (e as PromiseRejectionEvent).reason;
+        const stack = (reason?.stack ?? String(reason)).split('\n').slice(0, 4).join(' | ');
+        logRoute(`UNHANDLED ${stack.slice(0, 500)}`);
+    });
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input: any, init?: any) => {
+        try {
+            const urlStr =
+                typeof input === 'string'
+                    ? input
+                    : input instanceof URL
+                      ? input.href
+                      : (input as Request)?.url ?? '';
+            let parsed: URL | null = null;
+            try {
+                parsed = new URL(urlStr, window.location.href);
+            } catch {
+                parsed = null;
+            }
+            const isApi =
+                parsed !== null &&
+                (parsed.pathname.startsWith('/api/') ||
+                    parsed.hostname.includes('proton') ||
+                    /^\/(mail|core|auth)\/v\d\//.test(parsed.pathname));
+            if (!isApi) {
+                return originalFetch(input, init);
+            }
+            const method = (init?.method ?? (input as Request)?.method ?? 'GET').toUpperCase();
+            const path = parsed.pathname.replace(/^\/api\//, '');
+            logRoute(`${method} ${path}`);
+            let body: any = undefined;
+            const rawBody = init?.body;
+            if (typeof rawBody === 'string' && rawBody) {
+                try {
+                    body = JSON.parse(rawBody);
+                } catch {
+                    body = rawBody;
+                }
+            } else if (rawBody instanceof FormData) {
+                body = {};
+                for (const [key, value] of rawBody.entries()) {
+                    body[key] =
+                        value instanceof File
+                            ? {
+                                  __file: true,
+                                  name: value.name,
+                                  type: value.type,
+                                  dataBase64: await fileToBase64(value),
+                              }
+                            : value;
+                }
+            }
+            const payload = await handleRoute(method, path, parsed.searchParams, body);
+            if (payload && payload.__origamiBinaryBase64 !== undefined) {
+                const headers: Record<string, string> = {
+                    'Content-Type': payload.__origamiContentType || 'application/octet-stream',
+                    Date: new Date().toUTCString(),
+                };
+                if (payload.__origamiCode !== undefined) {
+                    headers['x-pm-code'] = String(payload.__origamiCode);
+                }
+                if (payload.__origamiTracker !== undefined) {
+                    headers['x-pm-tracker-provider'] = String(payload.__origamiTracker || '');
+                }
+                const status = payload.__origamiStatus ?? 200;
+                if (status === 204) {
+                    return new Response(null, { status, headers });
+                }
+                const bin = atob(String(payload.__origamiBinaryBase64 || ''));
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                return new Response(bytes, { status, headers });
+            }
+            return jsonResponse({ Code: 1000, ...payload });
+        } catch (error) {
+            logRoute(`error ${String(error)}`);
+            return jsonResponse({ Code: 1000 });
+        }
+    };
+}

@@ -1,0 +1,39 @@
+{
+    "name": "@proton/test-api",
+    "description": "Framework-agnostic API mocking primitives for tests",
+    "type": "module",
+    "exports": {
+        "./vitest/api": "./src/vitest/api.ts",
+        "./flush-promises": "./src/flush-promises.ts",
+        "./vitest/mockApiWithServer": "./src/vitest/mockApiWithServer.ts",
+        "./mockRandomValues": "./src/mockRandomValues.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "lint:fix": "pnpm run lint --fix"
+    },
+    "dependencies": {
+        "@proton/utils": "workspace:^"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@types/node": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    },
+    "peerDependencies": {
+        "vitest": "^5.1.2"
+    },
+    "peerDependenciesMeta": {
+        "vitest": {
+            "optional": true
+        }
+    }
+}

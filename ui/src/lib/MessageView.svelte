@@ -49,6 +49,17 @@
   let emailObserver: ResizeObserver | null = null;
   let bodyObserver: ResizeObserver | null = null;
   let measureFrame: number | null = null;
+  // One reused iframe document per reader session: the srcdoc shell (head CSP
+  // and styles) is written on first mount; message switches swap the body.
+  // frameGeneration is a keyed fallback only for unreadable/failed documents.
+  let frameGeneration = $state(0);
+  let frameLoaded = $state(0);
+  let boundFrameDocument: Document | null = null;
+  let shellContent: { messageId: string | null; html: SanitizedMessageHtml } | null = null;
+  let shellCsp: string | null = null;
+  let appliedContent: { messageId: string | null; html: SanitizedMessageHtml } | null = null;
+  let lastFallback: { messageId: string | null; html: SanitizedMessageHtml } | null = null;
+  const boundFrameDocuments = new WeakSet<Document>();
   let preview = $state<{
     index: number;
     name: string;
@@ -174,7 +185,10 @@
   $effect(() => {
     // A new message must not inherit the previous sheet height.
     const id = app.value.message?.envelope.id ?? null;
-    if (id !== measuredMessageId) frameHeight = null;
+    if (id !== measuredMessageId) {
+      frameHeight = null;
+      measuredMessageId = null;
+    }
   });
 
   $effect(() => () => {
@@ -211,6 +225,7 @@
     preview = null;
     copiedMessageId = null;
     copyGeneration += 1;
+    if (bodyEl) bodyEl.scrollTop = 0;
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
@@ -313,6 +328,54 @@
   // there is nothing to reply to, forward, or attach either.
   const actionsAvailable = $derived(app.value.message !== null && bodyMatchesSelection);
 
+  $effect(() => {
+    const messageId = app.value.message?.envelope.id ?? null;
+    const value = safeHtml;
+    const visible = showsFrame;
+    const loaded = frameLoaded;
+    // Only sync a frame that is on screen and whose document load has bound.
+    if (!visible || loaded === 0) return;
+    if (
+      appliedContent
+      && appliedContent.messageId === messageId
+      && appliedContent.html === value
+    ) {
+      return;
+    }
+    const frame = emailFrame;
+    if (!frame) return;
+    const document = frame.contentDocument;
+    if (!document) {
+      remountFrame(messageId, value);
+      return;
+    }
+    if (boundFrameDocument !== document) return;
+    if (document.URL === "about:blank" || !document.body) {
+      // The document has not committed the srcdoc shell yet.
+      reloadFrameSrcdoc(value, messageId);
+      return;
+    }
+    const targetCsp = cspFromSrcdoc(value.srcdoc);
+    const currentCsp = document
+      .querySelector<HTMLMetaElement>('meta[http-equiv="Content-Security-Policy"]')
+      ?.getAttribute("content") ?? null;
+    if (
+      shellCsp === null
+      || targetCsp === null
+      || shellCsp !== targetCsp
+      || currentCsp !== targetCsp
+    ) {
+      // A missing or different CSP needs a fresh document head; keep the same
+      // element and rewrite srcdoc rather than swapping a body under a stale
+      // or absent policy.
+      reloadFrameSrcdoc(value, messageId);
+      return;
+    }
+    if (!swapFrameBody(document, value, messageId)) {
+      remountFrame(messageId, value);
+    }
+  });
+
   function openExternalLink(event: MouseEvent) {
     const target = event.target;
     if (!target || typeof (target as Element).closest !== "function") return;
@@ -363,21 +426,145 @@
     });
   }
 
+  function cspFromSrcdoc(srcdoc: string): string | null {
+    const match = /<meta http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(srcdoc);
+    return match ? match[1] : null;
+  }
+
+  /** Sanitized fragment plus the generated defaults style block that ends every
+      srcdoc body. The head (CSP + base styles) stays from the first load. */
+  function sanitizedBodyHtml(value: SanitizedMessageHtml): string | null {
+    const marker = 'id="origami-email-defaults"';
+    const tail = "</body></html>";
+    const markerIndex = value.srcdoc.lastIndexOf(marker);
+    const start = markerIndex < 0 ? -1 : value.srcdoc.lastIndexOf("<" + "style", markerIndex);
+    if (start < 0 || !value.srcdoc.endsWith(tail)) return null;
+    const defaults = value.srcdoc.slice(start, value.srcdoc.length - tail.length);
+    return value.html + defaults;
+  }
+
+  function resetFrameScroll() {
+    if (bodyEl) {
+      bodyEl.scrollTop = 0;
+      bodyEl.scrollLeft = 0;
+    }
+    const document = emailFrame?.contentDocument;
+    if (!document) return;
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+    if (document.documentElement) document.documentElement.scrollTop = 0;
+    if (document.body) document.body.scrollTop = 0;
+  }
+
+  function remountFrame(messageId: string | null, value: SanitizedMessageHtml) {
+    // One srcdoc remount per target; if the fresh document is still not
+    // readable, do not loop on key changes.
+    if (lastFallback?.messageId === messageId && lastFallback.html === value) return;
+    lastFallback = { messageId, html: value };
+    appliedContent = null;
+    boundFrameDocument = null;
+    frameHeight = null;
+    measuredMessageId = null;
+    frameGeneration += 1;
+  }
+
+  function reloadFrameSrcdoc(value: SanitizedMessageHtml, messageId: string | null) {
+    const frame = emailFrame;
+    if (!frame) return;
+    frame.setAttribute("srcdoc", value.srcdoc);
+    shellContent = { messageId, html: value };
+    shellCsp = cspFromSrcdoc(value.srcdoc);
+    appliedContent = { messageId, html: value };
+    boundFrameDocument = null;
+    lastFallback = null;
+    frameHeight = null;
+    measuredMessageId = null;
+    if (bodyEl) bodyEl.scrollTop = 0;
+  }
+
+  function swapFrameBody(
+    document: Document,
+    value: SanitizedMessageHtml,
+    messageId: string | null,
+  ): boolean {
+    const body = document.body;
+    if (!body) return false;
+    const content = sanitizedBodyHtml(value);
+    if (content === null) return false;
+    try {
+      // Parse detached in the frame document, then commit in one replace so a
+      // failure never leaves half of the new body on screen.
+      const template = document.createElement("template");
+      template.innerHTML = content;
+      body.replaceChildren(template.content);
+    } catch {
+      return false;
+    }
+    appliedContent = { messageId, html: value };
+    lastFallback = null;
+    applyFrameZoom();
+    resetFrameScroll();
+    frameHeight = null;
+    measuredMessageId = null;
+    scheduleEmailMeasure();
+    return true;
+  }
+
+  function frameKeydown(event: KeyboardEvent) {
+    if (dispatchCommand(event)) return;
+    onBodyKeydown(event);
+    if (bodyEl) handleMessageBodyKeydown(event, bodyEl);
+  }
+
+  function initEmailFrame(node: HTMLIFrameElement) {
+    // First mount (and keyed fallback remount): write the full srcdoc shell
+    // once. Normal message switches swap the body without touching srcdoc.
+    const value = safeHtml;
+    const messageId = app.value.message?.envelope.id ?? null;
+    emailFrame = node;
+    boundFrameDocument = null;
+    shellContent = { messageId, html: value };
+    shellCsp = cspFromSrcdoc(value.srcdoc);
+    appliedContent = { messageId, html: value };
+    node.setAttribute("srcdoc", value.srcdoc);
+    emailObserver?.disconnect();
+    emailObserver = null;
+    return {
+      destroy() {
+        if (emailFrame !== node) return;
+        emailObserver?.disconnect();
+        emailObserver = null;
+        emailFrame = null;
+        boundFrameDocument = null;
+        shellContent = null;
+        shellCsp = null;
+        appliedContent = null;
+      },
+    };
+  }
+
   function bindEmailFrame(event: Event) {
     perfMark("origami:frame:loaded");
     const frame = event.currentTarget;
-    if (!(frame instanceof HTMLIFrameElement)) return;
+    if (!(frame instanceof HTMLIFrameElement) || frame !== emailFrame) return;
     const document = frame.contentDocument;
-    if (!document) return;
-    emailFrame = frame;
+    if (!document) {
+      remountFrame(app.value.message?.envelope.id ?? null, safeHtml);
+      return;
+    }
+    if (boundFrameDocument !== document && shellContent) {
+      // A new document starts with the shell written to srcdoc; anything that
+      // happened to the previous document no longer applies to it.
+      appliedContent = shellContent;
+    }
+    boundFrameDocument = document;
+    lastFallback = null;
     document.documentElement.style.fontSize = `${app.value.messageZoom}%`;
 
-    document.addEventListener("click", openExternalLink);
-    document.addEventListener("keydown", (keyEvent) => {
-      if (dispatchCommand(keyEvent)) return;
-      onBodyKeydown(keyEvent);
-      if (bodyEl) handleMessageBodyKeydown(keyEvent, bodyEl);
-    });
+    if (!boundFrameDocuments.has(document)) {
+      boundFrameDocuments.add(document);
+      document.addEventListener("click", openExternalLink);
+      document.addEventListener("keydown", frameKeydown);
+    }
 
     scheduleEmailMeasure();
     emailObserver?.disconnect();
@@ -390,6 +577,7 @@
       bodyObserver = new ResizeObserver(() => scheduleEmailMeasure());
       bodyObserver.observe(bodyEl);
     }
+    frameLoaded += 1;
   }
 
   function titled(id: string, name: string): string {
@@ -915,7 +1103,6 @@
         </div>
       {/if}
 
-      {#key message.envelope.id}
       <div
         class="body"
         class:scrollable={!showsFrame}
@@ -934,14 +1121,16 @@
             class:measured={frameHeight !== null}
             style:height={frameHeight !== null ? `${frameHeight}px` : undefined}
           >
-            <iframe
-              class="email-frame"
-              title="Email HTML body"
-              sandbox="allow-same-origin allow-scripts"
-              referrerpolicy="no-referrer"
-              srcdoc={safeHtml.srcdoc}
-              onload={bindEmailFrame}
-            ></iframe>
+            {#key frameGeneration}
+              <iframe
+                class="email-frame"
+                title="Email HTML body"
+                sandbox="allow-same-origin allow-scripts"
+                referrerpolicy="no-referrer"
+                use:initEmailFrame
+                onload={bindEmailFrame}
+              ></iframe>
+            {/key}
           </div>
         {:else if sanitizingMessageId !== null && (contentMode === "html" || !safeText)}
           <p class="empty" role="status" aria-live="polite">Rendering…</p>
@@ -951,7 +1140,6 @@
           <p class="empty">This message has no displayable body.</p>
         {/if}
       </div>
-      {/key}
 
       {#if message.attachments.length > 0}
         <footer>

@@ -1,0 +1,194 @@
+import { neutralizeStyleBreakout } from '@proton/sanitize/escape';
+
+/**
+ * Some emails from ex: tripit contains a position absolute on the container
+ * => hack to prevent margin on android/ios
+ * @{@link https://twitter.com/HTeuMeuLeu/status/852110032045035520}
+ * Gmail changes the dom too.
+ */
+const replaceAbsolutePositionOnFirstElement = (document: Element) => {
+    const firstElement = document.firstElementChild as HTMLElement | null;
+
+    if (firstElement && /absolute/.test(firstElement.style.position)) {
+        firstElement.style.position = 'inherit';
+    }
+};
+
+/**
+ * Min-height: 100vh makes our email display infinite height
+ * so we replace it with min-height: auto
+ */
+const replaceMinHeightWith100vh = (styleTag: HTMLStyleElement) => {
+    const minHeightRegex = /min-height[\s]*\:[\s]*100vh/gim;
+    const minBlockSizeRegex = /min-block-size[\s]*\:[\s]*100vh/gim;
+    const styleContent = styleTag.textContent;
+    if (styleContent && minHeightRegex.test(styleContent)) {
+        styleTag.textContent = styleContent.replaceAll(minHeightRegex, 'min-height: auto');
+    }
+    if (styleContent && minBlockSizeRegex.test(styleContent)) {
+        styleTag.textContent = styleContent.replaceAll(minBlockSizeRegex, 'min-block-size: auto');
+    }
+};
+
+/**
+ * Because fixed and sticky positions break some email layout it's safer to
+ * replace them with inherit.
+ *
+ * Replace `fixed` and `sticky` positions by `inherit` in the content
+ * of every style tags.
+ *
+ * https://www.caniemail.com/search/?s=fixed
+ */
+const replaceOverlayPositionWithInherit = (styleTag: HTMLStyleElement) => {
+    const overlayPositionRegex = /position[\s]*\:[\s]*(fixed|sticky)/gim;
+    const styleContent = styleTag.textContent;
+
+    if (styleContent && overlayPositionRegex.test(styleContent)) {
+        styleTag.textContent = styleContent.replaceAll(overlayPositionRegex, 'position: inherit !important');
+    }
+};
+
+/**
+ * Height-dependent media queries interfere with iframe height size calculations
+ */
+const replaceHeightDependentMediaQueries = (styleTag: HTMLStyleElement) => {
+    const isSupportedRule = (rule: CSSRule): rule is CSSMediaRule | CSSContainerRule =>
+        rule.constructor.name === 'CSSMediaRule' || rule.constructor.name === 'CSSContainerRule';
+
+    const { sheet } = styleTag;
+
+    if (!sheet) {
+        return;
+    }
+
+    /**
+     * Iterate through all *top-level* CSSMediaRules looking for any that match
+     * on height, while simultaneously re-constructing the textContent from any
+     * other (valid) rules.
+     *
+     * If a height-based CSSMediaRule is found, flag the textContent to be
+     * replaced with the reconstructed version, otherwise noop.
+     *
+     * At the moment this does not support nested CSS, as the test suite chokes
+     * when parsing those. Nested CSS is still too new and too niche for email
+     * clients to risk an implementation not covered tests.
+     */
+    const result = [...sheet.cssRules].reduce(
+        (acc: { replaceTextContent: boolean; textContent: string }, rule) => {
+            if (isSupportedRule(rule) && rule.conditionText.includes('height')) {
+                return {
+                    replaceTextContent: true,
+                    textContent: acc.textContent,
+                };
+            }
+
+            return {
+                replaceTextContent: acc.replaceTextContent,
+                textContent: acc.textContent + rule.cssText + '\n',
+            };
+        },
+        { replaceTextContent: false, textContent: '' }
+    );
+
+    if (result.replaceTextContent) {
+        styleTag.textContent = neutralizeStyleBreakout(result.textContent);
+    }
+};
+
+const PAGE_SELECTOR = /^(?:html|body|:root|#bodytable|#bodycell)$/i;
+const PAGE_CHROME_PROPERTIES = [
+    'background',
+    'background-color',
+    'background-image',
+    'background-position',
+    'background-repeat',
+    'background-size',
+    'border',
+    'border-top',
+    'border-right',
+    'border-bottom',
+    'border-left',
+];
+
+const removePageChromeProperties = (style: CSSStyleDeclaration) => {
+    let changed = false;
+    for (const property of PAGE_CHROME_PROPERTIES) {
+        if (style.getPropertyValue(property)) {
+            style.removeProperty(property);
+            changed = true;
+        }
+    }
+    return changed;
+};
+
+/**
+ * Gmail ignores page-level body/wrapper-table backgrounds because it renders
+ * message HTML inside its own wrapper. Emails built on common templates set a
+ * grey `body, #bodyTable` canvas that otherwise surrounds the white card in
+ * Proton's full-document iframe.
+ */
+const removePageBackgrounds = (element: Element) => {
+    const styleTags = element.querySelectorAll('style');
+
+    styleTags.forEach((styleTag) => {
+        const { sheet } = styleTag;
+        if (!sheet) {
+            return;
+        }
+
+        let changed = false;
+        const visit = (rules: ArrayLike<CSSRule>) => {
+            for (const rule of Array.from(rules)) {
+                const styleRule = rule as CSSStyleRule;
+                if (styleRule.style && typeof styleRule.selectorText === 'string') {
+                    const selectors = styleRule.selectorText
+                        .split(',')
+                        .map((selector) => selector.trim())
+                        .filter(Boolean);
+                    if (selectors.length > 0 && selectors.every((selector) => PAGE_SELECTOR.test(selector))) {
+                        changed = removePageChromeProperties(styleRule.style) || changed;
+                    }
+                }
+                const nested = (rule as CSSGroupingRule).cssRules;
+                if (nested) {
+                    visit(nested);
+                }
+            }
+        };
+        visit(sheet.cssRules);
+
+        if (changed) {
+            styleTag.textContent = neutralizeStyleBreakout(
+                Array.from(sheet.cssRules)
+                    .map((rule) => rule.cssText)
+                    .join('\n')
+            );
+        }
+    });
+
+    const pageElements = Array.from(element.querySelectorAll('body, #bodyTable, #bodyCell'));
+    if (element.matches?.('body, #bodyTable, #bodyCell')) {
+        pageElements.push(element);
+    }
+    for (const pageElement of pageElements) {
+        pageElement.removeAttribute('bgcolor');
+        if (pageElement instanceof HTMLElement) {
+            removePageChromeProperties(pageElement.style);
+            if (!pageElement.getAttribute('style')) {
+                pageElement.removeAttribute('style');
+            }
+        }
+    }
+};
+
+export const transformStylesheet = (document: Element) => {
+    replaceAbsolutePositionOnFirstElement(document);
+    removePageBackgrounds(document);
+
+    const styleTags = document.querySelectorAll('style');
+    styleTags.forEach((styleTag) => {
+        replaceOverlayPositionWithInherit(styleTag);
+        replaceHeightDependentMediaQueries(styleTag);
+        replaceMinHeightWith100vh(styleTag);
+    });
+};

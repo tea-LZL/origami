@@ -1,0 +1,53 @@
+{
+    "name": "@proton/redux-utilities",
+    "description": "Re-usable redux utilities",
+    "sideEffects": false,
+    "exports": {
+        "./promiseStore": "./asyncModelThunk/promiseStore.ts",
+        "./creator": "./asyncModelThunk/creator.ts",
+        "./hooks": "./asyncModelThunk/hooks.tsx",
+        "./fetchedAt": "./asyncModelThunk/fetchedAt.ts",
+        "./helpers/safeCount": "./helpers/safeCount.ts",
+        "./interface": "./asyncModelThunk/interface.ts",
+        "./initialModelState": "./initialModelState/initialModelState.ts",
+        "./initialModelState/interface": "./initialModelState/interface.ts",
+        "./testing/getTestStore": "./testing/getTestStore.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "test": "vitest",
+        "test:ci": "pnpm run test --run"
+    },
+    "dependencies": {
+        "@proton/react-redux-store": "workspace:^",
+        "@proton/utils": "workspace:^",
+        "@reduxjs/toolkit": "catalog:",
+        "react-redux": "catalog:",
+        "redux": "catalog:",
+        "redux-thunk": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@testing-library/dom": "catalog:",
+        "@testing-library/react": "catalog:",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "happy-dom": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    },
+    "peerDependencies": {
+        "react": "^18.3.1 || ^19.0.0"
+    }
+}

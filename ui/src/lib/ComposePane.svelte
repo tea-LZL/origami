@@ -1,14 +1,91 @@
-<script lang="ts">
-  import { onMount } from "svelte";
+<script module lang="ts">
   import { Editor } from "@tiptap/core";
-  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import Image from "@tiptap/extension-image";
   import StarterKit from "@tiptap/starter-kit";
+  import { app } from "./stores.svelte";
+
+  // Pre-warmed TipTap editors (Proton pre-creates its empty draft at app
+  // mount for the same reason): constructing ProseMirror on click is the
+  // visible lag on slower engines, so editors are created at idle into a
+  // hidden node and adopted by the first window that needs one.
+  interface PooledEditor { editor: Editor; node: HTMLDivElement }
+  const editorPool: PooledEditor[] = [];
+  const EDITOR_POOL_MAX = 3;
+  let warmingEditors = false;
+
+  function createPooledEditor(): PooledEditor | null {
+    try {
+      const node = document.createElement("div");
+      node.style.cssText = "position:fixed;left:-9999px;top:0;width:560px;visibility:hidden;";
+      document.body.appendChild(node);
+      const editor = new Editor({
+        element: node,
+        editable: false,
+        extensions: [StarterKit.configure({ link: { openOnClick: false } }), Image.configure({ allowBase64: true })],
+        content: "<p></p>",
+        editorProps: {
+          attributes: {
+            class: "prose",
+            role: "textbox",
+            "aria-label": "Message body",
+            "aria-multiline": "true",
+          },
+        },
+        onUpdate: ({ editor: current }) => {
+          const id = (current as unknown as { __origamiTargetId?: string }).__origamiTargetId;
+          if (!id) return;
+          const target = app.value.composerSessions.find((item) => item.id === id);
+          if (target) target.draft.html = current.getHTML();
+        },
+      });
+      return { editor, node };
+    } catch {
+      return null;
+    }
+  }
+
+  export function warmComposeEditors(count = EDITOR_POOL_MAX) {
+    if (warmingEditors || typeof document === "undefined") return;
+    warmingEditors = true;
+    const step = () => {
+      if (editorPool.length >= count) { warmingEditors = false; return; }
+      const pooled = createPooledEditor();
+      if (pooled) editorPool.push(pooled);
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(step, { timeout: 2000 });
+      } else {
+        setTimeout(step, 50);
+      }
+    };
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(step, { timeout: 2000 });
+    } else {
+      setTimeout(step, 50);
+    }
+  }
+
+  function acquirePooledEditor(): PooledEditor | null {
+    return editorPool.pop() ?? null;
+  }
+
+  function releasePooledEditor(pooled: PooledEditor) {
+    (pooled.editor as unknown as { __origamiTargetId?: string }).__origamiTargetId = undefined;
+    pooled.editor.setEditable(false);
+    pooled.node.style.cssText = "position:fixed;left:-9999px;top:0;width:560px;visibility:hidden;";
+    document.body.appendChild(pooled.node);
+    if (editorPool.length < EDITOR_POOL_MAX) editorPool.push(pooled);
+    else pooled.editor.destroy();
+  }
+</script>
+
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { fileToInlineImage } from "./inlineImage";
   import { api } from "./api";
   import {
-    app,
     type ComposerSession,
+    activateComposer,
     cancelDiscardComposer,
     discardComposer,
     flushComposerSave,
@@ -24,8 +101,28 @@
 
   let {
     open = true,
+    maximized = false,
+    ontogglemaximize,
     onclosed,
-  }: { open?: boolean; onclosed?: () => void } = $props();
+    sessionId,
+    focused,
+    minimized = false,
+    windowMode = false,
+    onminimizewindow,
+    onrestorewindow,
+  }: {
+    open?: boolean;
+    maximized?: boolean;
+    ontogglemaximize?: () => void;
+    onclosed?: () => void;
+    /** Dock-window mode: bind this pane to one session instead of the active one. */
+    sessionId?: string;
+    focused?: boolean;
+    minimized?: boolean;
+    windowMode?: boolean;
+    onminimizewindow?: () => void;
+    onrestorewindow?: () => void;
+  } = $props();
 
   let editor: Editor | null = null;
   let paneEl = $state<HTMLDivElement | null>(null);
@@ -34,17 +131,33 @@
   let linkUrl = $state("");
   let inlineInput = $state<HTMLInputElement | null>(null);
 
+  // In window mode each pane instance is bound to its own session; in the
+  // legacy single-pane mode it follows the active composer.
   const activeSession = $derived(
-    app.value.composerSessions.find((item) => item.id === app.value.activeComposerId) ?? null,
+    app.value.composerSessions.find(
+      (item) => item.id === (sessionId ?? app.value.activeComposerId),
+    ) ?? null,
+  );
+  const isFocusedWindow = $derived(
+    focused ?? (sessionId ? sessionId === app.value.activeComposerId : true),
   );
   // The pane stays mounted while it animates out, but the store has already
   // cleared the active composer by then. Keep the last session for display
   // only; draft state lives in the store and survives minimize -> reopen.
+  // Window-mode instances are keyed by session, so no closing retention.
   let closingSession = $state<ComposerSession | null>(null);
   $effect(() => {
-    if (activeSession) closingSession = activeSession;
+    if (activeSession && !sessionId) closingSession = activeSession;
   });
-  const session = $derived(activeSession ?? (open ? null : closingSession));
+  const session = $derived(
+    activeSession ?? (!sessionId && !open ? closingSession : null),
+  );
+  // Restored minimized windows must not pay TipTap startup until first
+  // opened; the editor mounts lazily on first un-minimize.
+  let editorWarmed = $state(false);
+  $effect(() => {
+    if (!minimized) editorWarmed = true;
+  });
   const sending = $derived(activeSession !== null && app.value.sendingComposerId === activeSession.id);
   const confirmingDiscard = $derived(
     activeSession !== null && app.value.discardConfirmId === activeSession.id,
@@ -86,8 +199,9 @@
   // steals focus from the Subject field.
   let focusedComposerId: string | null = null;
   $effect(() => {
+    if (!isFocusedWindow || minimized) focusedComposerId = null;
     const current = activeSession;
-    if (!current || focusedComposerId === current.id) return;
+    if (!current || !isFocusedWindow || minimized || focusedComposerId === current.id) return;
     focusedComposerId = current.id;
     if (current.saveState === "idle") return;
     const frame = requestAnimationFrame(() => paneEl?.focus());
@@ -108,39 +222,80 @@
     onclosed?.();
   }
 
+  // Editor editability follows window focus (inactive windows are visible
+  // but not editable; pointerdown on the window activates it first).
+  $effect(() => {
+    editor?.setEditable(isFocusedWindow && !minimized);
+  });
+
   function mountEditor(node: HTMLDivElement) {
-    const initial = app.value.composerSessions.find(
-      (item) => item.id === app.value.activeComposerId,
-    );
-    const instance = new Editor({
-      element: node,
-      extensions: [StarterKit.configure({ link: { openOnClick: false } }), Image.configure({ allowBase64: true })],
-      content: initial?.draft.html ?? "<p></p>",
-      editorProps: {
-        attributes: {
-          class: "prose",
-          role: "textbox",
-          "aria-label": "Message body",
-          "aria-multiline": "true",
-        },
-      },
-      onUpdate: ({ editor }) => {
-        const target = app.value.composerSessions.find(
-          (item) => item.id === app.value.activeComposerId,
-        );
-        if (target) target.draft.html = editor.getHTML();
-      },
+    const mountTargetId = sessionId ?? app.value.activeComposerId;
+    let instance: Editor | null = null;
+    let pooled: PooledEditor | null = null;
+    let disposed = false;
+    // Defer TipTap construction one frame: the window chrome and fields
+    // paint immediately on open, the editor follows on the next frame
+    // instead of blocking the click-to-paint path. A pre-warmed pooled
+    // editor (created at idle) is adopted instead of constructing one.
+    const frame = requestAnimationFrame(() => {
+      if (disposed) return;
+      const initial = app.value.composerSessions.find(
+        (item) => item.id === mountTargetId,
+      );
+      const initialHtml = initial?.draft.html ?? "<p></p>";
+      pooled = acquirePooledEditor();
+      if (pooled) {
+        instance = pooled.editor;
+        pooled.node.removeAttribute("style");
+        node.appendChild(pooled.node);
+        (instance as unknown as { __origamiTargetId?: string | null }).__origamiTargetId = mountTargetId;
+        if (instance.getHTML() !== initialHtml) instance.commands.setContent(initialHtml);
+        instance.setEditable(isFocusedWindow && !minimized);
+      } else {
+        instance = new Editor({
+          element: node,
+          editable: isFocusedWindow && !minimized,
+          extensions: [StarterKit.configure({ link: { openOnClick: false } }), Image.configure({ allowBase64: true })],
+          content: initialHtml,
+          editorProps: {
+            attributes: {
+              class: "prose",
+              role: "textbox",
+              "aria-label": "Message body",
+              "aria-multiline": "true",
+            },
+          },
+          onUpdate: ({ editor: current }) => {
+            const targetId = (current as unknown as { __origamiTargetId?: string }).__origamiTargetId;
+            const target = app.value.composerSessions.find(
+              (item) => item.id === targetId,
+            );
+            if (target) target.draft.html = current.getHTML();
+          },
+        });
+        (instance as unknown as { __origamiTargetId?: string | null }).__origamiTargetId = mountTargetId;
+      }
+      editor = instance;
+      const focusOnBlankArea = (event: MouseEvent) => {
+        if (event.target === event.currentTarget) instance!.chain().focus().run();
+      };
+      node.addEventListener("click", focusOnBlankArea);
+      (node as HTMLDivElement & { _focusOnBlankArea?: typeof focusOnBlankArea })._focusOnBlankArea = focusOnBlankArea;
     });
-    editor = instance;
-    const focusOnBlankArea = (event: MouseEvent) => {
-      if (event.target === event.currentTarget) instance.chain().focus().run();
-    };
-    node.addEventListener("click", focusOnBlankArea);
     return {
       destroy() {
-        node.removeEventListener("click", focusOnBlankArea);
-        instance.destroy();
+        disposed = true;
+        cancelAnimationFrame(frame);
+        const handler = (node as HTMLDivElement & { _focusOnBlankArea?: (e: MouseEvent) => void })._focusOnBlankArea;
+        if (handler) node.removeEventListener("click", handler);
+        if (pooled && instance) {
+          releasePooledEditor(pooled);
+        } else {
+          instance?.destroy();
+        }
         if (editor === instance) editor = null;
+        instance = null;
+        pooled = null;
       },
     };
   }
@@ -182,7 +337,7 @@
       if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
       const current = activeSession;
       const target = event.target as Node | null;
-      if (!current || !paneEl || !target || !paneEl.contains(target)) return;
+      if (!current || !isFocusedWindow || !paneEl || !target || !paneEl.contains(target)) return;
       event.preventDefault();
       void sendComposer(current.id);
     };
@@ -244,8 +399,10 @@
 
   // Native drag-drop: Tauri's GTK handler consumes the drop before HTML5
   // sees it, so attachments come from the webview event and a Rust read of
-  // the authorized path.
-  onMount(() => {
+  // the authorized path. Single owner: only the focused, non-minimized
+  // window listens, otherwise one drop would fan out to every draft.
+  $effect(() => {
+    if (!isFocusedWindow || minimized) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWebview()
@@ -326,9 +483,12 @@
 {#if session}
   <div
     class="compose-pane"
-    class:open={open && entered}
-    inert={!open ? true : undefined}
-    aria-hidden={open ? undefined : "true"}
+    class:window-mode={windowMode}
+    class:window-minimized={windowMode && minimized}
+    class:inactive={windowMode && !isFocusedWindow}
+    class:open={windowMode ? true : open && entered}
+    inert={!windowMode && !open ? true : undefined}
+    aria-hidden={!windowMode && !open ? "true" : undefined}
     id={`compose-pane-${session.id}`}
     bind:this={paneEl}
     role="region"
@@ -338,27 +498,85 @@
   >
     <div class="compose-sheet">
     <header>
+      {#if windowMode}
+        <span class="window-grip" aria-hidden="true"></span>
+      {/if}
       <div class="compose-title">
-        <span class="eyebrow">Compose</span>
-        <h2>{composeTitle(session)}</h2>
+        {#if !windowMode}
+          <span class="eyebrow">Compose</span>
+        {/if}
+        <h2>{windowMode
+          ? (session.draft.subject.trim()
+            || session.draft.to.split(/[,\s]+/).map((s) => s.trim()).find(Boolean)
+            || composeTitle(session))
+          : composeTitle(session)}</h2>
       </div>
       <div class="pane-actions">
+        {#if !(windowMode && minimized)}
         <button
           type="button"
           class="cc-toggle"
           aria-expanded={ccVisible || session.draft.cc.trim() !== "" || session.draft.bcc.trim() !== ""}
-          onclick={() => (ccVisible = !ccVisible)}
+          onclick={() => {
+            if (windowMode) activateComposer(session!.id);
+            ccVisible = !ccVisible;
+          }}
         >Cc/Bcc</button>
+        {/if}
+        {#if ontogglemaximize}
+          <button
+            type="button"
+            class="maximize"
+            onclick={ontogglemaximize}
+            aria-label={maximized ? "Restore composer" : "Maximize composer"}
+            title={maximized ? "Restore" : "Maximize"}
+          >
+            {#if maximized}
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M2.5 2.5 6.5 6.5M6.5 6.5V2.5M6.5 6.5H2.5" />
+                <path d="M13.5 13.5 9.5 9.5M9.5 9.5v4M9.5 9.5h4" />
+              </svg>
+            {:else}
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M6.5 6.5 2.5 2.5M2.5 2.5H6M2.5 2.5V6" />
+                <path d="M9.5 9.5 13.5 13.5M13.5 13.5H10M13.5 13.5V10" />
+              </svg>
+            {/if}
+          </button>
+        {/if}
         <button
           type="button"
           class="minimize"
-          onclick={minimizeComposer}
-          aria-label="Minimize composer"
-          title="Minimize"
-        ><ActionIcon name="minimize" /></button>
+          onclick={() => {
+            if (windowMode && minimized) {
+              if (onrestorewindow) onrestorewindow();
+              else activateComposer(session!.id);
+            } else if (onminimizewindow) {
+              onminimizewindow();
+            } else {
+              minimizeComposer(session!.id);
+            }
+          }}
+          aria-label={windowMode && minimized ? "Restore composer" : "Minimize composer"}
+          title={windowMode && minimized ? "Restore" : "Minimize"}
+        >{#if windowMode && minimized}<span aria-hidden="true">∧</span>{:else}<ActionIcon name="minimize" />{/if}</button>
+        {#if windowMode}
+          <button
+            type="button"
+            class="window-close"
+            onclick={() => {
+              activateComposer(session!.id);
+              requestDiscardComposer(session!.id);
+            }}
+            aria-label="Close composer"
+            title="Close"
+          ><span aria-hidden="true">×</span></button>
+        {/if}
       </div>
     </header>
 
+    <div class="pane-body-wrap" class:collapsed={windowMode && minimized}>
+    <div class="pane-body">
     <div class="fields">
       <div class="field-row from-row">
         <span class="field-label">From</span>
@@ -378,7 +596,7 @@
         value={session.draft.to}
         correspondents={app.value.correspondents}
         onChange={(value) => (session!.draft.to = value)}
-        focusOnMount={session.saveState === "idle"}
+        focusOnMount={session.saveState === "idle" && (!windowMode || isFocusedWindow)}
       />
       {#if ccVisible || session.draft.cc.trim() !== "" || session.draft.bcc.trim() !== ""}
         <RecipientInput
@@ -484,11 +702,16 @@
         class="plain-editor"
         aria-label="Plain text body"
         placeholder="Write your message…"
+        disabled={windowMode && !isFocusedWindow}
         bind:value={session.draft.html}
       ></textarea>
     {:else}
       {#key session.id}
-        <div class="editor" use:mountEditor></div>
+        {#if editorWarmed}
+          <div class="editor" use:mountEditor></div>
+        {:else}
+          <div class="editor" aria-hidden="true"></div>
+        {/if}
       {/key}
     {/if}
 
@@ -565,6 +788,8 @@
       </button>
     </footer>
     </div>
+    </div>
+    </div>
   </div>
 {/if}
 
@@ -590,16 +815,79 @@
     transition: opacity 120ms ease, transform 120ms ease;
   }
   .compose-pane.open { transition-duration: 140ms; }
+  /* Window mode: the dock window in App.svelte owns the surface outline;
+     the pane fills it without its own border/shadow. Minimized windows
+     render only the header bar (body unmounted above). */
+  .compose-pane.window-mode {
+    border: none;
+    border-radius: inherit;
+    box-shadow: none;
+    background: transparent;
+  }
+  .compose-pane.window-mode header {
+    padding: 8px 12px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .compose-pane.window-mode .compose-title h2 {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .compose-pane.window-minimized header { border-bottom: none; box-shadow: none; }
+  .pane-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  /* Minimized windows collapse via grid rows; the body stays mounted
+     (editor state intact) but inert + invisible after the collapse. */
+  .pane-body-wrap {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-rows: 1fr;
+  }
+  .pane-body-wrap > .pane-body { overflow: hidden; }
+  /* Instant collapse (no layout animation in WebKitGTK); App runs a
+     fade-settle WAAPI pulse on the window when minimized flips. */
+  .pane-body-wrap.collapsed { grid-template-rows: 0fr; }
+  .pane-body-wrap.collapsed > .pane-body { visibility: hidden; }
+  /* No content-visibility:hidden on the editor here: un-minimizing
+     would then pay a full subtree layout in the animation's first
+     frame (harness-measured ~100ms hitch at 150% scale). */
+  .window-grip {
+    flex: 0 0 auto;
+    width: 10px;
+    height: 18px;
+    background-image: radial-gradient(circle, var(--fg-subtle) 1.5px, transparent 1.6px);
+    background-size: 5px 6px;
+    background-position: center;
+    background-repeat: repeat;
+    opacity: 0.6;
+  }
+  .window-close {
+    display: grid;
+    place-items: center;
+    width: var(--control-md);
+    height: var(--control-md);
+    border-radius: var(--radius-sm);
+    color: var(--fg-muted);
+    font-size: var(--fs-16);
+    line-height: 1;
+  }
+  .window-close:hover { background: var(--bg-sunken); color: var(--fg); }
   /* inert (above) handles interaction and focus; pointer-events is the
      WebKitGTK fallback for older webviews without inert support. */
   .compose-pane:not(.open) { opacity: 0; transform: translateY(6px); pointer-events: none; }
   .compose-pane:focus { outline: none; }
+  /* The sheet fills the pane edge-to-edge so the toolbar and footer span
+     the full pane width and their edges coincide with the pane borders.
+     The editor card keeps its own inset margins inside this surface. */
   .compose-sheet {
     flex: 1;
     min-height: 0;
     width: 100%;
-    max-width: 1040px;
-    margin-inline: auto;
     display: flex;
     flex-direction: column;
   }
@@ -642,7 +930,8 @@
     color: var(--accent);
     background: color-mix(in oklab, var(--accent) 8%, var(--bg-raised));
   }
-  .minimize {
+  .minimize,
+  .maximize {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -651,7 +940,8 @@
     border-radius: 999px;
     color: var(--fg-muted);
   }
-  .minimize:hover { background: var(--bg-sunken); color: var(--fg); }
+  .minimize:hover,
+  .maximize:hover { background: var(--bg-sunken); color: var(--fg); }
   .fields {
     display: flex;
     flex-direction: column;
@@ -993,5 +1283,7 @@
       border-radius: 0;
       box-shadow: none;
     }
+    /* The sheet already fills the screen; maximizing is meaningless there. */
+    .maximize { display: none; }
   }
 </style>

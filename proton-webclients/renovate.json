@@ -1,0 +1,202 @@
+{
+    "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+    "extends": ["config:recommended", "group:allNonMajor", ":semanticCommitsDisabled"],
+    "postUpdateOptions": ["pnpmDedupe"],
+    "rangeStrategy": "bump",
+    "rebaseWhen": "conflicted",
+    "prConcurrentLimit": 2,
+    "minimumReleaseAge": "3 days",
+    "ignoreDeps": [
+        "@protontech/drive-sdk",
+        "@proton/proton-foundation-search",
+        "@proton-meet/proton-meet-core",
+        "roosterjs",
+        "emoji-mart",
+        "@emoji-mart/data",
+        "@protontech/crypto",
+        "@protontech/pass-rust-core",
+        "@mlc-ai/web-llm",
+        "pdfjs-dist",
+        "sass",
+        "node"
+    ],
+    "ignorePaths": [
+        "**/node_modules/**",
+        "vendor/**",
+        "applications/pass-extension/safari/**",
+        "applications/pass-desktop/native/**",
+        "applications/pass-desktop/macOS/**"
+    ],
+    "gitlabci": {
+        "managerFilePatterns": ["/\\.gitlab-ci\\.ya?ml$/", "/^ci/jobs/.+\\.ya?ml$/"]
+    },
+    "customManagers": [
+        {
+            "customType": "regex",
+            "description": "ci-base versions published by schedule:ci-base",
+            "managerFilePatterns": ["/^ci/images/ci-base-version\\.yml$/"],
+            "matchStrings": [
+                "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+CI_BASE_VERSION: (?<currentValue>\\S+)"
+            ]
+        }
+    ],
+    "packageRules": [
+        {
+            "description": "Our own image, in its own MR, opened even when other Renovate MRs have used up prConcurrentLimit. Harbor gives its tags no release timestamp, so minimumReleaseAge would hold every version back.",
+            "groupName": "ci-base",
+            "matchPackageNames": ["harbor.protontech.ch/web-clients/ci-base"],
+            "minimumReleaseAge": null,
+            "prConcurrentLimit": 0
+        },
+        {
+            "description": "Base of the web app images in ci/images/prod.Dockerfile. Harbor gives its tags no release timestamp, so minimumReleaseAge would hold every version back.",
+            "groupName": "apache base image",
+            "matchPackageNames": ["harbor.protontech.ch/devops/base-images/apache"],
+            "minimumReleaseAge": null
+        },
+        {
+            "groupName": "Playwright",
+            "matchPackageNames": ["/playwright/", "!@vitest/**"]
+        },
+        {
+            "description": "Playwright image mirrored in Harbor, kept in the Playwright group because its tag must match the npm playwright version. Harbor gives its tags no release timestamp, so minimumReleaseAge would hold every version back.",
+            "groupName": "Playwright",
+            "matchPackageNames": ["harbor.protontech.ch/mcr.microsoft.com/playwright"],
+            "minimumReleaseAge": null
+        },
+        {
+            "description": "Only the Tauri crates are updated in applications/authenticator/src-tauri, the other crates are bumped by hand.",
+            "matchManagers": ["cargo"],
+            "matchPackageNames": ["!tauri", "!tauri-build", "!tauri-plugin-*"],
+            "enabled": false
+        },
+        {
+            "description": "tauri build refuses an npm @tauri-apps package and its crate on different minors, so both sides are bumped in the same MR. Kept apart so a failing Tauri bump does not hold up the other dependencies.",
+            "groupName": "Tauri",
+            "matchPackageNames": ["@tauri-apps/*", "tauri", "tauri-build", "tauri-plugin-*"]
+        },
+        {
+            "groupName": "msw",
+            "matchPackageNames": ["/msw/"]
+        },
+        {
+            "groupName": "Typescript",
+            "matchPackageNames": ["typescript"]
+        },
+        {
+            "groupName": "lexical",
+            "matchPackageNames": ["@lexical/*", "lexical", "yjs", "y-protocols"]
+        },
+        {
+            "groupName": "Unleash",
+            "matchPackageNames": ["@unleash/proxy-client-react", "unleash-proxy-client"]
+        },
+        {
+            "groupName": "pdfme",
+            "matchPackageNames": ["@pdfme/*"]
+        },
+        {
+            "groupName": "redux",
+            "matchPackageNames": ["/redux/"]
+        },
+        {
+            "groupName": "babel",
+            "matchPackageNames": ["/babel/"]
+        },
+        {
+            "description": "exifreader >=4.52 ships ESM-only sources; check the drive test config handles them before it can land",
+            "groupName": "exifreader",
+            "matchPackageNames": ["exifreader"]
+        },
+        {
+            "description": "@tanstack/react-virtual 3.14.24 breaks DriveExplorer keyboard navigation tests (rows not rendered)",
+            "groupName": "tanstack virtual",
+            "matchPackageNames": ["@tanstack/react-virtual"]
+        },
+        {
+            "description": "Autofill/fathom bumps change form detection and need Pass team validation",
+            "groupName": "Pass autofill",
+            "matchPackageNames": ["@protontech/autofill", "@protontech/fathom"]
+        },
+        {
+            "description": "axios 1.21 bump coincided with ci-tools Slack connectivity integration test timing out",
+            "groupName": "axios",
+            "matchPackageNames": ["axios"]
+        },
+        {
+            "description": "mdast-util-to-markdown 2.2 changes emphasis serialization (***x*** -> **_x_**), breaking the lumo markdownEditorDoc test",
+            "groupName": "mdast-util-to-markdown",
+            "matchPackageNames": ["mdast-util-to-markdown"]
+        },
+        {
+            "description": "Owned by the Docs team, who update them themselves. Kept in their own MR so they don't block or get bundled with the non-major group.",
+            "groupName": "proton-docs",
+            "matchPackageNames": ["@proton-docs/**"]
+        },
+        {
+            "description": "Express 4 needs the 0.1.x line. 0.2.x is an unpatched 2014 release that only looks newer (GHSA-9wv6-86v2-598j)",
+            "matchPackageNames": ["path-to-regexp"],
+            "matchCurrentVersion": "<0.2.0",
+            "allowedVersions": "<0.2.0"
+        },
+        {
+            "description": "Electron and the packages built around it run privileged code in every desktop app (Pass, Inbox, Meet). Pass desktop is on `catalog:` and Inbox and Meet desktop on `catalog:legacy` until INWEB-1584. Kept in their own MR so its desktop review and smoke test don't hold up the non-major group. @electron-forge/* and @electron/fuses match here but stay disabled by the exclusion rule below.",
+            "groupName": "Electron",
+            "matchPackageNames": [
+                "electron",
+                "electron-builder",
+                "electron-log",
+                "electron-store",
+                "electron-winstaller",
+                "update-electron-app",
+                "@sentry/electron",
+                "@electron/**",
+                "@electron-forge/**",
+                "@electron-internal/**"
+            ]
+        },
+        {
+            "groupName": "pass-desktop and inbox-desktop exclusions",
+            "enabled": false,
+            "matchPackageNames": ["@electron-forge/*", "@electron/fuses", "@vercel/webpack-asset-relocator-loader"]
+        },
+        {
+            "groupName": "quark packages",
+            "enabled": false,
+            "matchPackageNames": ["@tpe/quark-client", "@tpe/quark-types", "@tpe/user-builder"]
+        },
+        {
+            "groupName": "ignore inbox-desktop snapcraft image",
+            "matchPackageNames": ["harbor.protontech.ch/ghcr.io/canonical/snapcraft"],
+            "enabled": false
+        },
+        {
+            "groupName": "ignore ariakit",
+            "matchPackageNames": ["@ariakit/*"],
+            "enabled": false
+        },
+        {
+            "description": "The Meet team updates these by hand.",
+            "groupName": "ignore livekit packages",
+            "matchPackageNames": [
+                "@livekit/components-core",
+                "@livekit/components-react",
+                "@livekit/krisp-noise-filter",
+                "@livekit/track-processors",
+                "livekit-client"
+            ],
+            "enabled": false
+        },
+        {
+            "description": "The drive-test-metrics include ref in ci/jobs/e2e/drive/e2e-drive.gitlab-ci.yml must match DRIVE_METRICS_VERSION in load-test.yml and performance.yml, which Renovate does not update. The Drive team bumps them together by hand.",
+            "groupName": "ignore drive-test-metrics",
+            "matchPackageNames": ["drive/qa/drive-test-metrics"],
+            "enabled": false
+        },
+        {
+            "description": "Changes under the Drive paths of the root FLANDERS.md need a Drive web team (@drive/web) approval. Kept in their own MR so they don't block the non-major group. Kept last so it wins over the other groups for these files.",
+            "groupName": "Drive",
+            "matchFileNames": ["applications/drive/**", "packages/drive/**", "tests/drive/**", "ci/jobs/e2e/drive/**"]
+        }
+    ]
+}

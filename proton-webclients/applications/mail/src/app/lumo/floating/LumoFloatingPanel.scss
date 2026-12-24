@@ -1,0 +1,209 @@
+@use 'sass:map';
+@use '~@proton/styles/scss/lib/config' as *;
+@use '~@proton/styles/scss/lib/rem' as *;
+@use '../pet/catLayout' as *;
+
+$drawer-button-clearance: rem(32);
+$prompt-height: rem(40);
+$card-offset: $cat-inset + $cat-size + $card-gap;
+$card-top-gap: rem(8);
+$prompt-bottom: $cat-inset + ($cat-size - $prompt-height) * 0.5;
+
+// Sets off at full pace and eases to a stop under the skid
+$run-easing: cubic-bezier(0.3, 0.3, 0.45, 1);
+
+.lumo-floating-panel {
+	--lumo-floating-panel-direction: 1;
+	--lumo-floating-panel-inset-end: #{$cat-inset};
+
+	position: fixed;
+
+	// Below the composers, so an open composer covers whatever it overlaps
+	z-index: map.get($z-indexes, 'floating-action-buttons');
+	pointer-events: none;
+
+	// The start edge is the physical right, so each offset runs leftwards
+	[dir='rtl'] & {
+		--lumo-floating-panel-direction: -1;
+	}
+
+	&--drawer-button-clearance {
+		--lumo-floating-panel-inset-end: #{$cat-inset + $drawer-button-clearance};
+	}
+}
+
+.lumo-floating-panel-chat {
+	position: absolute;
+	inset: 0;
+}
+
+// Placed by a transform from the overlay's start edge, so all four share one offset per side and glide together
+.lumo-floating-panel-dock,
+.lumo-floating-panel-card-slot,
+.lumo-floating-panel-prompt-slot,
+.lumo-floating-panel-resize-edge {
+	--lumo-floating-panel-clearance: 0px;
+
+	position: absolute;
+	inset-inline-start: 0;
+	transform: translateX(calc(var(--lumo-floating-panel-direction) * var(--lumo-floating-panel-offset)));
+	transition: none;
+
+	// The percentage resolves against each element's own width, where the transform uses it
+	.lumo-floating-panel--right & {
+		--lumo-floating-panel-offset: calc(
+			var(--lumo-floating-panel-width) - var(--lumo-floating-panel-inset-end) - var(--lumo-floating-panel-clearance) -
+				100%
+		);
+	}
+
+	.lumo-floating-panel--left & {
+		--lumo-floating-panel-offset: calc(#{$cat-inset} + var(--lumo-floating-panel-clearance));
+	}
+
+	.lumo-floating-panel--running & {
+		transition: transform var(--lumo-floating-panel-run-ms) $run-easing;
+	}
+}
+
+.lumo-floating-panel-card-slot,
+.lumo-floating-panel-prompt-slot {
+	pointer-events: auto;
+}
+
+.lumo-floating-panel-dock {
+	inset-block-end: $cat-inset;
+}
+
+// One grip down the shared inner edge of the card and the prompt, so the pair visibly resizes as one
+.lumo-floating-panel-resize-edge {
+	inset-block: $card-top-gap $prompt-bottom;
+	inline-size: var(--lumo-floating-panel-card-width);
+	pointer-events: none;
+
+	// Mail's resize handle stacks three indicators while dragging; keep only its 2px line
+	.resize-area-button {
+		pointer-events: auto;
+
+		&::before {
+			inset-block: var(--border-radius-xl);
+		}
+
+		&:hover {
+			border-inline: none;
+		}
+
+		> div {
+			display: none;
+		}
+	}
+}
+
+// Anchored by its bottom edge, centred on the cat, so a multi-line prompt grows upwards
+.lumo-floating-panel-prompt-slot {
+	--lumo-floating-panel-clearance: #{$cat-size + $card-gap};
+
+	inset-block-end: $prompt-bottom;
+	inline-size: calc(var(--lumo-floating-panel-card-width) - #{$cat-size + $card-gap});
+}
+
+.lumo-floating-panel-prompt-placeholder {
+	block-size: $prompt-height;
+}
+
+.lumo-floating-panel-card-slot {
+	inset-block-end: $card-offset;
+	block-size: calc(100% - #{$card-offset + $card-top-gap});
+
+	&::after {
+		content: '';
+		position: absolute;
+		inset: 0;
+		border: 1px solid var(--border-weak);
+		border-radius: var(--border-radius-xl);
+		pointer-events: none;
+	}
+}
+
+.lumo-floating-panel-card {
+	inline-size: var(--lumo-floating-panel-card-width);
+	block-size: 100%;
+	background-color: color-mix(in srgb, var(--background-strong) 20%, transparent);
+	backdrop-filter: blur(#{rem(4)});
+
+	.lumo-agent-reply {
+		border: 1px solid var(--border-weak);
+		background: var(--background-norm);
+	}
+
+	.lumo-agent-bubble.is-user {
+		border: 1px solid color-mix(in srgb, var(--interaction-norm) 15%, transparent);
+	}
+
+	.lumo-agent-tool-row {
+		padding-block: rem(6);
+		border: 1px solid var(--border-weak);
+		border-radius: var(--border-radius-lg);
+		background: var(--background-norm);
+	}
+
+	.button.lumo-welcome-card {
+		--button-default-background-color: var(--background-norm);
+		--button-default-border-color: var(--border-norm);
+		--button-hover-border-color: var(--border-norm);
+		--button-active-border-color: var(--border-norm);
+	}
+}
+
+// An iframe under the pointer (email body, composer) would swallow a drag's mousemove and mouseup
+.lumo-floating-panel-card-resizing iframe,
+.lumo-floating-panel-dragging iframe {
+	pointer-events: none;
+}
+
+// The panel scrolls its own transcript, so its container must be allowed to shrink below its content
+.lumo-floating-panel-card-body {
+	min-block-size: 0;
+	padding-block-start: rem(16);
+}
+
+// Two rows of four dots, one per 6px tile
+.lumo-floating-panel-drag-handle-dots {
+	--lumo-floating-panel-drag-handle-dot-color: var(--text-hint);
+
+	inline-size: rem(24);
+	block-size: rem(12);
+	background-image: radial-gradient(
+		circle,
+		var(--lumo-floating-panel-drag-handle-dot-color) rem(1.5),
+		transparent rem(2)
+	);
+	background-size: rem(6) rem(6);
+
+	.lumo-floating-panel-drag-handle:hover & {
+		--lumo-floating-panel-drag-handle-dot-color: var(--text-weak);
+	}
+}
+
+// Not the absolute utility: its z-index would lift the target over the card where a wide card crosses the midline
+.lumo-floating-panel-drop-target {
+	position: absolute;
+	inset-block: $card-top-gap $cat-inset;
+	border: 2px dashed var(--interaction-norm);
+
+	// Shown faintly from the start of the drag, so the user knows where to take the card
+	opacity: 0.4;
+
+	&--active {
+		opacity: 1;
+		background-color: color-mix(in srgb, var(--interaction-norm) 6%, transparent);
+	}
+
+	&--left {
+		inset-inline: $cat-inset calc(50% + #{$cat-inset});
+	}
+
+	&--right {
+		inset-inline: calc(50% + #{$cat-inset}) var(--lumo-floating-panel-inset-end);
+	}
+}

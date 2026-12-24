@@ -1,0 +1,77 @@
+/*
+ * Origami layer over the lifted Proton frontend (Phase 4 v1).
+ *
+ * Injected by the Electron shell on every page load. The adapter
+ * forces Proton's Snow light base theme; these rules hide Proton
+ * subscription upsells and tint links/focus with Origami's paper
+ * theme accents (ui/src/app.css: --accent #1d65c1, --focus-ring
+ * #164f9e). Full token mapping for all five Origami themes is a
+ * follow-up; keep overrides to variables that exist in Proton's
+ * built stylesheet so nothing depends on runtime-generated names.
+ */
+
+/* Subscription upsell entry points have no meaning in a local client. */
+[aria-label="Go to subscription plans"],
+[title="Go to subscription plans"],
+[data-testid="cta:upgrade-plan"] {
+    display: none !important;
+}
+
+/* IMAP/SMTP has no Proton-managed encryption, self-destruct expiration,
+ * PGP public-key attachment, or read-receipt enforcement. Hide the
+ * controls that would otherwise imply those guarantees. */
+[data-testid="composer:password-button"],
+[data-testid="composer:encryption-options-button"],
+[data-testid="composer:edit-outside-encryption"],
+[data-testid="composer:remove-outside-encryption"],
+[data-testid="composer:encryption-button"],
+[data-testid="composer:remove-encryption-button"],
+[data-testid="composer:expiration-button"],
+[data-testid="composer:remove-expiration-button"],
+[data-testid="composer:attach-public-key-button"],
+[data-testid="composer:read-receipt-button"] {
+    display: none !important;
+}
+
+:root {
+    --link-norm: #1d65c1;
+    --link-hover: #1554a6;
+    --link-active: #104485;
+    --focus-ring: #164f9e;
+}
+
+/* The Origami wordmark is SVG text with fill=currentColor and inherits
+ * the (muted) sidebar color; pin it to the theme's text color. */
+.logo text {
+    fill: var(--text-norm);
+}
+
+/* Proton forces a white tile behind sender logos. On dark themes that turns
+ * transparent favicons into glaring white squares; let the avatar's themed
+ * background show through instead. */
+.item-sender-image {
+    background-color: transparent !important;
+}
+
+/* Sidebars and drawer panels scroll vertically only. Without nowrap,
+ * Proton's .flex utility wraps columns into a second horizontal column. */
+.sidebar,
+.sidebar .overflow-overlay,
+.drawer-sidebar,
+.drawer-app-view .overflow-auto {
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    min-width: 0;
+}
+
+.drawer-app,
+.drawer-app-inner,
+.drawer-app-view,
+.drawer-app-view > div {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.drawer-app-view .overflow-auto {
+    flex-wrap: nowrap;
+}

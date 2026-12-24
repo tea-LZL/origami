@@ -2,22 +2,19 @@
 # Builds Origami from the enclosing repository checkout.
 
 pkgname=origami
-pkgver=0.11.1
+pkgver=0.12.0
 pkgrel=8
 pkgdesc="A fast, offline-first desktop email client"
 arch=('x86_64')
 url="https://github.com/tea-LZL/origami"
 license=('MIT' 'Apache-2.0')
 depends=(
-  'webkit2gtk-4.1'
-  'gtk3'
-  'libsoup3'
+  'electron'
   'libsecret'
-  'libayatana-appindicator'
   'dbus'
   'xdg-utils'
 )
-makedepends=('cargo' 'nodejs' 'npm' 'git' 'librsvg')
+makedepends=('cargo' 'nodejs' 'npm' 'pnpm' 'git' 'rsync')
 source=()
 sha256sums=()
 # Rust release profile already enables fat LTO; extra makepkg C LTO breaks
@@ -28,17 +25,44 @@ build() {
   local repo_root="${startdir}/../.."
 
   cd "$repo_root"
-  npm ci --prefix ui
-  npm run build --prefix ui
-  CARGO_TARGET_DIR="$repo_root/target" cargo build --locked --release -p origami-app --features custom-protocol
+  bash shell/build-frontend.sh
+  CARGO_TARGET_DIR="$repo_root/target" cargo build --locked --release -p origami-app --bin origami-sidecar
 }
 
 package() {
   local repo_root="${startdir}/../.."
 
   cd "$repo_root"
-  install -Dm755 target/release/origami \
-    "$pkgdir/usr/bin/origami"
+  install -d "$pkgdir/usr/lib/origami/app"
+  install -Dm644 shell/main.cjs \
+    "$pkgdir/usr/lib/origami/app/main.cjs"
+  install -Dm644 shell/preload.cjs \
+    "$pkgdir/usr/lib/origami/app/preload.cjs"
+  install -Dm644 shell/origami.css \
+    "$pkgdir/usr/lib/origami/app/origami.css"
+  install -Dm644 shell/package.json \
+    "$pkgdir/usr/lib/origami/app/package.json"
+  cp -a proton-dist "$pkgdir/usr/lib/origami/proton-dist"
+  find "$pkgdir/usr/lib/origami/proton-dist" -type f -name '*.map' -delete
+  install -Dm755 target/release/origami-sidecar \
+    "$pkgdir/usr/lib/origami/origami-sidecar"
+  install -Dm644 assets/origami-icon-light.png \
+    "$pkgdir/usr/lib/origami/assets/origami-icon-light.png"
+  install -Dm644 assets/origami-icon-dark.png \
+    "$pkgdir/usr/lib/origami/assets/origami-icon-dark.png"
+  install -Dm644 crates/origami-app/icons/icon.png \
+    "$pkgdir/usr/lib/origami/crates/origami-app/icons/icon.png"
+  install -Dm644 crates/origami-app/icons/icon-light.png \
+    "$pkgdir/usr/lib/origami/crates/origami-app/icons/icon-light.png"
+  install -Dm644 crates/origami-app/icons/icon-dark.png \
+    "$pkgdir/usr/lib/origami/crates/origami-app/icons/icon-dark.png"
+
+  install -d "$pkgdir/usr/bin"
+  cat > "$pkgdir/usr/bin/origami" <<'EOF'
+#!/bin/sh
+exec electron /usr/lib/origami/app "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/origami"
   install -Dm644 assets/origami.desktop \
     "$pkgdir/usr/share/applications/origami.desktop"
   install -Dm644 crates/origami-app/icons/32x32.png \
@@ -51,6 +75,10 @@ package() {
     "$pkgdir/usr/share/icons/hicolor/256x256/apps/origami.png"
   install -Dm644 crates/origami-app/icons/icon.png \
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami.png"
+  install -Dm644 assets/origami-icon-light.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami-light.png"
+  install -Dm644 assets/origami-icon-dark.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami-dark.png"
   install -Dm644 assets/origami-bird.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/origami.svg"
 }

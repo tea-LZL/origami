@@ -1,0 +1,211 @@
+import { c, msgid } from 'ttag';
+
+import { Button } from '@proton/atoms/Button/Button';
+import { usePopperAnchor } from '@proton/atoms/Popper/usePopperAnchor';
+import Dropdown from '@proton/components/components/dropdown/Dropdown';
+import DropdownButton from '@proton/components/components/dropdown/DropdownButton';
+import DropdownMenu from '@proton/components/components/dropdown/DropdownMenu';
+import DropdownMenuButton from '@proton/components/components/dropdown/DropdownMenuButton';
+import type { IconComponent } from '@proton/icons/component';
+import { IcArrowRightArrowLeft } from '@proton/icons/icons/IcArrowRightArrowLeft';
+import { IcEnvelopeOpen } from '@proton/icons/icons/IcEnvelopeOpen';
+import { IcInbox } from '@proton/icons/icons/IcInbox';
+import { IcListArrowDown } from '@proton/icons/icons/IcListArrowDown';
+import { IcListArrowUp } from '@proton/icons/icons/IcListArrowUp';
+import { IcSortAlphabetically } from '@proton/icons/icons/IcSortAlphabetically';
+import { CUSTOM_VIEWS_LABELS } from '@proton/shared/lib/mail/constants';
+import clsx from '@proton/utils/clsx';
+
+import { getUnreadNewslettersText } from '../../../../helpers/text';
+import { useMailDispatch, useMailSelector } from '../../../../store/hooks';
+import { SortSubscriptionsValue, SubscriptionTabs } from '../../../../store/newsletterSubscriptions/interface';
+import { sortSubscriptionList } from '../../../../store/newsletterSubscriptions/newsletterSubscriptionsActions';
+import {
+    selectSubscriptionsCount,
+    selectTabSortingState,
+    selectedTab,
+    selectedTabSubscriptionsCount,
+} from '../../../../store/newsletterSubscriptions/newsletterSubscriptionsSelector';
+import { newsletterSubscriptionsActions } from '../../../../store/newsletterSubscriptions/newsletterSubscriptionsSlice';
+import { useCategoriesView } from '../../../categoryView/useCategoriesView';
+import { getUnreadCount } from '../../../sidebar/locationAsideHelpers';
+import { useNewsletterSubscriptionTelemetry } from '../useNewsletterSubscriptionTelemetry';
+
+const SortingDropdownMenu = () => {
+    const { anchorRef, isOpen, toggle, close } = usePopperAnchor<HTMLButtonElement>();
+
+    const selectedSort = useMailSelector(selectTabSortingState);
+    const { sendNewslettersListSorting } = useNewsletterSubscriptionTelemetry();
+
+    const selectedTabSubCount = useMailSelector(selectedTabSubscriptionsCount);
+
+    const dispatch = useMailDispatch();
+
+    const handleSortChange = (value: SortSubscriptionsValue) => {
+        void dispatch(newsletterSubscriptionsActions.setSortingOrder(value));
+        void dispatch(sortSubscriptionList(value));
+        sendNewslettersListSorting(value);
+    };
+
+    const items: {
+        value: SortSubscriptionsValue;
+        text: string;
+        icon: IconComponent;
+    }[] = [
+        {
+            value: SortSubscriptionsValue.LastRead,
+            text: c('Action').t`Least read`,
+            icon: IcListArrowDown,
+        },
+        {
+            value: SortSubscriptionsValue.MostRead,
+            text: c('Action').t`Most read`,
+            icon: IcListArrowUp,
+        },
+        {
+            value: SortSubscriptionsValue.MostFrequent,
+            text: c('Action').t`Most frequent`,
+            icon: IcArrowRightArrowLeft,
+        },
+        {
+            value: SortSubscriptionsValue.Alphabetical,
+            text: c('Action').t`A to Z`,
+            icon: IcSortAlphabetically,
+        },
+        {
+            value: SortSubscriptionsValue.RecentlyRead,
+            text: c('Action').t`Recently read`,
+            icon: IcEnvelopeOpen,
+        },
+        {
+            value: SortSubscriptionsValue.RecentlyReceived,
+            text: c('Action').t`Recently received`,
+            icon: IcInbox,
+        },
+    ];
+
+    return (
+        <>
+            <DropdownButton
+                icon
+                ref={anchorRef}
+                isOpen={isOpen}
+                disabled={selectedTabSubCount === 0}
+                onClick={toggle}
+                shape="ghost"
+                className="shrink-0 self-end"
+                aria-disabled={selectedTabSubCount === 0}
+            >
+                <IcListArrowDown alt={c('Action').t`Change sorting`} />
+            </DropdownButton>
+            <Dropdown isOpen={isOpen} anchorRef={anchorRef} onClose={close}>
+                <p className="m-0 py-2 px-4 text-sm color-weak">Sort by</p>
+                <DropdownMenu>
+                    {items.map((option) => (
+                        <DropdownMenuButton
+                            key={option.value}
+                            isSelected={selectedSort === option.value}
+                            onClick={() => handleSortChange(option.value)}
+                            className="text-left flex items-center"
+                            data-testid={`dropdown-item-${option.value}`}
+                        >
+                            <option.icon className="mr-2" />
+                            {option.text}
+                        </DropdownMenuButton>
+                    ))}
+                </DropdownMenu>
+            </Dropdown>
+        </>
+    );
+};
+
+interface HeaderTabProps {
+    onClick: () => void;
+    copy: string;
+    count?: number;
+    tab: SubscriptionTabs;
+    dataTestId: string;
+}
+
+const HeaderTab = ({ onClick, copy, count, tab, dataTestId }: HeaderTabProps) => {
+    const amountNewsletters = getUnreadCount(CUSTOM_VIEWS_LABELS.NEWSLETTER_SUBSCRIPTIONS, count);
+    const unreadNewslettersText = getUnreadNewslettersText(count);
+
+    const activeTab = useMailSelector(selectedTab);
+
+    return (
+        <Button
+            onClick={onClick}
+            shape={tab === activeTab ? 'solid' : 'ghost'}
+            color={tab === activeTab ? 'weak' : undefined}
+            className="mr-1"
+            role="tab"
+            aria-selected={tab === activeTab}
+            data-testid={dataTestId}
+        >
+            {copy}
+            {tab === SubscriptionTabs.Active && count ? (
+                <span
+                    className={clsx(
+                        'px-1 py-0.5 ml-2 rounded-sm text-xs align-text-bottom',
+                        tab === activeTab ? 'bg-norm' : 'bg-strong'
+                    )}
+                    data-testid={`${dataTestId}-count`}
+                >
+                    <span aria-hidden="true">{amountNewsletters}</span>
+                    <span className="sr-only">{unreadNewslettersText}</span>
+                </span>
+            ) : null}
+        </Button>
+    );
+};
+
+interface NewsletterSubscriptionListHeaderProps {
+    tabClickCallback: () => void;
+}
+
+export const NewsletterSubscriptionListHeader = ({ tabClickCallback }: NewsletterSubscriptionListHeaderProps) => {
+    const counts = useMailSelector(selectSubscriptionsCount);
+    const dispatch = useMailDispatch();
+
+    const { canUseCategoryView } = useCategoriesView();
+
+    const handleTabClick = (tab: SubscriptionTabs) => {
+        dispatch(newsletterSubscriptionsActions.setSelectedTab(tab));
+        tabClickCallback();
+    };
+
+    const title = canUseCategoryView
+        ? c('Title').ngettext(msgid`Mailing list`, `Mailing lists`, counts.active)
+        : c('Title').t`Newsletters`;
+
+    return (
+        <div className="flex flex-row flex-nowrap justify-space-between py-4 px-6 sticky top-0 subscriptions-list-header">
+            <div className="flex gap-4 items-center">
+                <h2 className="text-bold text-xl hidden sm:block">{title}</h2>
+                <ul className="unstyled m-0 p-0 flex flex-row flex-wrap" role="tablist">
+                    {/* eslint-disable-next-line jsx-a11y/prefer-tag-over-role */}
+                    <li role="presentation">
+                        <HeaderTab
+                            onClick={() => handleTabClick(SubscriptionTabs.Active)}
+                            copy={c('Action').t`Active`}
+                            count={counts.active}
+                            dataTestId="newsletter-subscription-list-header--active"
+                            tab={SubscriptionTabs.Active}
+                        />
+                    </li>
+                    {/* eslint-disable-next-line jsx-a11y/prefer-tag-over-role */}
+                    <li role="presentation">
+                        <HeaderTab
+                            onClick={() => handleTabClick(SubscriptionTabs.Unsubscribe)}
+                            copy={c('Action').t`Unsubscribed`}
+                            dataTestId="newsletter-subscription-list-header--unsubscribed"
+                            tab={SubscriptionTabs.Unsubscribe}
+                        />
+                    </li>
+                </ul>
+            </div>
+            <SortingDropdownMenu />
+        </div>
+    );
+};

@@ -1,0 +1,1012 @@
+// Compatibility for existing Proton controls only. New Lumo styles use --lumo-* directly.
+// The app uses html:root; embedded consumers keep the adapter inside .lumo-ui.
+@mixin overrides($scope) {
+	$focus-fade: var(--lumo-duration-100);
+
+	// Specificity contract (see docs/styling.md#specificity): each control rule matches the Proton selector it
+	// replaces and wins by source order, so a utility class on the same element can still override it.
+	// The document-wide scope matches every element and adds nothing; :where() keeps it at zero.
+	// An embedded scope can load before Proton, so it keeps its own class weight.
+	$controls: ':is(#{$scope}, #{$scope} *)';
+
+	@if $scope == 'html:root' {
+		$controls: ':where(:root, :root *)';
+	}
+
+	// The few rules that must outrank a heavier Proton selector by exactly one class keep this wrapper.
+	$controls-raised: ':is(#{$scope}, #{$scope} *)';
+
+	@if $scope == 'html:root' {
+		$controls-raised: ':is(:root, :root *)';
+	}
+
+	#{$scope},
+	#{$scope}.ui-standard,
+	#{$scope} .ui-standard,
+	#{$scope} .ai-paper-trail {
+		--text-norm: var(--lumo-glyph);
+		--text-weak: var(--lumo-glyph-mid);
+		--text-hint: var(--lumo-glyph-low);
+		--text-disabled: var(--lumo-glyph-disabled);
+		--text-invert: var(--lumo-glyph-inverse);
+		--text-dark: var(--lumo-black);
+		--text-light: var(--lumo-white);
+		--background-norm: var(--lumo-panel);
+		--background-weak: var(--lumo-control-fill);
+		--background-strong: var(--lumo-control-fill-mid);
+		--background-elevated: var(--lumo-panel-elevated);
+		--background-lowered: var(--lumo-control-fill-low);
+		--background-invert: var(--lumo-panel-inverse);
+		--border-weak: var(--lumo-border);
+		--border-norm: var(--lumo-border);
+		--border-strong: var(--lumo-border-mid);
+		--backdrop-norm: var(--lumo-scrim);
+		--focus-outline: var(--lumo-control-border-focus);
+		--focus-ring: var(--lumo-control-border-focus);
+		--interaction-default: var(--lumo-control-fill-empty);
+		--interaction-default-hover: var(--lumo-control-fill);
+		--interaction-default-active: var(--lumo-control-fill-mid);
+		--interaction-weak: var(--lumo-control-fill-mid);
+		--interaction-weak-hover: var(--lumo-control-fill-strongest);
+		--interaction-weak-active: var(--lumo-control-fill-strongest);
+		--interaction-weak-contrast: var(--lumo-glyph);
+		--interaction-weak-minor-2: var(--lumo-control-fill-low);
+		--interaction-weak-minor-1: var(--lumo-control-fill);
+		--interaction-weak-major-1: var(--lumo-control-fill-strongest);
+		--interaction-weak-major-2: var(--lumo-control-fill-strongest);
+		--interaction-weak-major-3: var(--lumo-control-fill-strongest);
+
+		@each $family in (primary, interaction-norm) {
+			--#{$family}: var(--lumo-control-brand-fill);
+			--#{$family}-hover: var(--lumo-control-brand-fill-mid);
+			--#{$family}-active: var(--lumo-control-brand-fill-strong);
+			--#{$family}-major-1: var(--lumo-control-brand-fill-mid);
+			--#{$family}-major-2: var(--lumo-control-brand-fill-strong);
+			--#{$family}-major-3: var(--lumo-control-brand-fill-strong);
+			--#{$family}-minor-1: var(--lumo-control-fill-mid);
+			--#{$family}-minor-2: var(--lumo-control-fill);
+			--#{$family}-contrast: var(--lumo-control-brand-text);
+		}
+
+		// Lumo has no minor/major palette for warning, success, or info. Keep their
+		// identity, use neutral surfaces, and do not invent new tinted token values.
+		@each $signal in (danger, warning, success, info) {
+			--signal-#{$signal}: var(--lumo-signal-#{$signal});
+			--signal-#{$signal}-minor-1: var(--lumo-control-fill-mid);
+			--signal-#{$signal}-minor-2: var(--lumo-control-fill);
+			--signal-#{$signal}-major-1: var(--lumo-signal-#{$signal});
+			--signal-#{$signal}-major-2: var(--lumo-signal-#{$signal});
+			--signal-#{$signal}-major-3: var(--lumo-signal-#{$signal});
+			--signal-#{$signal}-contrast: var(--lumo-black);
+		}
+
+		--signal-danger-major-1: var(--lumo-signal-danger-hover);
+		--signal-danger-major-2: var(--lumo-signal-danger-pressed);
+		--signal-danger-contrast: var(--lumo-signal-danger-text);
+		--field-norm: var(--lumo-control-border-strong);
+		--field-hover: var(--lumo-control-border-strong);
+		--field-disabled: var(--lumo-border-mid);
+		--field-background-color: var(--lumo-panel-elevated);
+		--field-hover-background-color: var(--lumo-panel-elevated);
+		--field-focus-background-color: var(--lumo-panel-elevated);
+		--field-text-color: var(--lumo-glyph);
+		--field-hover-text-color: var(--lumo-glyph);
+		--field-focus-text-color: var(--lumo-glyph);
+		--field-placeholder-color: var(--lumo-glyph-low);
+		--field-disabled-background-color: var(--lumo-control-fill);
+		--field-disabled-text-color: var(--lumo-glyph-disabled);
+		--toggle-container-unchecked-loader-color: var(--lumo-glyph);
+		--transition-slot-duration: var(--lumo-duration-200);
+		--transition-duration: var(--lumo-duration-150);
+		--transition-easing: var(--lumo-easing-standard);
+		--select-background-color: var(--lumo-panel-elevated);
+		--link-norm: var(--lumo-glyph-brand-text);
+		--link-hover: var(--lumo-glyph-brand-mid);
+		--link-active: var(--lumo-glyph-brand-strong);
+		--tooltip-background-color: var(--lumo-panel-inverse);
+		--tooltip-text-color: var(--lumo-glyph-inverse);
+		--modal-background-color: var(--lumo-panel-elevated);
+		--modal-text-color: var(--lumo-glyph);
+		--shadow-norm: var(--lumo-elevation-1);
+		--shadow-raised: var(--lumo-elevation-3);
+		--shadow-lifted: var(--lumo-elevation-4);
+		--shadow-norm-opacity: var(--lumo-opacity-5);
+		--shadow-raised-opacity: var(--lumo-opacity-10);
+		--shadow-lifted-opacity: var(--lumo-opacity-16);
+		--font-weight-normal: 400;
+		--font-weight-semibold: 500;
+		--font-weight-bold: 600;
+
+		@each $name, $size in (sm: 4, md: 8, lg: 12, xl: 16, xxl: 28, full: full) {
+			--border-radius-#{$name}: var(--lumo-radius-#{$size});
+		}
+	}
+
+	// A scope's default text style must not beat an explicit Lumo typography utility.
+	:where(#{$scope}) {
+		color: var(--lumo-glyph);
+		font: var(--lumo-type-body-medium);
+		letter-spacing: var(--lumo-font-letter-spacing);
+	}
+
+	// Match both scoped descendants and a component carrying the scope itself.
+	// Keep component behavior and portal destinations; adapt documented control geometry.
+	#{$controls} {
+		&:is(.interactive-pseudo, .interactive-pseudo-inset, .interactive-pseudo-protrude):where(
+				.radius-4,
+				.radius-8,
+				.radius-12,
+				.radius-16,
+				.radius-28,
+				.radius-full
+			)::after {
+			border-radius: inherit;
+		}
+
+		// Buttons: use the documented hook families for all Proton shapes and colors.
+		&.button,
+		&.button-underline {
+			font: var(--lumo-type-label-large);
+			letter-spacing: var(--lumo-font-letter-spacing);
+			transition-duration: var(--lumo-duration-150);
+			transition-timing-function: var(--lumo-easing-standard);
+
+			&:active {
+				transition-duration: var(--lumo-duration-100);
+			}
+		}
+
+		&.button {
+			border-radius: var(--lumo-radius-8);
+		}
+
+		// Size variables only feed Proton's padding declaration, so their weight never blocks a p-* utility.
+		// They keep the scope class so app rules such as `.conversation-header .button-for-icon.button-medium`
+		// (which sets an uncompiled `em(7)`) and `.file-card .button-for-icon.button-small` stay overridden.
+		@at-root #{$controls-raised}.button {
+			&.button-medium {
+				--padding-block: var(--lumo-space-8);
+				--padding-inline: var(--lumo-space-16);
+			}
+
+			&.button-small {
+				--padding-block: var(--lumo-space-6);
+				--padding-inline: var(--lumo-space-12);
+			}
+
+			&.button-for-icon {
+				--padding-inline: var(--padding-block);
+			}
+		}
+
+		&:where(.button) {
+			&.button-pill {
+				border-radius: var(--lumo-radius-full);
+			}
+
+			&.button-small {
+				font: var(--lumo-type-label-medium);
+			}
+
+			&.button-tiny {
+				font: var(--lumo-type-label-small);
+			}
+		}
+
+		@each $variant in (norm, weak, danger, warning, success, info) {
+			&.button-ghost-#{$variant},
+			&.button-outline-#{$variant} {
+				--button-default-background-color: var(--lumo-control-fill-empty);
+				--button-hover-background-color: var(--lumo-control-fill);
+				--button-active-background-color: var(--lumo-control-fill-mid);
+			}
+
+			&.button-outline-#{$variant} {
+				--button-default-border-color: var(--lumo-border-mid);
+				--button-hover-border-color: var(--lumo-border-mid);
+				--button-active-border-color: var(--lumo-border-mid);
+			}
+
+			// Neutral ghost/outline buttons use glyph, not the brand palette.
+			@if $variant == norm or $variant == weak {
+				&.button-ghost-#{$variant},
+				&.button-outline-#{$variant} {
+					--button-default-text-color: var(--lumo-glyph);
+					--button-hover-text-color: var(--lumo-glyph);
+					--button-active-text-color: var(--lumo-glyph);
+				}
+			} @else {
+				&.button-ghost-#{$variant},
+				&.button-outline-#{$variant},
+				&.button-underline-#{$variant} {
+					--button-default-text-color: var(--lumo-signal-#{$variant});
+					--button-hover-text-color: var(--lumo-signal-#{$variant});
+					--button-active-text-color: var(--lumo-signal-#{$variant});
+				}
+
+				&.button-outline-#{$variant} {
+					--button-default-border-color: var(--lumo-signal-#{$variant});
+					--button-hover-border-color: var(--lumo-signal-#{$variant});
+					--button-active-border-color: var(--lumo-signal-#{$variant});
+				}
+			}
+		}
+
+		&.button-underline-norm {
+			--button-default-text-color: var(--lumo-glyph-brand-text);
+			--button-hover-text-color: var(--lumo-glyph-brand-mid);
+			--button-active-text-color: var(--lumo-glyph-brand-strong);
+		}
+
+		&.button:is([disabled], .is-disabled):not([aria-busy='true'], .no-disabled-styles),
+		&.button-underline:is([disabled], .is-disabled):not([aria-busy='true'], .no-disabled-styles) {
+			--button-default-background-color: var(--lumo-control-fill);
+
+			border-color: transparent;
+			background-color: var(--lumo-control-fill);
+			background-image: none;
+			color: var(--lumo-glyph-disabled);
+			opacity: 1;
+
+			@each $variant in (norm, weak, danger, warning, success, info) {
+				&.button-outline-#{$variant} {
+					border-color: var(--lumo-border-mid);
+				}
+			}
+		}
+
+		&.button[aria-busy='true'] {
+			background-color: var(--button-default-background-color, transparent);
+			border-color: var(--button-default-border-color, transparent);
+		}
+
+		// Keep ring geometry fixed and fade only its color. In forced colors, draw the outline only on focus.
+		&:is(.button, .button-underline, .link, .tabs-list-link, .checkbox-fakecheck),
+		&.toggle-container::after,
+		&.tabs--underline > .tabs-nav .tabs-list-link > span[data-title] {
+			outline: var(--border-width-2, 2px) solid transparent;
+			outline-offset: 2px;
+
+			@media (forced-colors: active) {
+				outline: none;
+			}
+		}
+
+		&:is(.button, .button-underline, .link, .tabs-list-link, .checkbox-fakecheck),
+		&.toggle-container::after {
+			transition-property: background-color, border-color, color, opacity, outline-color;
+			transition-duration:
+				var(--lumo-duration-150), var(--lumo-duration-150), var(--lumo-duration-150), var(--lumo-duration-150),
+				$focus-fade;
+			transition-timing-function: var(--lumo-easing-standard);
+		}
+
+		// Proton's `button:focus:not(:focus-visible)` reset sets the outline color to currentColor, which the
+		// color fade above then shows as a dark ring on pointer focus and blur. Keep the resting ring instead.
+		&:is(.button, .button-underline, .link, .tabs-list-link):focus:not(
+				:focus-visible,
+				:has(:focus-visible),
+				.display-focus-visible
+			) {
+			outline: var(--border-width-2, 2px) solid transparent;
+
+			@media (forced-colors: active) {
+				outline: none;
+			}
+		}
+
+		&:is(.button, .button-underline, .link, .tabs-list-link):is(
+				:focus-visible,
+				:has(:focus-visible),
+				.display-focus-visible
+			) {
+			outline: var(--border-width-2, 2px) solid var(--lumo-control-border-focus);
+			outline-offset: 2px;
+			box-shadow: none;
+		}
+
+		&:is(.button-underline, .tabs-list-link):is(:focus-visible, :has(:focus-visible), .display-focus-visible)::after {
+			border-color: transparent;
+			box-shadow: none;
+		}
+
+		&.button:is(:focus-visible, :has(:focus-visible), .display-focus-visible) {
+			border-color: var(--button-default-border-color, transparent);
+		}
+
+		// Field roles use Lumo typography and padding; multiline fields retain caller-selected rows.
+		&.input:where(:not(.unstyled)),
+		&.textarea:where(:not(.unstyled)),
+		&.field,
+		&.select {
+			font: var(--lumo-type-body-large);
+			letter-spacing: var(--lumo-font-letter-spacing);
+		}
+
+		&:where(.input:not(.unstyled)) .input-element {
+			padding-block: var(--lumo-space-12);
+			padding-inline: var(--lumo-space-12);
+		}
+
+		// Proton trims the side next to a prefix or suffix with `.input > .input-adornment + * > .input-element`.
+		&.input:where(:not(.unstyled)) > .input-adornment + * > .input-element {
+			padding-inline-start: var(--lumo-space-12);
+		}
+
+		&.input:where(:not(.unstyled)) > :has(+ .input-adornment) > .input-element {
+			padding-inline-end: var(--lumo-space-12);
+		}
+
+		// Proton's `.field-two--bigger .input-element` sets 11px; search keeps its compact padding below.
+		&.field-two--bigger :where(.input:not(.unstyled, .lumo-search-field)) .input-element:where(:not([type='search'])) {
+			padding-block: var(--lumo-space-12);
+		}
+
+		&.field:where(
+				input:not([type='date'], [type='time'], [type='search'], .field--tiny, .field--small, .field--large)
+			) {
+			block-size: auto;
+			padding-block: var(--lumo-space-12);
+			padding-inline: var(--lumo-space-12);
+		}
+
+		// Proton's `select.field` carries an element selector, so the native select keeps one too.
+		&.field:is(select),
+		&.select,
+		&.field:where([type='date'], [type='time']) {
+			min-block-size: var(--lumo-space-40);
+			padding-block: var(--lumo-space-8);
+			padding-inline: var(--lumo-space-12);
+		}
+
+		// Proton trims the end side with `.field[type='number']` and `.field.select`.
+		&.field[type='number']:where(:not(.field--tiny, .field--small, .field--large)),
+		&.field.select {
+			padding-inline-end: var(--lumo-space-12);
+		}
+
+		&.textarea:where(:not(.unstyled)),
+		&.field:where(textarea),
+		&:where(.input:not(.unstyled)) .input-element:where(textarea) {
+			padding: var(--lumo-space-12);
+		}
+
+		&.field-two-label-container {
+			margin-block-end: var(--lumo-space-8);
+			font: var(--lumo-type-title-small);
+		}
+
+		// Keep iOS from zooming the page when a field receives focus.
+		@media (width <= 680px) {
+			&:where(.input:not(.unstyled)) .input-element,
+			&.textarea:where(:not(.unstyled)),
+			&.field,
+			&.select {
+				font-size: max(16px, 1rem);
+			}
+		}
+
+		// Search is the compact field role; the wrapper contributes its two border pixels.
+		// It follows the zoom guard above so its compact type still wins at equal weight.
+		&:where(.input:not(.unstyled)) .input-element:where([type='search']),
+		&:where(.input.lumo-search-field:not(.unstyled)) .input-element {
+			font: var(--lumo-type-body-medium);
+			min-block-size: calc(var(--lumo-space-32) + var(--lumo-space-2));
+			padding-block: var(--lumo-space-6);
+		}
+
+		// Fade the field's inset focus stroke without changing its width.
+		&.input:where(:not(.unstyled)),
+		&.textarea:where(:not(.unstyled)),
+		&.field,
+		&.field-icon-container,
+		&.select {
+			border-radius: var(--lumo-radius-8);
+			box-shadow: inset 0 0 0 var(--border-width-1, 1px) transparent;
+			transition-property: background-color, border-color, box-shadow, color;
+			transition-duration: var(--lumo-duration-150), $focus-fade, $focus-fade, var(--lumo-duration-150);
+			transition-timing-function: var(--lumo-easing-standard);
+		}
+
+		&.input:where(:not(.unstyled)):is(.focus, :focus-within):not(.disabled),
+		&.textarea:where(:not(.unstyled)):is(:focus, .focus):not(:disabled, .disabled),
+		&.field:is(:focus, :focus-within, .focus),
+		&.field[aria-expanded='true']:not([aria-controls]),
+		&.field-icon-container:focus-within,
+		&.multi-select-container:focus-within {
+			// An inset stroke adds the second pixel without changing field layout.
+			border-color: var(--focus-outline);
+			box-shadow: inset 0 0 0 var(--border-width-1, 1px) var(--focus-outline);
+		}
+
+		&.input.error,
+		&.textarea.error:not(.unstyled),
+		&.field[aria-invalid='true'] {
+			--focus-outline: var(--lumo-signal-danger);
+		}
+
+		&.input.error:not(.disabled),
+		&.textarea.error:not(.unstyled, .disabled, :disabled),
+		&.field[aria-invalid='true']:not(:disabled) {
+			box-shadow: inset 0 0 0 var(--border-width-1, 1px) var(--lumo-signal-danger);
+		}
+
+		// TextAreaTwo passes the native attribute without Proton's .disabled class.
+		&.textarea:where(:not(.unstyled)):disabled {
+			border-color: var(--lumo-border-mid);
+			background-color: var(--lumo-control-fill);
+			color: var(--lumo-glyph-disabled);
+			box-shadow: none;
+
+			&::placeholder {
+				color: inherit;
+			}
+		}
+
+		// Radio shares Proton's checkbox surface class; keep its circular shape separate.
+		&.checkbox-fakecheck:where(:not(.radio-fakeradio)) {
+			min-inline-size: var(--lumo-icon-size-16);
+			inline-size: var(--lumo-icon-size-16);
+			block-size: var(--lumo-icon-size-16);
+			border-radius: var(--lumo-radius-4);
+			border-width: var(--border-width-1-5, 1.5px);
+
+			> .checkbox-fakecheck-img {
+				inline-size: var(--lumo-icon-size-12);
+				block-size: var(--lumo-icon-size-12);
+			}
+		}
+
+		// Proton gives the mixed glyph a disabled utility even when the control is enabled.
+		&.checkbox-input:indeterminate + .checkbox-fakecheck > .checkbox-fakecheck-img {
+			color: inherit;
+		}
+
+		&.checkbox-input:focus-visible + .checkbox-fakecheck,
+		&.checkbox-input:checked:focus-visible + .checkbox-fakecheck,
+		&.radio:focus-visible + .radio-fakeradio {
+			outline: var(--border-width-2, 2px) solid var(--lumo-control-border-focus);
+			outline-offset: 2px;
+			box-shadow: none;
+		}
+
+		&.checkbox-input:focus-visible:not(:checked, [aria-invalid='true']) + .checkbox-fakecheck,
+		&.radio:focus-visible:not(:checked, [aria-invalid='true']) + .radio-fakeradio {
+			border-color: var(--lumo-control-border-strong);
+		}
+
+		&.checkbox-input[disabled] + .checkbox-fakecheck,
+		&.checkbox-input:checked[disabled] + .checkbox-fakecheck,
+		&.checkbox-input:checked:indeterminate[disabled] + .checkbox-fakecheck {
+			border-color: var(--lumo-border-mid);
+			background-color: var(--lumo-control-fill);
+			color: var(--lumo-glyph-disabled);
+		}
+
+		&.checkbox-input:checked[disabled]:not(:indeterminate) + .checkbox-fakecheck {
+			border-color: transparent;
+		}
+
+		&.radio-fakeradio {
+			min-inline-size: var(--lumo-icon-size-16);
+			inline-size: var(--lumo-icon-size-16);
+			block-size: var(--lumo-icon-size-16);
+			border-radius: var(--lumo-radius-full);
+			border-width: var(--border-width-1-5, 1.5px);
+			border-color: var(--lumo-control-border-strong);
+			background-color: var(--lumo-panel-elevated);
+
+			&::before {
+				inline-size: var(--lumo-space-6);
+				block-size: var(--lumo-space-6);
+			}
+		}
+
+		&.radio:checked + .radio-fakeradio,
+		&.radio:checked:focus-visible:hover + .radio-fakeradio,
+		&.radio:checked[disabled] + .radio-fakeradio {
+			border-color: var(--lumo-control-brand-fill);
+			background-color: var(--lumo-control-brand-fill);
+
+			&::before {
+				background-color: var(--lumo-control-brand-text);
+			}
+		}
+
+		// Disabled radios retain their off/on palette; Proton's label supplies 50% opacity.
+		&.radio[disabled]:not(:checked) + .radio-fakeradio {
+			border-color: var(--lumo-control-border-strong);
+			background-color: var(--lumo-panel-elevated);
+		}
+
+		// A toggle without a text label is a block label holding an inline-flex track, so the track sits on
+		// the text baseline and the label grows by the descender. Lay it out as flex to keep it centred.
+		&.toggle-label:where(:not(.flex)) {
+			display: flex;
+		}
+
+		// Proton styles the switch with `.toggle-container.toggle-container` and state selectors up to four
+		// classes deep, so the switch keeps the scope class it had.
+		@at-root #{$controls-raised}.toggle-container {
+			// Proton's hover/loading selectors also use these variables for the thumb.
+			--field-hover: var(--lumo-control-fill-contrast);
+			--interaction-norm-hover: var(--lumo-control-fill-contrast);
+			--lumo-toggle-track-color: var(--lumo-control-fill-strongest);
+
+			inline-size: var(--lumo-space-32);
+			min-block-size: var(--lumo-space-20);
+			max-block-size: var(--lumo-space-20);
+			border-radius: var(--lumo-radius-full);
+			background-color: var(--lumo-toggle-track-color);
+
+			&::after {
+				inline-size: 100%;
+				border: var(--border-width-1, 1px) solid var(--lumo-toggle-track-color);
+				border-radius: var(--lumo-radius-full);
+			}
+
+			&::before {
+				inset-block: var(--lumo-space-2);
+				inset-inline-start: var(--lumo-space-2);
+				inline-size: var(--lumo-icon-size-16);
+				block-size: var(--lumo-icon-size-16);
+				background-color: var(--lumo-control-fill-contrast);
+				transform: none;
+			}
+
+			&.toggle-container--checked {
+				--lumo-toggle-track-color: var(--lumo-control-brand-fill);
+
+				&::before {
+					transform: translateX(var(--lumo-space-12));
+				}
+
+				&:dir(rtl)::before {
+					transform: translateX(calc(-1 * var(--lumo-space-12)));
+				}
+			}
+
+			&.toggle-container--disabled:not(.toggle-container--loading) {
+				opacity: 0.5;
+			}
+
+			// Keep the thumb white during hover, disabled, and pending states.
+			&:is(:hover, .toggle-container--disabled, .toggle-container--loading)::before {
+				background-color: var(--lumo-control-fill-contrast);
+			}
+
+			& > .toggle-container-text {
+				inline-size: var(--lumo-space-20);
+			}
+
+			& .toggle-container-img {
+				// Lumo's switch uses a plain thumb, without Proton's state icons.
+				display: none;
+			}
+
+			& .circle-loader {
+				font-size: var(--lumo-icon-size-12);
+			}
+		}
+
+		&.toggle-container {
+			transition-property: background-color;
+			transition-duration: var(--lumo-duration-150);
+			transition-timing-function: var(--lumo-easing-standard);
+		}
+
+		&.toggle-container:not(.toggle-container--disabled):has(:focus-visible)::after {
+			border-color: var(--lumo-toggle-track-color);
+			outline: var(--border-width-2, 2px) solid var(--lumo-control-border-focus);
+			outline-offset: 2px;
+			box-shadow: none;
+		}
+
+		// Surfaces use inherited bridge variables so fullscreen/mobile adaptations
+		// remain intact instead of being overwritten by a fixed radius or background.
+		&.modal-two {
+			--border-radius-lg: var(--lumo-radius-16);
+			--shadow-lifted: var(--lumo-elevation-4);
+		}
+
+		// Use the dialog gutter without replacing fullscreen/mobile layout or caller widths.
+		@media (width > 450px) {
+			&.modal-two-dialog {
+				--margin: var(--lumo-space-24);
+			}
+		}
+
+		&.modal-two-header-title > h1 {
+			font: var(--lumo-type-title-large);
+			letter-spacing: var(--lumo-font-letter-spacing);
+		}
+
+		&.modal-two-content {
+			font: var(--lumo-type-body-medium);
+		}
+
+		&.dropdown {
+			--border-radius-md: var(--lumo-radius-12);
+			--shadow-lifted: var(--lumo-elevation-3);
+			--selection-background-color: var(--lumo-control-fill);
+			--selection-text-color: var(--lumo-glyph);
+			--background-norm: var(--lumo-panel-elevated);
+		}
+
+		// Keep padding inside the scroll frame used by Floating UI to constrain its size. Menu spec: items sit
+		// 6px from every edge. Proton's scroll-hint masks (::before, ::after) already add rem(3) top and bottom.
+		&.dropdown-content {
+			padding-block: calc(var(--lumo-space-6) - 0.1875rem);
+			padding-inline: var(--lumo-space-6);
+
+			// Keep scroll hints aligned with their masking pseudo-elements inside the padding.
+			background-origin: content-box;
+		}
+
+		// Between the items of a menu. Not in the app switcher, whose items are the cells of a grid with its own gap.
+		&.dropdown-item:where(.dropdown-item + :not(.apps-dropdown-item)) {
+			margin-block-start: var(--lumo-space-2);
+		}
+
+		&.dropdown-item-button,
+		&.dropdown-item-link {
+			font: var(--lumo-type-body-medium);
+			gap: var(--lumo-space-10);
+			text-align: start;
+			border-radius: var(--lumo-radius-8);
+		}
+
+		// DropdownMenuButton and DropdownMenuLink always add `px-4 py-2`, so item padding stays one class
+		// above those utilities; a caller changes it with a two-class rule of its own.
+		@at-root #{$controls-raised}:is(.dropdown-item-button, .dropdown-item-link) {
+			padding-block: var(--lumo-space-10);
+			padding-inline: var(--lumo-space-12);
+		}
+
+		&:is(.dropdown-item-button, .dropdown-item-link) {
+			// Paint the item, not Proton's foreground pseudo-element, so its label stays visible.
+			&:focus-visible,
+			&:focus-visible:hover {
+				background-color: var(--lumo-control-fill);
+
+				&::after {
+					border-color: transparent;
+					background-color: transparent;
+					box-shadow: none;
+				}
+			}
+
+			&:disabled:not([aria-busy='true']) {
+				color: var(--lumo-glyph-disabled);
+				opacity: 1;
+			}
+		}
+
+		// Info's primary icon is foreground content, not a filled primary control.
+		&.info-button {
+			--primary: var(--lumo-glyph-brand-text);
+		}
+
+		&.tooltip {
+			font: var(--lumo-type-label-small);
+			box-shadow: var(--lumo-elevation-3);
+			padding-block: var(--lumo-space-8);
+			padding-inline: var(--lumo-space-10);
+		}
+
+		&.notification {
+			font: var(--lumo-type-body-medium);
+			padding-block: var(--lumo-space-8);
+			padding-inline: var(--lumo-space-16) var(--lumo-space-8);
+			box-shadow: var(--lumo-elevation-3);
+
+			// Allow action rings to remain visible while fading out after blur.
+			overflow: visible;
+		}
+
+		&.notification .button {
+			--button-default-text-color: var(--lumo-glyph-inverse);
+			--button-hover-text-color: var(--lumo-glyph-inverse);
+			--button-active-text-color: var(--lumo-glyph-inverse);
+		}
+
+		// No inverse-control fill role exists yet; translucent inverse glyph keeps toast actions legible.
+		&:where(.notification) .button:where([class*='button-ghost-'], [class*='button-underline-']) {
+			--button-hover-background-color: color-mix(
+				in srgb,
+				var(--lumo-glyph-inverse) calc(var(--lumo-opacity-8) * 100%),
+				transparent
+			);
+			--button-active-background-color: color-mix(
+				in srgb,
+				var(--lumo-glyph-inverse) calc(var(--lumo-opacity-16) * 100%),
+				transparent
+			);
+		}
+
+		&.banner {
+			border-radius: var(--lumo-radius-12);
+			font: var(--lumo-type-body-medium);
+
+			// Signal accent stays on the icon; body text needs the normal glyph role.
+			--banner-text-color: var(--lumo-glyph);
+			--banner-text-color-fallback: var(--lumo-glyph);
+		}
+
+		&.banner--no-border:where(.banner) {
+			border: none;
+		}
+
+		&.banner:is(.banner--norm, .banner--info) {
+			--banner-background-color: var(--lumo-notice);
+		}
+
+		&.kbd {
+			font-family: var(--lumo-font-mono);
+		}
+
+		&.button-promotion {
+			--upgrade-color-stop-1: var(--lumo-control-brand-fill);
+			--upgrade-color-stop-2: var(--lumo-control-brand-fill-mid);
+		}
+
+		&.slider {
+			block-size: var(--lumo-space-20);
+
+			&:has(input:disabled) {
+				opacity: 0.5;
+				pointer-events: none;
+			}
+		}
+
+		// Proton resizes the rail with `.slider-small .slider-rail` and `.slider-marks .slider-rail`.
+		&.slider .slider-rail {
+			inset-block-start: 50%;
+			block-size: var(--lumo-space-4);
+			transform: translateY(-50%);
+		}
+
+		&.slider-track {
+			// Slider sets its color variable inline; override the painted track instead.
+			background: var(--lumo-control-brand-fill);
+		}
+
+		&.slider .slider-thumb {
+			inset-block-start: 50%;
+			inline-size: var(--lumo-space-20);
+			block-size: var(--lumo-space-20);
+			padding: 0;
+			border: var(--border-width-2, 2px) solid var(--lumo-control-brand-fill);
+			border-radius: var(--lumo-radius-full);
+			background: var(--lumo-panel-elevated);
+			box-shadow: var(--lumo-elevation-1);
+			transform: translate(-50%, -50%);
+
+			&:dir(rtl) {
+				transform: translate(50%, -50%);
+			}
+
+			> svg {
+				// Lumo's slider uses a circular thumb without the resize-arrow icon.
+				display: none;
+			}
+		}
+
+		&:where(.tabs > .tabs-nav) .tabs-link,
+		&.tabs-list-link {
+			font: var(--lumo-type-label-large);
+		}
+
+		// Proton dims disabled tabs with `.tabs > .tabs-nav .tabs-link[disabled]`. Tab padding, gaps and colors
+		// below match Proton's three-class `.tabs--underline > .tabs-nav .tabs-list-link` family.
+		&.tabs > .tabs-nav .tabs-link[disabled],
+		&.tabs-list-link[disabled] {
+			color: var(--lumo-glyph-disabled);
+			opacity: 1;
+		}
+
+		// Underline tabs keep equal label weights and height across selected states.
+		&:where(.tabs--underline > .tabs-nav) .tabs-list {
+			gap: var(--lumo-space-24);
+		}
+
+		&.tabs--underline > .tabs-nav .tabs-list-link {
+			min-block-size: calc(var(--lumo-space-40) + var(--lumo-space-4));
+			padding-inline: 0;
+			padding-block: var(--lumo-space-10);
+			color: var(--lumo-glyph-mid);
+
+			&,
+			&:is(:focus-visible, :has(:focus-visible), .display-focus-visible) {
+				outline: none;
+			}
+
+			> span[data-title] {
+				border-radius: var(--lumo-radius-4);
+				transition: outline-color $focus-fade var(--lumo-easing-standard);
+			}
+
+			&:is(:focus-visible, :has(:focus-visible), .display-focus-visible) > span[data-title] {
+				outline: var(--border-width-2, 2px) solid var(--lumo-control-border-focus);
+				outline-offset: 2px;
+			}
+
+			&[aria-selected='true'] {
+				color: var(--lumo-glyph);
+				border-block-end-color: var(--lumo-glyph-brand-text);
+			}
+		}
+
+		&.tabs--underline > .tabs-nav .tabs-indicator {
+			border-block-end-color: var(--lumo-glyph-brand-text);
+		}
+
+		&.tabs--modern > .tabs-nav .tabs-list {
+			padding: var(--lumo-space-4);
+			gap: var(--lumo-space-6);
+			border-radius: var(--lumo-radius-12);
+			background-color: var(--lumo-control-tab-track);
+		}
+
+		&:where(.tabs--modern > .tabs-nav) .tabs-list-link {
+			font: var(--lumo-type-label-large);
+		}
+
+		&.tabs--modern > .tabs-nav .tabs-list-link {
+			gap: var(--lumo-space-8);
+			padding-block: var(--lumo-space-6);
+			padding-inline: var(--lumo-space-12);
+			border-radius: var(--lumo-radius-8);
+			color: var(--lumo-glyph-mid);
+
+			&[aria-selected='true'],
+			&:hover:where(:not([disabled])) {
+				color: var(--lumo-glyph);
+			}
+
+			// Proton reserves a semibold label width; Lumo uses the same weight in every state.
+			> span::after {
+				font-weight: inherit;
+			}
+		}
+
+		&.tabs--modern > .tabs-nav .tabs-list-item:not(.tabs-list-item--selected):hover::after {
+			background-color: var(--lumo-control-tab-hover);
+		}
+
+		&.tabs--modern > .tabs-nav .tabs-list-item.tabs-list-item--selected:hover::after {
+			content: none;
+		}
+
+		&.tabs--modern > .tabs-nav .tabs-indicator {
+			--lumo-tab-start: var(--tabs_translate, 0px);
+
+			inset-block: var(--lumo-space-4);
+			border-radius: var(--lumo-radius-8);
+			inset-inline: var(--lumo-tab-start) calc(100% - var(--lumo-tab-start) - var(--tabs_width, 0px));
+			inline-size: auto;
+			transform: none;
+			box-shadow: var(--lumo-elevation-1);
+
+			&:dir(rtl) {
+				--lumo-tab-start: calc(-1 * var(--tabs_translate, 0px));
+			}
+		}
+
+		&.tabs--modern.with-transition > .tabs-nav .tabs-indicator {
+			transition: none;
+
+			@media (prefers-reduced-motion: no-preference) {
+				// Animate both edges on the same layout timeline, including when the pill shrinks.
+				transition-property: inset-inline-start, inset-inline-end;
+				transition-duration: var(--lumo-duration-150);
+				transition-timing-function: var(--lumo-easing-enter);
+			}
+		}
+
+		&.skeleton-loader {
+			background-color: var(--lumo-glyph-brand);
+		}
+
+		&.dropdown-item-button,
+		&.dropdown-item-link,
+		&.checkbox-fakecheck-img,
+		&.radio-fakeradio::before,
+		&.toggle-container::before {
+			transition-duration: var(--lumo-duration-150);
+			transition-timing-function: var(--lumo-easing-standard);
+		}
+
+		&.tooltip,
+		&.dropdown,
+		&.spotlight {
+			animation-duration: var(--lumo-duration-150);
+			animation-timing-function: var(--lumo-easing-enter);
+		}
+
+		&.modal-two,
+		&.modal-two-dialog,
+		&.notification {
+			animation-duration: var(--lumo-duration-200);
+			animation-timing-function: var(--lumo-easing-enter);
+		}
+
+		&.account-sessions-switcher {
+			margin-inline: var(--lumo-space-12);
+
+			& > :first-child {
+				margin-inline: var(--lumo-space-4) 0;
+			}
+
+			a.interactive-pseudo-inset {
+				border-radius: var(--lumo-radius-8);
+				padding-inline: var(--lumo-space-8);
+
+				&::after {
+					border-width: var(--border-width-2);
+					box-shadow: none;
+				}
+			}
+
+			& > a.interactive-pseudo-inset:last-child {
+				padding-inline-start: var(--lumo-space-16);
+
+				svg {
+					stroke: currentcolor;
+					stroke-width: 0.2px;
+					inline-size: var(--lumo-icon-size-12);
+					block-size: var(--lumo-icon-size-12);
+				}
+			}
+		}
+
+		& a.add-account-button-dropdown {
+			border-radius: var(--lumo-radius-8);
+			padding: var(--lumo-space-12);
+		}
+
+		// Preserve animation names/end events used to close portals and tooltips.
+		// A tiny duration completes them without visible motion; removing the animation
+		// entirely would leave transition-driven components mounted indefinitely.
+		@media (prefers-reduced-motion: reduce) {
+			&:is(
+				.button,
+				.button-underline,
+				.link,
+				.input,
+				.textarea,
+				.field,
+				.field-icon-container,
+				.select,
+				.toggle-container,
+				.tabs-list-link,
+				.panel-section--content
+			) {
+				transition-duration: 0s;
+			}
+
+			&:is(.tooltip, .dropdown, .spotlight, .modal-two, .modal-two-dialog, .notification) {
+				animation-duration: 0.01ms;
+				animation-delay: 0s;
+			}
+
+			&.checkbox-fakecheck,
+			&.checkbox-fakecheck-img,
+			&.radio-fakeradio::before,
+			&.toggle-container::before,
+			&.toggle-container::after,
+			&.tabs--underline > .tabs-nav .tabs-list-link > span[data-title] {
+				transition-duration: 0s;
+			}
+
+			&.progress-ring-arc {
+				animation: none;
+			}
+
+			&.skeleton-loader {
+				animation: none;
+				opacity: var(--lumo-opacity-16);
+			}
+		}
+	}
+}

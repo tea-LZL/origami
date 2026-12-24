@@ -1,0 +1,104 @@
+import type { NodeMeta, DocumentType } from '@proton/docs-shared/BasicTypes'
+import type { DocumentNodeMeta } from '@proton/docs-shared/CryptoTypes'
+import { Result } from '@proton/docs-shared/Result'
+
+import type { SeedInitialCommit } from './SeedInitialCommit'
+import type { GetDocumentMeta } from './GetDocumentMeta'
+import { getErrorString } from '../Util/GetErrorString'
+import { getPlatformFriendlyDateForFileName } from '@proton/docs-shared/getPlatformFriendlyDateForFileName'
+import { isProtonDocsSpreadsheet } from '@proton/shared/lib/helpers/mimetype'
+import { getMyFilesNodeMeta } from '../DriveSDK/getMyFilesNodeMeta'
+import { findAvailableNodeName } from '../DriveSDK/findAvailableNodeName'
+import { getDecryptedNode } from '../DriveSDK/getDecryptedNode'
+import { isSharedDirectly } from '../DriveSDK/isSharedDirectly'
+import type { CreateDocumentNode } from '../Crypto/useCreateDocumentNode'
+
+export class DuplicateDocument {
+  constructor(
+    private getDocumentMeta: GetDocumentMeta,
+    private seedInitialCommit: SeedInitialCommit,
+    private createDocumentNode: CreateDocumentNode,
+  ) {}
+
+  /**
+   * Execute for a private document. The copy goes next to the original only when the user can edit it and it isn't
+   * shared with them directly, as the homepage's `DocContextMenu.tsx` `canOrganize`; otherwise to My files: a viewer
+   * can't write to the folder, and a document shared directly is copied to My files even when its folder is writable.
+   */
+  async executePrivate(
+    nodeMeta: NodeMeta,
+    state: Uint8Array<ArrayBuffer>,
+    canEdit: boolean,
+  ): Promise<Result<DocumentNodeMeta>> {
+    try {
+      const node = await getDecryptedNode(nodeMeta)
+      const parentMeta: NodeMeta =
+        canEdit && node.parentNodeId && !(await isSharedDirectly(nodeMeta))
+          ? {
+              volumeId: node.volumeId,
+              linkId: node.parentNodeId,
+            }
+          : await getMyFilesNodeMeta()
+
+      const date = getPlatformFriendlyDateForFileName()
+      const newName = `${node.name} (copy ${date})`
+
+      return await this.genericDuplicate(
+        newName,
+        parentMeta,
+        state,
+        isProtonDocsSpreadsheet(node.mimeType) ? 'sheet' : 'doc',
+      )
+    } catch (error) {
+      return Result.fail(getErrorString(error) ?? 'Failed to duplicate document')
+    }
+  }
+
+  /** Execute for a public document */
+  async executePublic(
+    originalName: string,
+    state: Uint8Array<ArrayBuffer>,
+    documentType: DocumentType = 'doc',
+  ): Promise<Result<DocumentNodeMeta>> {
+    try {
+      const parentMeta: NodeMeta = await getMyFilesNodeMeta()
+      return await this.genericDuplicate(originalName, parentMeta, state, documentType)
+    } catch (error) {
+      return Result.fail(getErrorString(error) ?? 'Failed to duplicate document')
+    }
+  }
+
+  private async genericDuplicate(
+    newName: string,
+    parentMeta: NodeMeta,
+    state: Uint8Array<ArrayBuffer>,
+    documentType: DocumentType = 'doc',
+  ): Promise<Result<DocumentNodeMeta>> {
+    try {
+      const name = await findAvailableNodeName(parentMeta, newName)
+      const shellResult = await this.createDocumentNode(parentMeta, name, documentType)
+
+      const documentMetaResult = await this.getDocumentMeta.execute({
+        volumeId: shellResult.volumeId,
+        linkId: shellResult.linkId,
+      })
+      if (documentMetaResult.isFailed()) {
+        return Result.fail(documentMetaResult.getErrorObject().message)
+      }
+
+      const newNodeMeta = {
+        volumeId: shellResult.volumeId,
+        linkId: shellResult.linkId,
+      }
+
+      const commitResult = await this.seedInitialCommit.execute(newNodeMeta, state, shellResult.keys)
+      if (commitResult.isFailed()) {
+        return Result.fail(commitResult.getError())
+      }
+
+      return Result.ok(shellResult)
+    } catch (error) {
+      return Result.fail(getErrorString(error) ?? 'Failed to duplicate document')
+    }
+  }
+}

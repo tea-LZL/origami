@@ -17,7 +17,6 @@
   import { flattenFolderTree, folderRoleHue, sidebarTree, type FolderRow } from "./folderNav";
   import { tagColor } from "./tags";
   import { trapFocus } from "./trapFocus";
-  import { tick } from "svelte";
 
   interface Props {
     onadd?: () => void;
@@ -36,12 +35,9 @@
   let folderBusy = $state(false);
   let expandedByAccount = $state<Record<string, string[]>>(loadExpandedFolders());
   // Paths expanded at least once this session. Their children stay mounted
-  // (clipped by `grid-template-rows: 0fr`) so collapsing animates and child
-  // state and focus survive the toggle.
+  // (clipped by `grid-template-rows: 0fr`) so child state and focus survive
+  // the toggle.
   let mountedExpanded = $state<Record<string, string[]>>({});
-  // First expansions wait a frame so the freshly mounted children paint in
-  // their collapsed state before the row track animates open.
-  const pendingExpands = new Set<string>();
 
   type FolderRowNode = { row: FolderRow; open: boolean; children: FolderRowNode[] };
 
@@ -92,38 +88,20 @@
     mountedExpanded = { ...mountedExpanded, [accountDbId]: [...mounted] };
   }
 
-  function nextFrame(): Promise<void> {
-    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  }
-
-  async function togglePath(accountDbId: string, path: string) {
-    const key = `${accountDbId}\u0000${path}`;
+  function togglePath(accountDbId: string, path: string) {
     const current = new Set(expandedByAccount[accountDbId] ?? []);
     if (current.has(path)) {
-      pendingExpands.delete(key);
       current.delete(path);
       expandedByAccount = { ...expandedByAccount, [accountDbId]: [...current] };
       // Remember the path so its children stay mounted while it collapses.
       rememberMounted(accountDbId, path);
       return;
     }
-    if (pendingExpands.has(key)) {
-      // A second click during the wait cancels the queued first expansion.
-      pendingExpands.delete(key);
-      return;
-    }
-    if (!(mountedExpanded[accountDbId] ?? []).includes(path)) {
-      // Mount the children collapsed, let them paint, then open the track so
-      // the very first expansion transitions from 0fr too.
-      rememberMounted(accountDbId, path);
-      pendingExpands.add(key);
-      await tick();
-      await nextFrame();
-      if (!pendingExpands.delete(key)) return;
-    }
-    const latest = new Set(expandedByAccount[accountDbId] ?? []);
-    latest.add(path);
-    expandedByAccount = { ...expandedByAccount, [accountDbId]: [...latest] };
+    // Mount and open in the same update: with no row-track animation there is
+    // nothing to wait for, and a quick second click cannot cancel it.
+    rememberMounted(accountDbId, path);
+    current.add(path);
+    expandedByAccount = { ...expandedByAccount, [accountDbId]: [...current] };
   }
 
   function toggleExpanded(accountDbId: string, path: string, event: MouseEvent) {
@@ -674,12 +652,11 @@
     transition: none;
   }
   .folder.virtual { color: var(--fg-muted); }
-  /* Children stay mounted and the row track animates 0fr <-> 1fr; app.css is
-     the single reduced-motion switch and clamps the duration to 0.01 ms. */
+  /* Children stay mounted and the row track flips 0fr <-> 1fr with no
+     transition: expanding a folder is instant by design. */
   .folder-children {
     display: grid;
     grid-template-rows: 0fr;
-    transition: grid-template-rows 140ms ease;
   }
   .folder-children.open { grid-template-rows: 1fr; }
   .folder-children-inner { min-height: 0; overflow: hidden; }
@@ -705,7 +682,6 @@
     border-right: 1.5px solid currentColor;
     border-bottom: 1.5px solid currentColor;
     transform: rotate(-45deg);
-    transition: transform var(--transition-fast);
   }
   .twist.open::before { transform: rotate(45deg); }
   .folder:hover { background: color-mix(in oklab, var(--bg-sunken) 88%, var(--accent)); }

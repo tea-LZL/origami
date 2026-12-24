@@ -1,0 +1,62 @@
+import { useMemo } from 'react';
+
+import { getUnixTime } from 'date-fns';
+
+import { useGetAllMessages, useGetMessage } from '@proton/mail-message/hooks/message/useGetMessage';
+
+import { isElementConversation } from '../helpers/elements';
+import type { Element } from '../models/element';
+
+export const useExpiringElement = (element: Element, labelID: string) => {
+    const getAllMessages = useGetAllMessages();
+    const getMessage = useGetMessage();
+
+    /**
+     *  We need to check if we find an expiration time set in the state.
+     *  We could have sent a message recently, and ExpirationTime could not be set already.
+     *  If we want to display the expiration icon in the list, we need to check the draft flag in the state
+     */
+    const expirationTime = useMemo(() => {
+        if (element) {
+            if (isElementConversation(element)) {
+                const label = element.Labels?.find((label) => label.ID === labelID);
+                if (label?.ContextExpirationTime) {
+                    return label.ContextExpirationTime;
+                }
+                // If the element is a conversation we check all messages to find a message having draft flags and being in the conversation
+                const allMessages = getAllMessages();
+                const expiringMessageFromConversation = allMessages.find(
+                    (message) => message?.data?.ConversationID === element.ID && !!message?.draftFlags?.expiresIn
+                );
+
+                const draftExpirationTime = expiringMessageFromConversation?.draftFlags?.expiresIn
+                    ? getUnixTime(expiringMessageFromConversation.draftFlags?.expiresIn)
+                    : 0;
+                const expirationTime =
+                    expiringMessageFromConversation?.data?.ExpirationTime || draftExpirationTime || 0;
+
+                return expirationTime;
+            } else {
+                if (element.ExpirationTime) {
+                    return element.ExpirationTime;
+                }
+                // If the element is a message we check if we have an expiration time in draftFlags
+                const message = getMessage(element.ID);
+
+                const draftExpirationTime = message?.draftFlags?.expiresIn
+                    ? getUnixTime(message.draftFlags?.expiresIn)
+                    : 0;
+                const expirationTime = message?.data?.ExpirationTime || draftExpirationTime || 0;
+
+                return expirationTime;
+            }
+        }
+        return undefined;
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- autofix-eslint-7ED95B
+    }, [labelID, element]);
+
+    return {
+        expirationTime,
+        hasExpiration: !!expirationTime && expirationTime > 0,
+    };
+};

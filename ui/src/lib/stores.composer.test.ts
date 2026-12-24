@@ -32,6 +32,7 @@ import {
   restoreComposerSessions,
   scheduleComposerSave,
   sendComposer,
+  setComposerExpanded,
   syncComposerNow,
   undoSend,
 } from "./stores.svelte";
@@ -132,6 +133,8 @@ describe("composer sessions", () => {
 
     expect(app.value.composerSessions.map((session) => session.id)).toEqual(["b"]);
     expect(app.value.composerSessions[0].draft.subject).toBe("real");
+    expect(app.value.composerSessions[0].minimized).toBe(true);
+    expect(app.value.composerSessions[0].expanded).toBe(false);
     expect(app.value.activeComposerId).toBeNull();
     expect(app.value.composerSessions[0].saveState).toBe("saved");
     expect(deleteDraft).toHaveBeenCalledWith("a");
@@ -170,6 +173,8 @@ describe("composer sessions", () => {
 
     expect(app.value.composerSessions).toHaveLength(1);
     expect(app.value.composerSessions[0].draft.subject).toBe("legacy");
+    expect(app.value.composerSessions[0].minimized).toBe(true);
+    expect(app.value.composerSessions[0].expanded).toBe(false);
     expect(localStorage.getItem("origami-composer-draft")).toBeNull();
   });
 
@@ -181,7 +186,121 @@ describe("composer sessions", () => {
 
     expect(app.value.composerSessions).toHaveLength(2);
     expect(app.value.composerSessions.map((session) => session.draft.subject)).toEqual(["one", "two"]);
+    expect(app.value.composerSessions[1].minimized).toBe(false);
+    expect(app.value.composerSessions[1].expanded).toBe(false);
     expect(app.value.activeComposerId).toBe(app.value.composerSessions[1].id);
+  });
+
+  it("new_composer_is_open_and_focused_while_other_sessions_keep_state", () => {
+    seedAccount();
+    openComposer({ subject: "first" });
+    setComposerExpanded(app.value.composerSessions[0].id, true);
+    minimizeComposer();
+    openComposer({ subject: "second" });
+
+    const [first, second] = app.value.composerSessions;
+    expect(first.minimized).toBe(true);
+    expect(second.minimized).toBe(false);
+    expect(second.expanded).toBe(false);
+    expect(app.value.activeComposerId).toBe(second.id);
+  });
+
+  it("minimizing_one_session_leaves_other_sessions_open_and_activatable", () => {
+    seedAccount();
+    openComposer({ subject: "a" });
+    openComposer({ subject: "b" });
+    const [first, second] = app.value.composerSessions;
+
+    activateComposer(first.id);
+    minimizeComposer();
+
+    expect(first.minimized).toBe(true);
+    expect(second.minimized).toBe(false);
+    // Focus moves to the remaining open session, last in list.
+    expect(app.value.activeComposerId).toBe(second.id);
+
+    activateComposer(first.id);
+
+    expect(first.minimized).toBe(false);
+    expect(second.minimized).toBe(false);
+    expect(app.value.activeComposerId).toBe(first.id);
+  });
+
+  it("minimizing_active_focuses_last_open_session_then_none", () => {
+    seedAccount();
+    openComposer({ subject: "a" });
+    openComposer({ subject: "b" });
+    openComposer({ subject: "c" });
+    const [first, second, third] = app.value.composerSessions;
+
+    activateComposer(second.id);
+    minimizeComposer();
+
+    expect(second.minimized).toBe(true);
+    expect(app.value.activeComposerId).toBe(third.id);
+
+    minimizeComposer();
+
+    expect(third.minimized).toBe(true);
+    expect(app.value.activeComposerId).toBe(first.id);
+
+    minimizeComposer();
+
+    expect(first.minimized).toBe(true);
+    expect(app.value.activeComposerId).toBeNull();
+  });
+
+  it("minimizing_active_skips_held_send_sessions", () => {
+    seedAccount();
+    app.value.sendDelay = 5;
+    openComposer({ to: "a@example.org", subject: "a" });
+    openComposer({ subject: "b" });
+    const [held, open] = app.value.composerSessions;
+    void sendComposer(held.id);
+    // Hold state is applied synchronously before the send delay timer fires.
+    expect(app.value.heldSends[held.id]).toBeTypeOf("number");
+    activateComposer(open.id);
+
+    minimizeComposer();
+
+    expect(open.minimized).toBe(true);
+    expect(app.value.activeComposerId).toBeNull();
+
+    undoSend(held.id);
+  });
+
+  it("expanded_state_is_per_session", () => {
+    seedAccount();
+    openComposer({ subject: "a" });
+    openComposer({ subject: "b" });
+    const [first, second] = app.value.composerSessions;
+
+    setComposerExpanded(first.id, true);
+
+    expect(first.expanded).toBe(true);
+    expect(second.expanded).toBe(false);
+
+    setComposerExpanded(second.id, true);
+    expect(first.expanded).toBe(true);
+    expect(second.expanded).toBe(true);
+
+    setComposerExpanded(first.id, false);
+    expect(first.expanded).toBe(false);
+    expect(second.expanded).toBe(true);
+  });
+
+  it("activating_a_restored_draft_unminimizes_it", async () => {
+    seedAccount();
+    listDrafts.mockResolvedValue([{ id: "x", draft: saved({ subject: "resume" }) }]);
+    await restoreComposerSessions();
+    const session = app.value.composerSessions[0];
+    expect(session.minimized).toBe(true);
+    expect(app.value.activeComposerId).toBeNull();
+
+    activateComposer(session.id);
+
+    expect(session.minimized).toBe(false);
+    expect(app.value.activeComposerId).toBe(session.id);
   });
 
   it("pending_saves_are_per_session", async () => {
@@ -204,6 +323,21 @@ describe("composer sessions", () => {
       second,
       expect.objectContaining({ draft: expect.objectContaining({ subject: "two" }) }),
     );
+  });
+
+  it("window_state_is_not_persisted_to_drafts", async () => {
+    seedAccount();
+    openComposer({ subject: "persist" });
+    const session = app.value.composerSessions[0];
+    session.minimized = true;
+    session.expanded = true;
+
+    await flushComposerSave(session.id);
+
+    const payload = saveDraft.mock.calls[0]?.[1];
+    expect(payload).toBeDefined();
+    expect(payload).not.toHaveProperty("minimized");
+    expect(payload).not.toHaveProperty("expanded");
   });
 
   it("blank_body_counts_as_blank", async () => {
@@ -243,6 +377,47 @@ describe("composer sessions", () => {
 
     expect(app.value.discardConfirmId).toBeNull();
     expect(app.value.composerSessions).toEqual([]);
+    // Never persisted (nothing typed): no draft row exists to delete.
+    expect(deleteDraft).not.toHaveBeenCalled();
+  });
+
+  it("caps visible compose windows at 3 with a notice", () => {
+    seedAccount();
+    openComposer({ subject: "one" });
+    openComposer({ subject: "two" });
+    openComposer({ subject: "three" });
+
+    openComposer({ subject: "four" });
+
+    expect(app.value.composerSessions).toHaveLength(3);
+    expect(app.value.lastNotice).toContain("at most 3 compose windows");
+  });
+
+  it("signature_only_body_is_pristine_and_not_persisted_until_typed", async () => {
+    seedAccount();
+    openComposer({ html: "<p></p><p>-- </p><p>Me</p>" });
+    const id = app.value.composerSessions[0].id;
+
+    scheduleComposerSave(id);
+    await flushComposerSave(id);
+    expect(saveDraft).not.toHaveBeenCalled();
+
+    app.value.composerSessions[0].draft.subject = "typed now";
+    await flushComposerSave(id);
+    expect(saveDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("persisted_then_cleared_draft_still_deletes_its_row", async () => {
+    seedAccount();
+    openComposer({ subject: "typed" });
+    const id = app.value.composerSessions[0].id;
+    await flushComposerSave(id);
+    expect(saveDraft).toHaveBeenCalledTimes(1);
+
+    app.value.composerSessions[0].draft.subject = "";
+    requestDiscardComposer(id);
+
+    expect(app.value.discardConfirmId).toBeNull();
     expect(deleteDraft).toHaveBeenCalledWith(id);
   });
 
@@ -535,6 +710,8 @@ describe("composer sessions", () => {
     expect(app.value.composerSessions).toHaveLength(1);
     expect(app.value.composerSessions[0].id).toBe("remote-7");
     expect(app.value.composerSessions[0].draft.subject).toBe("Resume me");
+    expect(app.value.composerSessions[0].minimized).toBe(false);
+    expect(app.value.composerSessions[0].expanded).toBe(false);
     expect(app.value.activeComposerId).toBe("remote-7");
 
     await adoptServerDraft(envelope);

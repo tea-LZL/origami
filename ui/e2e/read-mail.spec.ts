@@ -8,17 +8,22 @@ async function openMiddleRowAndGoBack(page: Page) {
   const list = page.getByRole("listbox", { name: "Messages" });
   const virtual = page.locator(".virtual");
   await expect(list).toBeVisible();
-  // Scroll deterministically, then wait for the virtual window to follow so
-  // the click lands on a row that is already in view.
+  // Native rendering keeps every loaded row in the DOM.
+  await expect(page.getByRole("option")).toHaveCount(60);
   await virtual.evaluate((node) => (node.scrollTop = 800));
-  await expect
-    .poll(() => page.locator(".row").first().getAttribute("data-item-id"))
-    .not.toBe("envelope-1");
+  await expect.poll(() => virtual.evaluate((node) => node.scrollTop)).toBe(800);
   const scrollBefore = await virtual.evaluate((node) => node.scrollTop);
 
   // Click a row in the middle of the viewport: Playwright never has to
   // scroll the list to reach it, so the recorded position is the user's.
   const box = (await virtual.boundingBox())!;
+  const clickedId = await virtual.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return target?.closest<HTMLElement>(".row")?.dataset.itemId ?? null;
+  });
+  expect(clickedId).toBeTruthy();
+  expect(clickedId).not.toBe("envelope-1");
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
 
   // The reader replaces the list: one page, not two panes.
@@ -26,6 +31,7 @@ async function openMiddleRowAndGoBack(page: Page) {
   const heading = page.getByRole("heading", { name: /Message \d+/ });
   await expect(heading).toBeVisible();
   const openedId = `envelope-${(await heading.textContent())!.replace("Message ", "")}`;
+  expect(openedId).toBe(clickedId);
   const back = page.getByRole("button", { name: "Back to messages" });
   await expect(back).toBeVisible();
   await back.click();
@@ -57,7 +63,7 @@ test("opens a message from the list and renders the cached body", async ({ page 
   await expect(page.locator("[aria-label='Message body'] pre")).toHaveText(
     "Hello from the reading pane.",
   );
-  expect(await lastCall(page, "get_cached_message")).toBeDefined();
+  expect(await lastCall(page, "get_message_any")).toBeDefined();
   await expect
     .poll(async () => (await lastCall(page, "store_flags"))?.args.flags)
     .toContain("Seen");
@@ -126,9 +132,87 @@ test("short HTML messages end the sheet after their content", async ({ page }) =
   expect(frameBox.height).toBeGreaterThanOrEqual(180);
   expect(frameBox.height).toBeLessThan(300);
 
-  const bodyBox = (await page.locator("[aria-label='Message body']").boundingBox())!;
+  const bodyBox = (await page.locator(".message [aria-label='Message body']").boundingBox())!;
   const messageBox = (await page.locator(".message").boundingBox())!;
   expect(bodyBox.height).toBeLessThan(messageBox.height - 80);
+});
+
+test("hovered row stops at the scrollbar gutter", async ({ page }) => {
+  const rows = Array.from({ length: 60 }, (_, i) => envelope(i + 1, `Gutter row ${i + 1}`));
+  await installTauri(page, { envelopes: rows });
+  await page.goto("/");
+
+  const virtual = page.locator(".virtual");
+  await expect(virtual).toBeVisible();
+  await expect.poll(() => virtual.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(
+    true,
+  );
+  const fixtureRow = page.getByRole("option", { name: /Gutter row 8/ });
+  await fixtureRow.hover();
+
+  const geometry = await virtual.evaluate((node) => {
+    const hovered = node.querySelector<HTMLElement>(".row:hover");
+    const scrollerBox = node.getBoundingClientRect();
+    const rowBox = hovered?.getBoundingClientRect();
+    return {
+      scrollbarGutter: getComputedStyle(node).scrollbarGutter,
+      paddingRight: parseFloat(getComputedStyle(node).paddingRight),
+      gutter: node.offsetWidth - node.clientWidth,
+      scrollerRight: scrollerBox.right,
+      rowRight: rowBox?.right ?? Number.POSITIVE_INFINITY,
+    };
+  });
+
+  expect(geometry.scrollbarGutter).toBe("stable");
+  expect(geometry.paddingRight).toBeGreaterThanOrEqual(10);
+  expect(geometry.gutter).toBeGreaterThan(0);
+  expect(geometry.rowRight).toBeLessThanOrEqual(
+    geometry.scrollerRight - geometry.gutter - 8,
+  );
+});
+
+test("search restores the top, keeps result scroll across keystrokes, and restores folder scroll on clear", async ({ page }) => {
+  const rows = Array.from({ length: 60 }, (_, i) => envelope(i + 1, `Folder row ${i + 1}`));
+  const hits = Array.from({ length: 60 }, (_, i) => envelope(i + 101, `Search row ${i + 1}`));
+  await installTauri(page, { envelopes: rows, searchResults: hits });
+  await page.goto("/");
+
+  const virtual = page.locator(".virtual");
+  const scrollTop = () => virtual.evaluate((node) => node.scrollTop);
+  const settleScroll = () =>
+    page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+  await expect(virtual).toBeVisible();
+  await expect.poll(() => virtual.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(
+    true,
+  );
+  await virtual.evaluate((node) => (node.scrollTop = 800));
+  await expect.poll(scrollTop).toBe(800);
+  await settleScroll();
+
+  // Entering search starts the result list at the top.
+  const search = page.getByRole("searchbox", { name: "Search all mail" });
+  await search.fill("row");
+  await expect.poll(async () => (await lastCall(page, "search_page"))?.args.query).toBe("row");
+  await expect(page.getByRole("option", { name: /Search row 1$/ })).toBeVisible();
+  await expect.poll(scrollTop).toBe(0);
+
+  // Scrolling the results sticks across further keystrokes in the same search.
+  await virtual.evaluate((node) => (node.scrollTop = 600));
+  await expect.poll(scrollTop).toBe(600);
+  await settleScroll();
+  await search.focus();
+  await search.press("End");
+  await page.keyboard.type(" 2");
+  await expect.poll(async () => (await lastCall(page, "search_page"))?.args.query).toBe("row 2");
+  await expect.poll(scrollTop).toBe(600);
+
+  // Clearing search brings back the folder rows at the saved folder offset.
+  await search.fill("");
+  await expect(page.getByRole("option", { name: /Folder row 1$/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /Search row 1$/ })).toHaveCount(0);
+  await expect.poll(scrollTop).toBe(800);
 });
 
 test("narrow reader: back restores the list scroll and the selected row", async ({ page }) => {
@@ -261,7 +345,7 @@ test("row star is keyboard reachable and toggles the flag", async ({ page }) => 
   await expect(star.locator(".sr-only")).toHaveText("Not starred");
   await expect(page.getByRole("listbox", { name: "Messages" })).toHaveAttribute(
     "aria-keyshortcuts",
-    "J K Enter Space T S Shift+F10",
+    "J K ArrowDown ArrowUp Enter Space T S Shift+F10 Home End PageUp PageDown",
   );
 
   // Hover and keyboard focus reveal the star without overflowing the row.
@@ -345,4 +429,177 @@ test("verification code banner is keyboard reachable and copies exactly the show
     () => (window as unknown as { __COPIED_CODES__?: string[] }).__COPIED_CODES__ ?? [],
   );
   expect(copied).toEqual([code]);
+});
+
+test("switching messages reuses one iframe document and swaps the body", async ({ page }) => {
+  const first = envelope(1, "First HTML");
+  const second = envelope(2, "Second HTML", ["Seen"]);
+  await installTauri(page, {
+    envelopes: [first, second],
+    messages: {
+      "inbox:1": {
+        ...message(first, "First fallback"),
+        html: '<div style="height: 1600px">First HTML body</div>',
+      },
+      "inbox:2": {
+        ...message(second, "Second fallback"),
+        html: "<p>Second HTML body</p>",
+      },
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("option", { name: /First HTML/ }).click();
+
+  const frame = page.locator("iframe.email-frame");
+  const frameBody = page.frameLocator("iframe.email-frame");
+  await expect(frame).toBeVisible();
+  await expect(frameBody.getByText("First HTML body")).toBeVisible();
+
+  const frameElement = await frame.elementHandle();
+  const frameDocument = await frame.evaluateHandle(
+    (node) => (node as HTMLIFrameElement).contentDocument,
+  );
+
+  // Scroll the first document so the swap's reset-to-top is observable.
+  const scrollBefore = await frame.evaluate((node) => {
+    const iframe = node as HTMLIFrameElement;
+    iframe.contentWindow!.scrollTo(0, 400);
+    return iframe.contentWindow!.scrollY;
+  });
+  expect(scrollBefore).toBeGreaterThan(0);
+
+  await page.getByRole("option", { name: /Second HTML/ }).click();
+  await expect(page.getByRole("heading", { name: "Second HTML" })).toBeVisible();
+  await expect(frameBody.getByText("Second HTML body")).toBeVisible();
+  await expect(frameBody.getByText("First HTML body")).toHaveCount(0);
+
+  // Both the iframe element and its loaded document survive the switch.
+  expect(
+    await frameElement!.evaluate((node) => node === document.querySelector("iframe.email-frame")),
+  ).toBe(true);
+  expect(
+    await frameDocument!.evaluate(
+      (doc) => doc === document.querySelector("iframe.email-frame")?.contentDocument,
+    ),
+  ).toBe(true);
+  // The shell srcdoc was not rewritten; only the body was swapped.
+  expect(await frame.evaluate((node) => node.getAttribute("srcdoc"))).toContain(
+    "First HTML body",
+  );
+
+  const scrollAfter = await frame.evaluate((node) => {
+    const iframe = node as HTMLIFrameElement;
+    return {
+      windowY: iframe.contentWindow!.scrollY,
+      documentY:
+        iframe.contentDocument!.scrollingElement?.scrollTop
+        ?? iframe.contentDocument!.documentElement.scrollTop,
+    };
+  });
+  expect(scrollAfter.windowY).toBe(0);
+  expect(scrollAfter.documentY).toBe(0);
+});
+
+test("hostile HTML stays inert when swapped into the reused iframe", async ({ page }) => {
+  const clean = envelope(1, "Clean HTML");
+  const hostile = envelope(2, "Hostile HTML", ["Seen"]);
+  const hostileRequests: string[] = [];
+  const hostileBlockedByCsp: string[] = [];
+  const hostileResponses: string[] = [];
+  const isHostile = (url: string) => url.includes("hostile.example");
+  page.on("request", (request) => {
+    if (isHostile(request.url())) hostileRequests.push(request.url());
+  });
+  page.on("requestfailed", (request) => {
+    if (isHostile(request.url()) && request.failure()?.errorText === "csp") {
+      hostileBlockedByCsp.push(request.url());
+    }
+  });
+  page.on("response", (response) => {
+    if (isHostile(response.url())) hostileResponses.push(response.url());
+  });
+  await installTauri(page, {
+    envelopes: [clean, hostile],
+    messages: {
+      "inbox:1": {
+        ...message(clean, "Clean fallback"),
+        html: "<p>Clean body</p>",
+      },
+      "inbox:2": {
+        ...message(hostile, "Hostile fallback"),
+        html: "<script>window.__ORIGAMI_HOSTILE__ = true;</script>"
+          + '<link rel="stylesheet" href="https://hostile.example/style.css">'
+          + '<form action="https://hostile.example/post"><input name="x"></form>'
+          + '<a href="javascript:window.__ORIGAMI_JAVASCRIPT__ = true">Script link</a>'
+          + '<a href="https://example.org/ok">Safe link</a>'
+          + '<img src="https://hostile.example/pixel.png" width="1" height="1">'
+          + "<style>body{background-image:url(https://hostile.example/bg.png)}</style>"
+          + "<p>Hostile text</p>",
+      },
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("option", { name: /Clean HTML/ }).click();
+  await expect(page.frameLocator("iframe.email-frame").getByText("Clean body")).toBeVisible();
+
+  await page.getByRole("option", { name: /Hostile HTML/ }).click();
+  const frame = page.locator("iframe.email-frame");
+  await expect(page.frameLocator("iframe.email-frame").getByText("Hostile text")).toBeVisible();
+  await expect(page.locator(".remote-bar")).toContainText("Remote content blocked");
+
+  const state = await frame.evaluate((node) => {
+    const iframe = node as HTMLIFrameElement;
+    const doc = iframe.contentDocument!;
+    const win = iframe.contentWindow as Window & {
+      __ORIGAMI_HOSTILE__?: boolean;
+      __ORIGAMI_JAVASCRIPT__?: boolean;
+    };
+    return {
+      frameScriptRan: Boolean(win.__ORIGAMI_HOSTILE__),
+      parentScriptRan: Boolean(
+        (window as unknown as { __ORIGAMI_HOSTILE__?: boolean }).__ORIGAMI_HOSTILE__,
+      ),
+      scripts: doc.querySelectorAll("script").length,
+      links: doc.querySelectorAll("link").length,
+      forms: doc.querySelectorAll("form").length,
+      inputs: doc.querySelectorAll("input").length,
+      javascriptHrefs: [...doc.querySelectorAll("a")].filter((anchor) =>
+        (anchor.getAttribute("href") ?? "").trim().toLowerCase().startsWith("javascript:")
+      ).length,
+      safeLink: doc.querySelector('a[href="https://example.org/ok"]') !== null,
+      remoteImageSrc: [...doc.querySelectorAll("img")].some((image) =>
+        (image.getAttribute("src") ?? "").includes("hostile.example")
+      ),
+      csp: doc
+        .querySelector('meta[http-equiv="Content-Security-Policy"]')
+        ?.getAttribute("content") ?? "",
+    };
+  });
+
+  expect(state.frameScriptRan).toBe(false);
+  expect(state.parentScriptRan).toBe(false);
+  expect(state.scripts).toBe(0);
+  expect(state.links).toBe(0);
+  expect(state.forms).toBe(0);
+  expect(state.inputs).toBe(0);
+  expect(state.javascriptHrefs).toBe(0);
+  expect(state.safeLink).toBe(true);
+  expect(state.remoteImageSrc).toBe(false);
+  expect(state.csp).toContain("script-src 'none'");
+  expect(state.csp).toContain("img-src data: cid:");
+  expect(state.csp).toContain("default-src 'none'");
+
+  // The retained CSS background URL is conservatively probed by Chromium and
+  // rejected by the document CSP (requestfailed error "csp"), just as on a
+  // freshly loaded srcdoc document. What must be absent is any request that
+  // escapes that policy or reaches the network.
+  await expect.poll(() => hostileBlockedByCsp.length).toBeGreaterThan(0);
+  const leakedHostileRequests = hostileRequests.filter(
+    (url) => !hostileBlockedByCsp.includes(url),
+  );
+  expect(
+    leakedHostileRequests,
+    JSON.stringify({ hostileRequests, hostileBlockedByCsp, hostileResponses }, null, 2),
+  ).toEqual([]);
+  expect(hostileResponses).toEqual([]);
 });

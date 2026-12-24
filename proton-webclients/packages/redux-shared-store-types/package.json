@@ -1,0 +1,33 @@
+{
+    "name": "@proton/redux-shared-store-types",
+    "description": "",
+    "exports": {
+        "./eventLoop": "./eventLoop.ts",
+        "./interface": "./interface.ts"
+    },
+    "scripts": {
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "dependencies": {
+        "@proton/payments": "workspace:^",
+        "@proton/shared": "workspace:^",
+        "@proton/sieve": "workspace:^",
+        "@proton/unleash": "workspace:^",
+        "@reduxjs/toolkit": "catalog:",
+        "history": "catalog:",
+        "react-redux": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@types/history": "catalog:",
+        "@types/react": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "react": "catalog:"
+    },
+    "peerDependencies": {
+        "react": "^18.3.1 || ^19.0.0"
+    }
+}

@@ -1,0 +1,53 @@
+import { Href } from '@proton/atoms/Href/Href';
+import { Loader } from '@proton/atoms/Loader/Loader';
+import { Tooltip } from '@proton/atoms/Tooltip/Tooltip';
+import type { EncryptionStatusIconProps as Props } from '@proton/mail-composer/host/composerMessageHost';
+import { getSendIconHref, getStatusIconComponent } from '@proton/mail-message/helpers/message/icon';
+import clsx from '@proton/utils/clsx';
+
+const EncryptionStatusIcon = ({
+    isEncrypted,
+    fill,
+    text,
+    loading,
+    shouldHaveHref = true,
+    /**
+     * Disabled is for the case when composer is fully disabled
+     */
+    disabled,
+    useTooltip = true,
+    className,
+    colorClassName,
+}: Props) => {
+    if (loading) {
+        return <Loader className="icon-size-4 m-auto flex" />;
+    }
+    if (fill === undefined && isEncrypted === undefined) {
+        return null;
+    }
+
+    const href = shouldHaveHref && getSendIconHref({ isEncrypted, fill });
+    const StatusIconComponent = getStatusIconComponent({ isEncrypted, fill });
+    const tooltip = useTooltip ? text : undefined;
+
+    const spanClassNames = clsx(['inline-flex shrink-0 align-middle', className]);
+    const icon = StatusIconComponent && (
+        <StatusIconComponent size={4} className={colorClassName} alt={text || ''} data-testid="encryption-icon" />
+    );
+
+    return (
+        <Tooltip title={tooltip} data-testid="encryption-icon-tooltip">
+            <span className={spanClassNames}>
+                {href ? (
+                    <Href href={href} className="flex shrink-0 m-auto" tabIndex={disabled ? -1 : undefined}>
+                        {icon}
+                    </Href>
+                ) : (
+                    icon
+                )}
+            </span>
+        </Tooltip>
+    );
+};
+
+export default EncryptionStatusIcon;

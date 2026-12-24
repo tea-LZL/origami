@@ -1,0 +1,25 @@
+{
+    "compilerOptions": {
+        "allowJs": true,
+        "esModuleInterop": true,
+        "allowImportingTsExtensions": true,
+        "forceConsistentCasingInFileNames": true,
+        "incremental": true,
+        "jsx": "preserve",
+        "lib": ["dom", "dom.iterable", "esnext", "WebWorker"],
+        "maxNodeModuleJsDepth": 10,
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "noEmit": true,
+        "noImplicitAny": true,
+        "noUnusedLocals": true,
+        "resolveJsonModule": true,
+        "strict": true,
+        "target": "esnext",
+        "useDefineForClassFields": false,
+        "skipLibCheck": true,
+        "types": ["@proton/types", "global-types-monorepo", "webpack-env", "node"]
+    },
+    "include": ["${configDir}"],
+    "exclude": ["**/node_modules/*", "**/dist/*", "**/.*/"]
+}

@@ -1,0 +1,278 @@
+<script lang="ts">
+  import {
+    app,
+    type ComposerSession,
+    activateComposer,
+    minimizeComposer,
+    requestDiscardComposer,
+  } from "./stores.svelte";
+
+  const tabs = $derived(
+    app.value.composerSessions.filter(
+      (session) => app.value.heldSends[session.id] === undefined
+        && app.value.sendingComposerId !== session.id,
+    ),
+  );
+
+  function title(session: ComposerSession): string {
+    const subject = session.draft.subject.trim();
+    if (subject) return subject;
+    const firstRecipient = session.draft.to
+      .split(/[,\s]+/)
+      .map((item) => item.trim())
+      .find(Boolean);
+    return firstRecipient ?? "New message";
+  }
+
+  function select(session: ComposerSession) {
+    if (app.value.activeComposerId === session.id) {
+      minimizeComposer();
+    } else {
+      activateComposer(session.id);
+    }
+  }
+
+  function tabId(session: ComposerSession): string {
+    return `compose-tab-${session.id}`;
+  }
+
+  let tabsEl = $state<HTMLElement | null>(null);
+  let indicatorX = $state(0);
+  let indicatorWidth = $state(0);
+  let indicatorShown = $state(false);
+  let indicatorReady = $state(false);
+  // Non-reactive: the first placement must land without sliding in from the
+  // left edge, so the transition is enabled one frame after it.
+  let indicatorPlaced = false;
+
+  function onTabKeydown(event: KeyboardEvent) {
+    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const list = (event.currentTarget as HTMLElement).closest(".compose-tabs");
+    const tabs = Array.from(list?.querySelectorAll<HTMLButtonElement>(".tab-button") ?? []);
+    if (tabs.length === 0) return;
+    const index = tabs.indexOf(event.currentTarget as HTMLButtonElement);
+    const next = event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? tabs.length - 1
+        : event.key === "ArrowRight"
+          ? (index + 1) % tabs.length
+          : (index - 1 + tabs.length) % tabs.length;
+    tabs[next]?.focus();
+  }
+
+  // One indicator slides between tabs instead of restyling the active tab.
+  // Only the transform is transitioned; the width follows the measured tab
+  // immediately so no layout is animated. Measurement is keyed off the tab
+  // set, so rapid switches always end on the active tab.
+  $effect(() => {
+    const activeId = app.value.activeComposerId;
+    const visibleTabs = tabs;
+    const host = tabsEl;
+    if (!host || !activeId || visibleTabs.length === 0) {
+      indicatorShown = false;
+      return;
+    }
+    const findActive = () =>
+      Array.from(host.querySelectorAll<HTMLElement>("[data-tab-id]")).find(
+        (element) => element.dataset.tabId === activeId,
+      );
+    const measure = () => {
+      const tab = findActive();
+      if (!tab) {
+        indicatorShown = false;
+        return;
+      }
+      indicatorX = tab.offsetLeft;
+      indicatorWidth = tab.offsetWidth;
+      indicatorShown = true;
+      if (!indicatorPlaced) {
+        indicatorPlaced = true;
+        requestAnimationFrame(() => (indicatorReady = true));
+      }
+    };
+    measure();
+    // Tab titles and the strip itself resize with the window, fonts and
+    // draft subjects, so re-measure rather than trust one layout pass.
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    const activeTab = findActive();
+    if (activeTab) observer.observe(activeTab);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    const id = app.value.activeComposerId;
+    if (!id) return;
+    const frame = requestAnimationFrame(() => {
+      document
+        .getElementById(`compose-tab-${id}`)
+        ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  });
+</script>
+
+{#if tabs.length > 0}
+  <div class="compose-tabs" role="group" aria-label="Open messages" bind:this={tabsEl}>
+    <span
+      class="tab-indicator"
+      class:shown={indicatorShown}
+      class:ready={indicatorReady}
+      aria-hidden="true"
+      style:width={indicatorShown ? `${indicatorWidth}px` : "0px"}
+      style:transform={indicatorShown ? `translateX(${indicatorX}px)` : "none"}
+    ></span>
+    {#each tabs as session (session.id)}
+      {@const active = session.id === app.value.activeComposerId}
+      <div class="tab" class:active data-tab-id={session.id}>
+        <button
+          type="button"
+          id={tabId(session)}
+          class="tab-button"
+          aria-current={active ? "true" : undefined}
+          tabindex={active ? 0 : -1}
+          title={title(session)}
+          onclick={() => select(session)}
+          onkeydown={onTabKeydown}
+        >
+          {title(session)}
+        </button>
+        {#if session.saveState === "saving"}
+          <span class="dot saving" role="status" aria-label="Saving draft"></span>
+        {:else if session.syncState === "error"}
+          <span class="dot error" role="status" aria-label="Sync failed"></span>
+        {/if}
+        <button
+          type="button"
+          class="tab-close"
+          aria-label={`Discard draft: ${title(session)}`}
+          onclick={() => requestDiscardComposer(session.id)}
+        >×</button>
+      </div>
+    {/each}
+  </div>
+{/if}
+
+<style>
+  /* One surface with the pane above: the pane has no bottom border, so
+     this strip's top border is the single shared seam line. The strip
+     owns the bottom border and bottom radius; its sides continue the
+     pane's side borders, and its background matches the pane surface
+     (--bg-raised, the pane's base) instead of a distinct dark band. */
+  .compose-tabs {
+    position: relative;
+    flex-shrink: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    padding: 4px 8px 0;
+    border: 1px solid var(--border);
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+    background: var(--bg-raised);
+    /* No scrollbar can ever paint in the strip (WebKitGTK ignores
+       scrollbar-width/::-webkit-scrollbar and still draws a thumb for
+       overflow-x:auto). Overflowing tabs are reachable via keyboard focus
+       and programmatic scrollLeft; overflow:hidden containers stay
+       scrollable from script. */
+    overflow-x: hidden;
+    overflow-y: hidden;
+  }
+  /* Sized and moved from the active tab by script; only transform animates. */
+  .tab-indicator {
+    position: absolute;
+    top: 4px;
+    bottom: 0;
+    left: 0;
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    background: var(--bg-raised);
+    box-shadow: inset 0 2px 0 var(--accent);
+    pointer-events: none;
+    display: none;
+    opacity: 0;
+    visibility: hidden;
+  }
+  .tab-indicator.shown {
+    display: block;
+    opacity: 1;
+    visibility: visible;
+  }
+  .tab-indicator.ready { transition: transform 120ms ease; }
+  /* Gmail-style headers: the active composer expands, inactive ones stay
+     compact until hovered or focused. */
+  .tab {
+    position: relative;
+    z-index: 1;
+    /* Size to content and never shrink: width:max-content capped by the
+       max-width below gives min-width:max-content behaviour without the
+       min-width overriding the cap (CSS min-width wins over max-width),
+       so ellipsis only appears at the 180/240px caps. */
+    flex: 0 0 auto;
+    width: max-content;
+    display: flex;
+    align-items: center;
+    max-width: 180px;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    color: var(--fg-muted);
+  }
+  /* Right-align the tab group without `justify-content: flex-end`: an auto
+     margin absorbs free space while it exists but collapses to 0 on overflow,
+     so the first tab stays scrollable instead of spilling past the start edge. */
+  .tab:first-of-type { margin-inline-start: auto; }
+  .tab:hover:not(.active) { background: color-mix(in oklab, var(--accent) 7%, var(--bg-raised)); }
+  .tab.active { color: var(--fg); max-width: 240px; }
+  .tab-button {
+    /* Same contract as .tab: flex:0 0 auto + width:max-content capped by
+       max-width, so the button never collapses below its (capped) content
+       inside the shrink-to-fit minimized bar. Without this, overflow:hidden
+       drops the automatic minimum size to 0 and the label clips. */
+    flex: 0 0 auto;
+    width: max-content;
+    max-width: 140px;
+    min-height: var(--control-lg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 5px 4px 5px 10px;
+    font-size: var(--fs-11);
+    font-weight: 600;
+  }
+  .tab.active .tab-button { max-width: 200px; }
+  .tab-close {
+    flex: 0 0 var(--control-md);
+    width: var(--control-md);
+    height: var(--control-md);
+    margin-right: 4px;
+    border-radius: 50%;
+    font-size: var(--fs-12);
+    color: var(--fg-subtle);
+    opacity: 0;
+  }
+  .tab:hover .tab-close,
+  .tab:focus-within .tab-close,
+  .tab.active .tab-close { opacity: 1; }
+  .tab-close:hover { background: var(--bg-sunken); color: var(--fg); }
+  .dot {
+    width: 7px;
+    height: 7px;
+    margin-inline: 3px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot.saving {
+    background: var(--accent);
+    animation: dot-pulse 1.2s ease-in-out infinite;
+  }
+  .dot.error { background: var(--warning); }
+  @keyframes dot-pulse {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dot.saving { animation: none; }
+  }
+</style>

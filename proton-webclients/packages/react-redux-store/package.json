@@ -1,0 +1,25 @@
+{
+    "name": "@proton/react-redux-store",
+    "description": "Shared react redux store context",
+    "exports": {
+        "./ProtonStoreContext": "./ProtonStoreContext.ts"
+    },
+    "scripts": {
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "dependencies": {
+        "react-redux": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@types/react": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "react": "catalog:"
+    },
+    "peerDependencies": {
+        "react": "^18.3.1 || ^19.0.0"
+    }
+}

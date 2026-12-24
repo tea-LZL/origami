@@ -1,0 +1,53 @@
+{
+    "name": "@proton/safety-review",
+    "description": "Safety review UI: the safety review route, its recovery action cards and the safety review call to action",
+    "license": "GPL-3.0",
+    "sideEffects": false,
+    "exports": {
+        "./components/SafetyReviewRoute": "./components/SafetyReviewRoute.tsx"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "dependencies": {
+        "@proton/account": "workspace:^",
+        "@proton/account-recovery": "workspace:^",
+        "@proton/app-context": "workspace:^",
+        "@proton/atoms": "workspace:^",
+        "@proton/components": "workspace:^",
+        "@proton/delegated-access": "workspace:^",
+        "@proton/hooks": "workspace:^",
+        "@proton/icons": "workspace:^",
+        "@proton/payments": "workspace:^",
+        "@proton/payments-hooks": "workspace:^",
+        "@proton/shared": "workspace:^",
+        "@proton/styles": "workspace:^",
+        "@proton/theme": "workspace:^",
+        "@proton/utils": "workspace:^",
+        "lodash": "catalog:",
+        "react-router-dom": "catalog:",
+        "ttag": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@types/lodash": "catalog:",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "@types/react-router-dom": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+        "typescript": "catalog:"
+    },
+    "peerDependencies": {
+        "react": "^18.3.1 || ^19.0.0",
+        "react-dom": "^18.3.1 || ^19.0.0"
+    }
+}

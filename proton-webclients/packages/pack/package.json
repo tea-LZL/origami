@@ -1,0 +1,80 @@
+{
+    "name": "@proton/pack",
+    "description": "Setup boilerplate for webpack",
+    "license": "MIT",
+    "author": "Proton AG",
+    "bin": {
+        "proton-pack": "./bin/protonPack.js"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "test": "vitest",
+        "test:ci": "pnpm run test --run"
+    },
+    "dependencies": {
+        "@babel/core": "^7.29.13",
+        "@babel/plugin-transform-class-properties": "^7.29.7",
+        "@babel/plugin-transform-runtime": "^7.29.7",
+        "@babel/preset-env": "^7.29.14",
+        "@babel/preset-react": "^7.29.7",
+        "@babel/preset-typescript": "^7.29.7",
+        "@babel/runtime": "^7.29.14",
+        "@pmmmwh/react-refresh-webpack-plugin": "catalog:",
+        "@proton/shared": "workspace:^",
+        "@sentry/webpack-plugin": "^1.21.0",
+        "@swc/core": "^1.16.31",
+        "autoprefixer": "catalog:",
+        "babel-loader": "^10.1.1",
+        "browserslist": "catalog:",
+        "commander": "catalog:",
+        "copy-webpack-plugin": "catalog:",
+        "core-js": "catalog:",
+        "css-loader": "catalog:",
+        "esbuild-loader": "^4.5.0",
+        "execa": "catalog:",
+        "favicons": "^7.3.1",
+        "favicons-webpack-plugin": "^6.0.1",
+        "fork-ts-checker-webpack-plugin": "catalog:",
+        "html-webpack-plugin": "catalog:",
+        "mini-css-extract-plugin": "catalog:",
+        "portfinder": "^1.0.38",
+        "postcss": "catalog:",
+        "postcss-color-functional-notation": "^6.0.14",
+        "postcss-loader": "^8.2.2",
+        "postcss-logical": "^8.1.0",
+        "react-refresh": "^0.19.0",
+        "sass": "catalog:",
+        "sass-loader": "^17.1.1",
+        "swc-loader": "^0.2.7",
+        "terser-webpack-plugin": "catalog:",
+        "webpack": "catalog:",
+        "webpack-bundle-analyzer": "catalog:",
+        "webpack-cli": "catalog:",
+        "webpack-dev-server": "catalog:",
+        "webpack-subresource-integrity": "^5.1.0"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@types/jsdom": "catalog:",
+        "@types/node": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "jsdom": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    },
+    "peerDependencies": {
+        "@proton/collect-metrics": "workspace:^"
+    },
+    "peerDependenciesMeta": {
+        "@proton/collect-metrics": {
+            "optional": true
+        }
+    }
+}

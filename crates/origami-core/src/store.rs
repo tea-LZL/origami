@@ -19,6 +19,7 @@ use crate::model::{
     OutboxEntry, OutboxOp, SavedSearch, SyncState,
 };
 use crate::rules::{Rule, RuleAction, MAX_RULES};
+use crate::security::{AccountSecurityStats, MessageSecurityAnalysis};
 use crate::{private_fs, Error, Result};
 
 type LogicalCacheIdentity = (
@@ -111,6 +112,30 @@ pub struct Store {
     recovery: Option<String>,
 }
 
+/// SQL approximation of [`Envelope::logical_id`] for grouping provider label
+/// copies. Folder and flag differences are intentionally excluded; raw
+/// envelope metadata matches for copies of one server message.
+const LOGICAL_KEY_SQL: &str = r#"CASE
+    WHEN m.message_id IS NOT NULL
+         AND trim(trim(m.message_id), '<>') <> ''
+    THEN 'message-id:' || lower(trim(trim(m.message_id), '<>'))
+         || '|' || lower(trim(m.subject))
+         || '|' || m.from_json
+         || '|' || m.to_json
+         || '|' || lower(coalesce(trim(m.date), ''))
+         || '|' || m.size
+    WHEN m.date IS NOT NULL
+         AND trim(m.date) <> ''
+         AND m.size > 0
+         AND m.from_json <> '[]'
+    THEN 'metadata:' || lower(trim(m.subject))
+         || '|' || m.from_json
+         || '|' || m.to_json
+         || '|' || lower(trim(m.date))
+         || '|' || m.size
+    ELSE 'physical:' || m.id
+END"#;
+
 /// A locally known message that is eligible for background body prefetch.
 #[derive(Debug, Clone)]
 pub struct PrefetchCandidate {
@@ -119,7 +144,7 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 18;
+const SCHEMA_VERSION: u32 = 20;
 
 /// A composer draft's link to its server copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,6 +402,80 @@ fn restore_newest_backup(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Keep only the newest pre-migration backup; older ones are safe to drop
+/// because restore_newest_backup only ever uses the newest.
+fn prune_old_backups(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{name}.bak-v");
+    let mut backups: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) {
+            continue;
+        }
+        let modified = entry
+            .metadata()?
+            .modified()
+            .unwrap_or(std::time::UNIX_EPOCH);
+        backups.push((modified, entry.path()));
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, older) in backups.into_iter().skip(1) {
+        match std::fs::remove_file(&older) {
+            Ok(()) => tracing::info!(backup = ?older, "pruned old database backup"),
+            Err(error) => tracing::debug!(?older, %error, "could not prune old database backup"),
+        }
+    }
+    Ok(())
+}
+
+/// Shrink abandoned SQLite pages left behind by cache eviction/migrations and
+/// enable incremental auto-vacuum for future cache trims.
+fn compact_database_if_needed(conn: &Connection) -> Result<()> {
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let page_count: i64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let freelist: i64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    let free_bytes = freelist.saturating_mul(page_size);
+    let ratio = if page_count > 0 {
+        freelist as f64 / page_count as f64
+    } else {
+        0.0
+    };
+    let auto_vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    if free_bytes >= 64 * 1024 * 1024 && ratio >= 0.20 {
+        if auto_vacuum != 2 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
+        conn.execute_batch("VACUUM;")?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        tracing::info!(
+            free_bytes,
+            page_count,
+            "compacted local mail database"
+        );
+    } else if auto_vacuum == 2 && freelist > 512 {
+        conn.execute_batch("PRAGMA incremental_vacuum(1024);")?;
+    }
+    if auto_vacuum == 2 {
+        // Startup compaction can otherwise leave a large WAL behind until a
+        // later checkpoint; truncate it once no readers are active yet.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+    Ok(())
+}
+
 fn backup_before_migration(conn: &Connection, path: &Path, version: u32) -> Result<()> {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Ok(());
@@ -425,6 +524,14 @@ impl Store {
         }
         let mut store = Self::init(conn)?;
         store.recovery = recovery;
+        if let Err(error) = prune_old_backups(path) {
+            tracing::debug!(?path, %error, "backup pruning skipped");
+        }
+        if let Ok(conn) = store.conn() {
+            if let Err(error) = compact_database_if_needed(&conn) {
+                tracing::debug!(?path, %error, "database compaction skipped");
+            }
+        }
         // SQLite creates WAL sidecars with the process umask; tighten them too.
         for sidecar in ["-wal", "-shm", "-journal"] {
             let mut name = path.as_os_str().to_os_string();
@@ -753,6 +860,37 @@ impl Store {
             )?;
             conn.pragma_update(None, "user_version", 18)?;
         }
+        if version < 19 {
+            // Per-message security stats recorded when a message is opened.
+            // Upserting by (account_id, message_id) keeps reopening from
+            // double-counting trackers/cleaned links.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS message_security (
+                     account_id       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                     message_id       TEXT NOT NULL,
+                     trackers_blocked INTEGER NOT NULL DEFAULT 0,
+                     links_cleaned    INTEGER NOT NULL DEFAULT 0,
+                     opened_at        INTEGER NOT NULL,
+                     PRIMARY KEY (account_id, message_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_message_security_account
+                     ON message_security(account_id);",
+            )?;
+            conn.pragma_update(None, "user_version", 19)?;
+        }
+        if version < 20 {
+            // User category corrections and learned sender preferences.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS category_overrides (
+                     scope      TEXT NOT NULL,
+                     key        TEXT NOT NULL,
+                     category   TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (scope, key)
+                 );",
+            )?;
+            conn.pragma_update(None, "user_version", 20)?;
+        }
         Ok(())
     }
 
@@ -783,6 +921,75 @@ impl Store {
             params![id, config_id, name, email],
         )?;
         Ok(id)
+    }
+
+    /// Upsert one opened message's security counts for an account.
+    /// Reopening the same message updates in place instead of adding.
+    pub fn record_message_security(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        analysis: &MessageSecurityAnalysis,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        conn.execute(
+            "INSERT INTO message_security
+                 (account_id, message_id, trackers_blocked, links_cleaned, opened_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, message_id) DO UPDATE SET
+                 trackers_blocked = excluded.trackers_blocked,
+                 links_cleaned    = excluded.links_cleaned,
+                 opened_at        = excluded.opened_at",
+            params![
+                account_id,
+                message_id,
+                analysis.trackers_blocked as i64,
+                analysis.links_cleaned as i64,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a message's security stats (used by diagnostics/tests).
+    pub fn delete_message_security(&self, account_id: &str, message_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM message_security WHERE account_id = ?1 AND message_id = ?2",
+            params![account_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Totals grouped by configured account (including accounts with no
+    /// opened messages yet, so the Security Center can show every account).
+    pub fn security_stats(&self) -> Result<Vec<AccountSecurityStats>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.name, a.email,
+                    COALESCE(SUM(ms.trackers_blocked), 0),
+                    COALESCE(SUM(ms.links_cleaned), 0),
+                    COUNT(ms.message_id)
+               FROM accounts a
+               LEFT JOIN message_security ms ON ms.account_id = a.id
+              GROUP BY a.id, a.name, a.email
+              ORDER BY a.email COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AccountSecurityStats {
+                account_db_id: row.get(0)?,
+                name: row.get(1)?,
+                email: row.get(2)?,
+                trackers_blocked: row.get::<_, i64>(3)? as u64,
+                links_cleaned: row.get::<_, i64>(4)? as u64,
+                messages_opened: row.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Read-only lookup of an existing account's app-owned id. Status polling
@@ -906,6 +1113,286 @@ impl Store {
 
     /// List folders of an account with live message counts.
     /// Total unread messages across every account (tray badge).
+    /// Inbox received counts per account for a Unix-second range
+    /// `[begin, end)` — powers the calendar day cards. Copies of the same
+    /// logical message across labels are counted once.
+    pub fn mail_date_counts(
+        &self,
+        begin: i64,
+        end: i64,
+        unread_only: bool,
+    ) -> Result<Vec<(String, String, u64)>> {
+        let conn = self.conn()?;
+        let unread_clause = if unread_only {
+            " AND instr(m.flags_json, '\"Seen\"') = 0"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT a.id, a.email,
+                    COUNT(DISTINCT COALESCE(
+                        NULLIF(TRIM(TRIM(m.message_id), '<>'), ''),
+                        m.id
+                    ))
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               JOIN accounts a ON a.id = f.account_id
+              WHERE f.role = 'inbox'
+                AND COALESCE(m.received_at, 0) >= ?1
+                AND COALESCE(m.received_at, 0) < ?2{unread_clause}
+              GROUP BY a.id, a.email
+              ORDER BY a.email COLLATE NOCASE"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![begin, end], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? as u64,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Count distinct logical envelopes across folders with optional list
+    /// filters (calendar range, unread/read, attachments, starred).
+    pub fn count_envelopes_in_folders_filtered(
+        &self,
+        folder_ids: &[String],
+        filter: EnvelopeFilter,
+    ) -> Result<u64> {
+        if folder_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn()?;
+        if filter.category.is_some() {
+            return count_envelopes_with_category(&conn, folder_ids, filter);
+        }
+        let placeholders = vec!["?"; folder_ids.len()].join(",");
+        let mut sql = format!(
+            "SELECT COUNT(DISTINCT COALESCE(
+                        NULLIF(TRIM(TRIM(m.message_id), '<>'), ''),
+                        m.id
+                    ) || ':' || f.account_id)
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+              WHERE m.folder_id IN ({placeholders})"
+        );
+        let mut binds: Vec<Value> = folder_ids
+            .iter()
+            .map(|id| Value::Text(id.clone()))
+            .collect();
+        if filter.unread_only {
+            sql.push_str(" AND instr(m.flags_json, '\"Seen\"') = 0");
+        }
+        if filter.read_only {
+            sql.push_str(" AND instr(m.flags_json, '\"Seen\"') > 0");
+        }
+        if filter.attachments_only {
+            sql.push_str(" AND m.has_attachment = 1");
+        }
+        if filter.starred_only {
+            sql.push_str(" AND m.flags_json LIKE '%\"Flagged\"%'");
+        }
+        if let Some(begin) = filter.begin {
+            sql.push_str(" AND COALESCE(m.received_at, 0) >= ?");
+            binds.push(Value::Integer(begin));
+        }
+        if let Some(end) = filter.end {
+            sql.push_str(" AND COALESCE(m.received_at, 0) < ?");
+            binds.push(Value::Integer(end));
+        }
+        let count: i64 = conn.query_row(&sql, params_from_iter(binds), |row| row.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Total/unread counts for the local inbox categories (Primary, Social,
+    /// Promotions, Newsletters) across the given inbox folders.
+    pub fn category_counts(&self, folder_ids: &[String]) -> Result<Vec<(String, u64, u64)>> {
+        let categories = [
+            EnvelopeCategory::Primary,
+            EnvelopeCategory::Social,
+            EnvelopeCategory::Promotions,
+            EnvelopeCategory::Newsletters,
+        ];
+        if folder_ids.is_empty() {
+            return Ok(categories
+                .iter()
+                .map(|category| (category.as_id().to_string(), 0, 0))
+                .collect());
+        }
+        let conn = self.conn()?;
+        let overrides = load_category_overrides(&conn)?;
+        let placeholders = vec!["?"; folder_ids.len()].join(",");
+        let sql = format!(
+            "SELECT m.id, m.message_id, m.thread_id, m.from_json, m.subject, m.flags_json, f.account_id
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+              WHERE m.folder_id IN ({placeholders})"
+        );
+        let binds: Vec<Value> = folder_ids
+            .iter()
+            .map(|id| Value::Text(id.clone()))
+            .collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut by_category: HashMap<EnvelopeCategory, HashMap<String, bool>> =
+            categories.iter().map(|c| (*c, HashMap::new())).collect();
+        let rows = stmt.query_map(params_from_iter(binds), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, message_id, thread_id, from_json, subject, flags_json, account_id) = row?;
+            let category = overrides.resolve_text(
+                &from_json,
+                &subject,
+                &account_id,
+                &id,
+                message_id.as_deref(),
+                thread_id.as_deref(),
+            );
+            let key = logical_key(&account_id, &id, message_id.as_deref());
+            let unread = !flags_json.contains("\"Seen\"");
+            let entry = by_category
+                .entry(category)
+                .or_default()
+                .entry(key)
+                .or_insert(false);
+            *entry = *entry || unread;
+        }
+        Ok(categories
+            .iter()
+            .map(|category| {
+                let map = by_category.get(category);
+                let total = map.map(|m| m.len() as u64).unwrap_or(0);
+                let unread = map
+                    .map(|m| m.values().filter(|value| **value).count() as u64)
+                    .unwrap_or(0);
+                (category.as_id().to_string(), total, unread)
+            })
+            .collect())
+    }
+
+    /// All persisted category overrides as `(scope, key, category_id)`.
+    pub fn list_category_overrides(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT scope, key, category FROM category_overrides ORDER BY scope, key")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Persist a user category move for the given physical messages. Also
+    /// records a thread override when `conversation_id` is provided, and
+    /// learns the sender's preference for similar future mail unless the move
+    /// is a transactional order/receipt being restored to Primary.
+    pub fn set_category_overrides(
+        &self,
+        entries: &[(String, u32, Option<String>)],
+        category: EnvelopeCategory,
+    ) -> Result<u64> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let mut updated = 0u64;
+        for (folder_id, server_uid, conversation_id) in entries {
+            let row = tx
+                .query_row(
+                    "SELECT m.id, m.message_id, m.thread_id, m.from_json, m.subject, f.account_id
+                       FROM messages m
+                       JOIN folders f ON f.id = m.folder_id
+                      WHERE m.folder_id = ?1 AND m.server_uid = ?2",
+                    params![folder_id, *server_uid as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, message_id, thread_id, from_json, subject, account_id)) = row else {
+                continue;
+            };
+            let message_key = logical_key(&account_id, &id, message_id.as_deref());
+            tx.execute(
+                "INSERT INTO category_overrides (scope, key, category, updated_at)
+                 VALUES ('message', ?1, ?2, ?3)
+                 ON CONFLICT(scope, key) DO UPDATE SET
+                   category = excluded.category, updated_at = excluded.updated_at",
+                params![message_key, category.as_id(), now],
+            )?;
+            if let Some(conversation_id) = conversation_id.as_deref() {
+                let thread_key = format!("{account_id}:{conversation_id}");
+                tx.execute(
+                    "INSERT INTO category_overrides (scope, key, category, updated_at)
+                     VALUES ('thread', ?1, ?2, ?3)
+                     ON CONFLICT(scope, key) DO UPDATE SET
+                       category = excluded.category, updated_at = excluded.updated_at",
+                    params![thread_key, category.as_id(), now],
+                )?;
+            } else if let Some(thread_id) = thread_id.as_deref() {
+                // Message-level moves must not recategorize the whole thread.
+                let _ = thread_id;
+            }
+            let transactional = has_patterns(&from_json, &subject, CATEGORY_TRANSACTIONAL_PATTERNS);
+            let learn_sender = !(category == EnvelopeCategory::Primary && transactional);
+            if learn_sender {
+                if let Some(addr) = sender_addr(&from_json) {
+                    tx.execute(
+                        "INSERT INTO category_overrides (scope, key, category, updated_at)
+                         VALUES ('sender', ?1, ?2, ?3)
+                         ON CONFLICT(scope, key) DO UPDATE SET
+                           category = excluded.category, updated_at = excluded.updated_at",
+                        params![addr, category.as_id(), now],
+                    )?;
+                }
+            }
+            updated += 1;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Count distinct logical envelopes across folders, optionally inside
+    /// a received-at range and unread filter (calendar day filter pagination).
+    pub fn count_envelopes_in_folders_range(
+        &self,
+        folder_ids: &[String],
+        begin: Option<i64>,
+        end: Option<i64>,
+        unread_only: bool,
+    ) -> Result<u64> {
+        self.count_envelopes_in_folders_filtered(
+            folder_ids,
+            EnvelopeFilter {
+                unread_only,
+                begin,
+                end,
+                ..EnvelopeFilter::default()
+            },
+        )
+    }
+
     pub fn total_unread(&self) -> Result<u32> {
         let conn = self.conn()?;
         let count: i64 = conn.query_row(
@@ -1731,6 +2218,43 @@ impl Store {
         page_size: u32,
         unread_only: bool,
     ) -> Result<Vec<Envelope>> {
+        self.list_envelopes_in_folders_range(folder_ids, page, page_size, unread_only, None, None)
+    }
+
+    /// Same as `list_envelopes_in_folders`, optionally restricted to a
+    /// received-at range `[begin, end)` (Unix seconds) for calendar day
+    /// filters.
+    pub fn list_envelopes_in_folders_range(
+        &self,
+        folder_ids: &[String],
+        page: u32,
+        page_size: u32,
+        unread_only: bool,
+        begin: Option<i64>,
+        end: Option<i64>,
+    ) -> Result<Vec<Envelope>> {
+        self.list_envelopes_in_folders_filtered(
+            folder_ids,
+            page,
+            page_size,
+            EnvelopeFilter {
+                unread_only,
+                begin,
+                end,
+                ..EnvelopeFilter::default()
+            },
+        )
+    }
+
+    /// Page envelopes from multiple physical folders with server-side list
+    /// filters (unread/read, attachments, starred, received range).
+    pub fn list_envelopes_in_folders_filtered(
+        &self,
+        folder_ids: &[String],
+        page: u32,
+        page_size: u32,
+        filter: EnvelopeFilter,
+    ) -> Result<Vec<Envelope>> {
         if folder_ids.is_empty() || page_size == 0 {
             return Ok(Vec::new());
         }
@@ -1739,10 +2263,26 @@ impl Store {
         // Every chunk of one page must see the same snapshot; otherwise a
         // cross-process write between chunks could shift LIMIT/OFFSET.
         let tx = conn.unchecked_transaction()?;
+        let category_overrides = load_category_overrides(&tx)?;
         let page = page.max(1) as usize;
         let page_size = page_size as usize;
         let start = (page - 1).saturating_mul(page_size);
         let target = start.saturating_add(page_size);
+        let has_post_filter = filter.unread_only
+            || filter.read_only
+            || filter.attachments_only
+            || filter.starred_only
+            || filter.category.is_some();
+        let matches_filter = |account_id: &str, envelope: &Envelope| {
+            let flags_match = (!filter.unread_only || !envelope.flags.contains(&Flag::Seen))
+                && (!filter.read_only || envelope.flags.contains(&Flag::Seen))
+                && (!filter.attachments_only || envelope.has_attachment)
+                && (!filter.starred_only || envelope.flags.contains(&Flag::Flagged));
+            let category_match = filter.category.is_none_or(|category| {
+                category_overrides.resolve_envelope(account_id, envelope) == category
+            });
+            flags_match && category_match
+        };
 
         // Scan only far enough to fill the requested page. Copies that sort
         // after the window (provider labels can carry different timestamps)
@@ -1752,11 +2292,11 @@ impl Store {
         let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
         let mut claimed_mailboxes: HashMap<String, HashSet<String>> = HashMap::new();
         let mut consumed_sources: HashSet<(String, u32)> = HashSet::new();
-        let mut scanner = EnvelopeScanner::new(
+        let mut scanner = EnvelopeScanner::new_range(
             &tx,
             folder_ids,
             (target / folder_ids.len()).saturating_add(1),
-            unread_only,
+            filter,
         );
         // Copy hydration accumulates across chunks so deep pages never repeat
         // the same folder-wide lookups.
@@ -1846,10 +2386,10 @@ impl Store {
                 groups.entry(key).or_default().push(index);
             }
 
-            let ready = if unread_only {
+            let ready = if has_post_filter {
                 candidates
                     .iter()
-                    .filter(|(_, envelope)| !envelope.flags.contains(&Flag::Seen))
+                    .filter(|(account_id, envelope)| matches_filter(account_id, envelope))
                     .count()
             } else {
                 candidates.len()
@@ -1859,15 +2399,20 @@ impl Store {
             }
         }
 
-        let mut logical = candidates.into_iter().map(|(_, envelope)| envelope);
-        let page = if unread_only {
+        let logical = candidates.into_iter();
+        let page = if has_post_filter {
             logical
-                .filter(|envelope| !envelope.flags.contains(&Flag::Seen))
+                .filter(|(account_id, envelope)| matches_filter(account_id, envelope))
+                .map(|(_, envelope)| envelope)
                 .skip(start)
                 .take(page_size)
                 .collect()
         } else {
-            logical.by_ref().skip(start).take(page_size).collect()
+            logical
+                .map(|(_, envelope)| envelope)
+                .skip(start)
+                .take(page_size)
+                .collect()
         };
         tx.commit()?;
         Ok(page)
@@ -1899,6 +2444,14 @@ impl Store {
                  LIMIT -1 OFFSET ?1)",
             params![max_rows],
         )?;
+        if aged + capped > 0 {
+            let auto_vacuum: i64 = conn
+                .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+                .unwrap_or(0);
+            if auto_vacuum == 2 {
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum(1024);");
+            }
+        }
         Ok((aged + capped) as u32)
     }
 
@@ -1918,29 +2471,60 @@ impl Store {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
-                    m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
-                    m.keywords_json, m.has_attachment, f.name
-               FROM messages m
-               JOIN folders f ON f.id = m.folder_id
-               LEFT JOIN message_cache c ON c.message_id = m.id
-              WHERE f.account_id = ?1
-                AND m.received_at >= ?2
-                AND m.blob_hash IS NULL
-                AND c.message_id IS NULL
-             ORDER BY
-               CASE
-                 WHEN ?3 IS NOT NULL AND m.folder_id = ?3 THEN 0
-                 WHEN f.role = 'inbox' THEN 1
-                 WHEN f.role IN ('sent', 'drafts', 'archive') THEN 2
-                 ELSE 3
-               END,
-               m.received_at DESC, m.rowid DESC
-              LIMIT ?4",
-        )?;
+        // Provider labels (Gmail All Mail / Important / INBOX) store physical
+        // copies of one message. Pick one source per logical message and skip
+        // groups that already have any cached copy; otherwise the background
+        // download does the same fetch up to five times and the progress total
+        // counts label copies instead of messages.
+        let sql = format!(
+            "WITH eligible AS (
+                 SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
+                        m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
+                        m.keywords_json, m.has_attachment, f.name, f.account_id,
+                        CASE WHEN m.blob_hash IS NOT NULL OR c.message_id IS NOT NULL
+                             THEN 1 ELSE 0 END AS cached,
+                        CASE
+                          WHEN ?3 IS NOT NULL AND m.folder_id = ?3 THEN 0
+                          WHEN f.role = 'inbox' THEN 1
+                          WHEN f.role IN ('sent', 'drafts', 'archive') THEN 2
+                          ELSE 3
+                        END AS folder_priority,
+                        m.rowid AS msg_rowid,
+                        {LOGICAL_KEY_SQL} AS logical_key
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                   LEFT JOIN message_cache c ON c.message_id = m.id
+                  WHERE f.account_id = ?1
+                    AND m.received_at >= ?2
+                    AND m.server_uid IS NOT NULL
+                    AND m.size <= ?5
+             ),
+             ranked AS (
+                 SELECT *,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY account_id, logical_key
+                            ORDER BY folder_priority ASC, received_at DESC, msg_rowid DESC
+                        ) AS rn,
+                        MAX(cached) OVER (PARTITION BY account_id, logical_key) AS group_cached
+                   FROM eligible
+             )
+             SELECT id, folder_id, server_uid, message_id, thread_id, subject,
+                    from_json, to_json, date, received_at, size, flags_json,
+                    keywords_json, has_attachment, name
+               FROM ranked
+              WHERE rn = 1 AND group_cached = 0
+              ORDER BY folder_priority ASC, received_at DESC, msg_rowid DESC
+              LIMIT ?4"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![account_id, since, prefer_folder_id, limit as i64],
+            params![
+                account_id,
+                since,
+                prefer_folder_id,
+                limit as i64,
+                crate::sync::PREFETCH_MAX_MESSAGE_SIZE as i64
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -2091,6 +2675,98 @@ impl Store {
             }
         }
         Ok(logical)
+    }
+
+    /// Every physical source that belongs to the same logical message as
+    /// `(folder_id, server_uid)`, using the same identity and one-source-per-
+    /// mailbox rules as [`Self::list_envelopes_in_folders`]. Returns an empty
+    /// list when the message no longer exists locally.
+    pub fn logical_sources_for_message(
+        &self,
+        folder_id: &str,
+        server_uid: u32,
+    ) -> Result<Vec<EnvelopeSource>> {
+        let Some(anchor) = self.get_envelope(folder_id, server_uid)? else {
+            return Ok(Vec::new());
+        };
+        let Some((account_id, _mailbox)) = self.folder_account_and_name(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let anchor_key = anchor.logical_id(&account_id);
+        let mut sources = vec![EnvelopeSource {
+            mailbox_id: folder_id.to_string(),
+            server_uid,
+        }];
+        let mut claimed_mailboxes = HashSet::from([folder_id.to_string()]);
+        let normalized_message_id = anchor
+            .message_id
+            .as_deref()
+            .map(crate::model::normalize_message_id)
+            .filter(|value| !value.is_empty());
+        let has_mergeable_metadata = !anchor.from.is_empty()
+            && anchor.size > 0
+            && anchor
+                .date
+                .as_deref()
+                .is_some_and(|date| !date.trim().is_empty());
+
+        let rows = if normalized_message_id.is_some() || has_mergeable_metadata {
+            let conn = self.conn()?;
+            if let Some(message_id) = normalized_message_id {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
+                            m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
+                            m.keywords_json, m.has_attachment, f.account_id, m.rowid
+                       FROM messages m
+                       JOIN folders f ON f.id = m.folder_id
+                      WHERE f.account_id = ?1
+                        AND lower(trim(trim(m.message_id), '<>')) = ?2
+                      ORDER BY m.received_at DESC, m.rowid DESC",
+                )?;
+                let mapped = stmt.query_map(params![account_id, message_id], read_envelope_row)?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
+                            m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
+                            m.keywords_json, m.has_attachment, f.account_id, m.rowid
+                       FROM messages m
+                       JOIN folders f ON f.id = m.folder_id
+                      WHERE f.account_id = ?1
+                        AND (m.message_id IS NULL
+                             OR lower(trim(trim(m.message_id), '<>')) = '')
+                        AND m.size = ?2
+                      ORDER BY m.received_at DESC, m.rowid DESC",
+                )?;
+                let mapped =
+                    stmt.query_map(params![account_id, anchor.size as i64], read_envelope_row)?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        } else {
+            Vec::new()
+        };
+
+        for row in rows {
+            if row.envelope.logical_id(&row.account_id) != anchor_key {
+                continue;
+            }
+            let Some(uid) = row.envelope.server_uid else {
+                continue;
+            };
+            let mailbox = row.envelope.mailbox_id;
+            if claimed_mailboxes.insert(mailbox.clone()) {
+                sources.push(EnvelopeSource {
+                    mailbox_id: mailbox,
+                    server_uid: uid,
+                });
+            }
+        }
+        sources.sort_by(|left, right| {
+            left.mailbox_id
+                .cmp(&right.mailbox_id)
+                .then_with(|| left.server_uid.cmp(&right.server_uid))
+        });
+        Ok(sources)
     }
 
     /// Page all account Inbox folders as one local view.
@@ -2554,11 +3230,54 @@ impl Store {
         self.search_count_mode(query, SearchMode::Page)
     }
 
+    pub fn search_count_category(&self, query: &str, category: EnvelopeCategory) -> Result<u32> {
+        let conn = self.conn()?;
+        let overrides = load_category_overrides(&conn)?;
+        let (clauses, values) = Self::search_where_mode(query, SearchMode::Page);
+        let sql = format!(
+            "SELECT m.id, m.message_id, m.thread_id, m.from_json, m.subject, f.account_id
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               JOIN accounts a ON a.id = f.account_id
+              WHERE 1 = 1{clauses}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut seen = HashSet::new();
+        for row in rows {
+            let (id, message_id, thread_id, from_json, subject, account_id) = row?;
+            if overrides.resolve_text(
+                &from_json,
+                &subject,
+                &account_id,
+                &id,
+                message_id.as_deref(),
+                thread_id.as_deref(),
+            ) == category
+            {
+                seen.insert(logical_key(&account_id, &id, message_id.as_deref()));
+            }
+        }
+        u32::try_from(seen.len()).map_err(|_| Error::Backend("search count exceeds u32".into()))
+    }
+
     fn search_count_mode(&self, query: &str, mode: SearchMode) -> Result<u32> {
         let conn = self.conn()?;
         let (clauses, values) = Self::search_where_mode(query, mode);
         let sql = format!(
-            "SELECT COUNT(*)
+            "SELECT COUNT(DISTINCT f.account_id || ':' || COALESCE(
+                        NULLIF(TRIM(TRIM(m.message_id), '<>'), ''),
+                        m.id
+                    ))
                FROM messages m
                JOIN folders f ON f.id = m.folder_id
                JOIN accounts a ON a.id = f.account_id
@@ -2573,6 +3292,16 @@ impl Store {
         self.search_page_mode(query, page, page_size, SearchMode::Page)
     }
 
+    pub fn search_page_category(
+        &self,
+        query: &str,
+        page: u32,
+        page_size: u32,
+        category: EnvelopeCategory,
+    ) -> Result<Vec<Envelope>> {
+        self.search_page_mode_category(query, page, page_size, SearchMode::Page, Some(category))
+    }
+
     fn search_page_mode(
         &self,
         query: &str,
@@ -2580,7 +3309,23 @@ impl Store {
         page_size: u32,
         mode: SearchMode,
     ) -> Result<Vec<Envelope>> {
+        self.search_page_mode_category(query, page, page_size, mode, None)
+    }
+
+    fn search_page_mode_category(
+        &self,
+        query: &str,
+        page: u32,
+        page_size: u32,
+        mode: SearchMode,
+        category: Option<EnvelopeCategory>,
+    ) -> Result<Vec<Envelope>> {
         let conn = self.conn()?;
+        let overrides = if category.is_some() {
+            Some(load_category_overrides(&conn)?)
+        } else {
+            None
+        };
         let page_size = page_size.max(1);
         let (clauses, values) = Self::search_where_mode(query, mode);
         let mut sql = format!(
@@ -2632,6 +3377,19 @@ impl Store {
                 has_attachment,
                 account_id,
             ) = row?;
+            if let (Some(wanted), Some(overrides)) = (category, overrides.as_ref()) {
+                let actual = overrides.resolve_text(
+                    &from_json,
+                    &subject,
+                    &account_id,
+                    &id,
+                    message_id.as_deref(),
+                    thread_id.as_deref(),
+                );
+                if actual != wanted {
+                    continue;
+                }
+            }
             physical.push((
                 account_id,
                 Envelope {
@@ -3310,30 +4068,79 @@ impl Store {
         Ok(out)
     }
 
-    /// Count messages the offline-cache worker can actually fetch for one
-    /// account. The size/UID filters mirror `fetch_display_candidates`, so a
-    /// message it will always skip cannot keep the worker polling forever.
+    /// Count logical messages the offline-cache worker can actually fetch for
+    /// one account. Provider label copies collapse to one count, any cached
+    /// copy satisfies the whole logical message, and the size/UID filters
+    /// mirror `fetch_display_candidates`.
     pub fn uncached_display_count(
         &self,
         account_id: &str,
         since: i64,
         max_size: u32,
     ) -> Result<u32> {
-        let count: i64 = self.conn()?.query_row(
+        let sql = format!(
             "SELECT COUNT(*)
-               FROM messages m
-               JOIN folders f ON f.id = m.folder_id
-               LEFT JOIN message_cache c ON c.message_id = m.id
-              WHERE f.account_id = ?1
-                AND m.received_at >= ?2
-                AND m.blob_hash IS NULL
-                AND c.message_id IS NULL
-                AND m.server_uid IS NOT NULL
-                AND m.size <= ?3",
+               FROM (
+                 SELECT MAX(CASE
+                              WHEN m.blob_hash IS NOT NULL OR c.message_id IS NOT NULL
+                              THEN 1 ELSE 0
+                            END) AS any_cached
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                   LEFT JOIN message_cache c ON c.message_id = m.id
+                  WHERE f.account_id = ?1
+                    AND m.received_at >= ?2
+                    AND m.server_uid IS NOT NULL
+                    AND m.size <= ?3
+                  GROUP BY f.account_id, {LOGICAL_KEY_SQL}
+               )
+              WHERE any_cached = 0"
+        );
+        let count: i64 = self.conn()?.query_row(
+            &sql,
             params![account_id, since, max_size as i64],
             |row| row.get(0),
         )?;
         u32::try_from(count).map_err(|_| Error::Backend("uncached count exceeds u32".into()))
+    }
+
+    /// `(total_logical, remaining_logical)` downloadable messages for one
+    /// account. Mirrors `recent_uncached_messages` so progress totals cannot
+    /// get stuck on messages the prefetch worker always skips.
+    pub fn downloadable_counts(
+        &self,
+        account_id: &str,
+        max_size: u32,
+    ) -> Result<(u32, u32)> {
+        let conn = self.conn()?;
+        let sql = format!(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN any_cached = 0 THEN 1 ELSE 0 END), 0)
+               FROM (
+                 SELECT MAX(CASE
+                              WHEN m.blob_hash IS NOT NULL OR c.message_id IS NOT NULL
+                              THEN 1 ELSE 0
+                            END) AS any_cached
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                   LEFT JOIN message_cache c ON c.message_id = m.id
+                  WHERE f.account_id = ?1
+                    AND m.received_at >= 0
+                    AND m.server_uid IS NOT NULL
+                    AND m.size <= ?2
+                  GROUP BY f.account_id, {LOGICAL_KEY_SQL}
+               )"
+        );
+        let (total, remaining): (i64, i64) =
+            conn.query_row(&sql, params![account_id, max_size as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        Ok((
+            u32::try_from(total.max(0))
+                .map_err(|_| Error::Backend("download total exceeds u32".into()))?,
+            u32::try_from(remaining.max(0))
+                .map_err(|_| Error::Backend("download remaining exceeds u32".into()))?,
+        ))
     }
 
     pub fn outbox_count(&self, account_id: &str) -> Result<u32> {
@@ -3488,15 +4295,463 @@ struct FolderCursor {
 
 /// Merge per-folder indexed scans into one global newest-first stream. This
 /// keeps the LIMIT local to each folder so SQLite never sorts the whole table.
+/// Local heuristic mailbox categories (Proton-compatible label IDs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnvelopeCategory {
+    Primary,
+    Social,
+    Promotions,
+    Newsletters,
+}
+
+impl EnvelopeCategory {
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            // Updates/transactions/legacy forum are folded into Primary.
+            "24" | "22" | "26" | "23" => Some(Self::Primary),
+            "20" => Some(Self::Social),
+            "21" => Some(Self::Promotions),
+            "25" => Some(Self::Newsletters),
+            _ => None,
+        }
+    }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Primary => "24",
+            Self::Social => "20",
+            Self::Promotions => "21",
+            Self::Newsletters => "25",
+        }
+    }
+}
+
+const CATEGORY_SOCIAL_PATTERNS: &[&str] = &[
+    "facebook.com",
+    "facebookmail.com",
+    "instagram.com",
+    "twitter.com",
+    "linkedin.com",
+    "pinterest.com",
+    "pinterestmail.com",
+    "reddit.com",
+    "tiktok.com",
+    "youtube.com",
+    "discord.com",
+    "discordapp.com",
+    "telegram.org",
+    "telegram.me",
+    "whatsapp.",
+    "snapchat.com",
+    "quora.com",
+    "meetup.com",
+    "nextdoor.com",
+    "strava.com",
+    "goodreads.com",
+    "threads.net",
+    "bsky.app",
+    "mastodon",
+    "flickr.com",
+    "vimeo.com",
+    "twitch.tv",
+    "tumblr.com",
+    "@x.com",
+];
+
+const CATEGORY_NEWSLETTER_PATTERNS: &[&str] = &[
+    "newsletter",
+    "digest",
+    "briefing",
+    "bulletin",
+    "substack.com",
+    "mailchi.mp",
+    "mailchimp",
+    "beehiiv",
+    "convertkit",
+    "tinyletter",
+    "buttondown",
+    "ghost.io",
+    "weekly roundup",
+    "weekly update",
+    "daily brief",
+    "this week in",
+    "morning brew",
+];
+
+const CATEGORY_PROMOTION_PATTERNS: &[&str] = &[
+    "promo",
+    "marketing",
+    "offers@",
+    "deals@",
+    "sales@",
+    "shop@",
+    "store@",
+    "% off",
+    "sale",
+    "discount",
+    "coupon",
+    "voucher",
+    "free shipping",
+    "limited time",
+    "shop now",
+    "buy now",
+    "clearance",
+    "black friday",
+    "cyber monday",
+    "save up to",
+    "special offer",
+    "special price",
+    "new arrivals",
+    "exclusive deal",
+    "giveaway",
+    "deal of the day",
+    "lowest price",
+    "flash sale",
+    "boxing day",
+    "free delivery",
+    "savings",
+];
+
+/// Transactional/order-lifecycle language wins over sender/domain promo
+/// heuristics, so a retail order delivery email stays in Primary.
+const CATEGORY_TRANSACTIONAL_PATTERNS: &[&str] = &[
+    "order delivery",
+    "order #",
+    "order number",
+    "order confirmation",
+    "order shipped",
+    "order dispatched",
+    "order status",
+    "your order",
+    "out for delivery",
+    "delivery confirmation",
+    "delivery update",
+    "delivery date",
+    "estimated delivery",
+    "your delivery",
+    "has shipped",
+    "has been shipped",
+    "tracking number",
+    "tracking link",
+    "track your",
+    "tax invoice",
+    "receipt",
+    "payment successful",
+    "payment received",
+    "refund",
+    "return request",
+    "verification code",
+    "one-time code",
+    "password reset",
+    "security alert",
+    "booking confirmation",
+    "reservation confirmation",
+    "itinerary",
+    "e-ticket",
+];
+
+/// Rust mirror of the adapter classification (cats must match the SQL
+/// predicate for list pages).
+fn category_for_text(from_json: &str, subject: &str) -> EnvelopeCategory {
+    category_for_joined(&from_json.to_lowercase(), &subject.to_lowercase())
+}
+
+fn category_for_joined(from: &str, subject: &str) -> EnvelopeCategory {
+    let has = |patterns: &[&str]| {
+        patterns
+            .iter()
+            .any(|pattern| from.contains(pattern) || subject.contains(pattern))
+    };
+    if has(CATEGORY_SOCIAL_PATTERNS) {
+        EnvelopeCategory::Social
+    } else if has(CATEGORY_NEWSLETTER_PATTERNS) {
+        EnvelopeCategory::Newsletters
+    } else if has(CATEGORY_TRANSACTIONAL_PATTERNS) {
+        EnvelopeCategory::Primary
+    } else if has(CATEGORY_PROMOTION_PATTERNS) {
+        EnvelopeCategory::Promotions
+    } else {
+        EnvelopeCategory::Primary
+    }
+}
+
+fn has_patterns(from_json: &str, subject: &str, patterns: &[&str]) -> bool {
+    let from = from_json.to_lowercase();
+    let subject = subject.to_lowercase();
+    patterns
+        .iter()
+        .any(|pattern| from.contains(pattern) || subject.contains(pattern))
+}
+
+fn sender_addr(from_json: &str) -> Option<String> {
+    serde_json::from_str::<Vec<Address>>(from_json)
+        .ok()
+        .and_then(|addresses| addresses.into_iter().next())
+        .map(|address| address.addr.to_lowercase())
+        .filter(|addr| !addr.is_empty())
+}
+
+#[derive(Debug, Default)]
+struct CategoryOverrides {
+    messages: HashMap<String, EnvelopeCategory>,
+    threads: HashMap<String, EnvelopeCategory>,
+    senders: HashMap<String, EnvelopeCategory>,
+}
+
+impl CategoryOverrides {
+    fn resolve_text(
+        &self,
+        from_json: &str,
+        subject: &str,
+        account_id: &str,
+        id: &str,
+        message_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> EnvelopeCategory {
+        let message_key = logical_key(account_id, id, message_id);
+        if let Some(category) = self.messages.get(&message_key) {
+            return *category;
+        }
+        if let Some(thread_id) = thread_id {
+            let thread_key = format!("{account_id}:{thread_id}");
+            if let Some(category) = self.threads.get(&thread_key) {
+                return *category;
+            }
+        }
+        if !self.senders.is_empty() {
+            if let Some(addr) = sender_addr(from_json) {
+                if let Some(category) = self.senders.get(&addr) {
+                    return *category;
+                }
+            }
+        }
+        category_for_text(from_json, subject)
+    }
+
+    fn resolve_envelope(
+        &self,
+        account_id: &str,
+        envelope: &Envelope,
+    ) -> EnvelopeCategory {
+        if let Some(category) = self
+            .messages
+            .get(&logical_key(
+                account_id,
+                &envelope.id,
+                envelope.message_id.as_deref(),
+            ))
+        {
+            return *category;
+        }
+        if let Some(thread_id) = envelope.thread_id.as_deref() {
+            if let Some(category) = self.threads.get(&format!("{account_id}:{thread_id}")) {
+                return *category;
+            }
+        }
+        if !self.senders.is_empty() {
+            if let Some(addr) = envelope
+                .from
+                .first()
+                .map(|address| address.addr.to_lowercase())
+            {
+                if let Some(category) = self.senders.get(&addr) {
+                    return *category;
+                }
+            }
+        }
+        let from = envelope
+            .from
+            .iter()
+            .map(|address| {
+                format!(
+                    "{} {}",
+                    address.name.clone().unwrap_or_default(),
+                    address.addr
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        category_for_joined(&from, &envelope.subject.to_lowercase())
+    }
+}
+
+fn load_category_overrides(conn: &Connection) -> Result<CategoryOverrides> {
+    let mut overrides = CategoryOverrides::default();
+    let mut stmt = conn.prepare("SELECT scope, key, category FROM category_overrides")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (scope, key, category_id) = row?;
+        let Some(category) = EnvelopeCategory::from_id(&category_id) else {
+            continue;
+        };
+        match scope.as_str() {
+            "message" => {
+                overrides.messages.insert(key, category);
+            }
+            "thread" => {
+                overrides.threads.insert(key, category);
+            }
+            "sender" => {
+                overrides.senders.insert(key.to_lowercase(), category);
+            }
+            _ => {}
+        }
+    }
+    Ok(overrides)
+}
+
+fn logical_key(account_id: &str, id: &str, message_id: Option<&str>) -> String {
+    let trimmed = message_id
+        .map(|value| value.trim().trim_matches(|c| c == '<' || c == '>'))
+        .filter(|value| !value.is_empty());
+    match trimmed {
+        Some(message_id) => format!("{account_id}:{message_id}"),
+        None => format!("{account_id}:{id}"),
+    }
+}
+
+/// Category counting scans once and classifies in Rust; the SQL OR-of-LIKE
+/// predicate is only used by list pages where the scan stops at one page.
+fn count_envelopes_with_category(
+    conn: &Connection,
+    folder_ids: &[String],
+    filter: EnvelopeFilter,
+) -> Result<u64> {
+    let Some(wanted) = filter.category else {
+        return Ok(0);
+    };
+    let overrides = load_category_overrides(conn)?;
+    let placeholders = vec!["?"; folder_ids.len()].join(",");
+    let mut sql = format!(
+        "SELECT m.id, m.message_id, m.thread_id, m.from_json, m.subject, m.flags_json, f.account_id
+           FROM messages m
+           JOIN folders f ON f.id = m.folder_id
+          WHERE m.folder_id IN ({placeholders})"
+    );
+    let mut binds: Vec<Value> = folder_ids
+        .iter()
+        .map(|id| Value::Text(id.clone()))
+        .collect();
+    if filter.unread_only {
+        sql.push_str(" AND instr(m.flags_json, '\"Seen\"') = 0");
+    }
+    if filter.read_only {
+        sql.push_str(" AND instr(m.flags_json, '\"Seen\"') > 0");
+    }
+    if filter.attachments_only {
+        sql.push_str(" AND m.has_attachment = 1");
+    }
+    if filter.starred_only {
+        sql.push_str(" AND m.flags_json LIKE '%\"Flagged\"%'");
+    }
+    if let Some(begin) = filter.begin {
+        sql.push_str(" AND COALESCE(m.received_at, 0) >= ?");
+        binds.push(Value::Integer(begin));
+    }
+    if let Some(end) = filter.end {
+        sql.push_str(" AND COALESCE(m.received_at, 0) < ?");
+        binds.push(Value::Integer(end));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(binds), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut seen = HashSet::new();
+    for row in rows {
+        let (id, message_id, thread_id, from_json, subject, _flags, account_id) = row?;
+        if overrides.resolve_text(
+            &from_json,
+            &subject,
+            &account_id,
+            &id,
+            message_id.as_deref(),
+            thread_id.as_deref(),
+        ) == wanted
+        {
+            seen.insert(logical_key(&account_id, &id, message_id.as_deref()));
+        }
+    }
+    Ok(seen.len() as u64)
+}
+
+fn category_pattern_match(patterns: &[&str]) -> String {
+    patterns
+        .iter()
+        .flat_map(|pattern| {
+            [
+                format!("instr(lower(m.from_json), '{pattern}') > 0"),
+                format!("instr(lower(m.subject), '{pattern}') > 0"),
+            ]
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// SQL predicate matching the shared adapter classification. Categories are
+/// ordered Social, Newsletters, Promotions, Primary so each mail belongs to
+/// exactly one category.
+pub fn category_where(category: EnvelopeCategory) -> String {
+    let social = category_pattern_match(CATEGORY_SOCIAL_PATTERNS);
+    let newsletter = category_pattern_match(CATEGORY_NEWSLETTER_PATTERNS);
+    let transactional = category_pattern_match(CATEGORY_TRANSACTIONAL_PATTERNS);
+    let promotion = category_pattern_match(CATEGORY_PROMOTION_PATTERNS);
+    match category {
+        EnvelopeCategory::Social => format!("({social})"),
+        EnvelopeCategory::Newsletters => {
+            format!("NOT ({social}) AND ({newsletter})")
+        }
+        EnvelopeCategory::Promotions => {
+            format!("NOT ({social}) AND NOT ({newsletter}) AND NOT ({transactional}) AND ({promotion})")
+        }
+        EnvelopeCategory::Primary => {
+            format!(
+                "NOT ({social}) AND NOT ({newsletter}) AND NOT (NOT ({transactional}) AND ({promotion}))"
+            )
+        }
+    }
+}
+
+/// Server-side envelope list filters shared by pagination and counts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EnvelopeFilter {
+    pub unread_only: bool,
+    pub read_only: bool,
+    pub attachments_only: bool,
+    pub starred_only: bool,
+    pub category: Option<EnvelopeCategory>,
+    pub begin: Option<i64>,
+    pub end: Option<i64>,
+}
+
 struct EnvelopeScanner<'a> {
     conn: &'a Connection,
     cursors: Vec<FolderCursor>,
     batch: usize,
-    unread_only: bool,
+    filter: EnvelopeFilter,
 }
 
 impl<'a> EnvelopeScanner<'a> {
-    fn new(conn: &'a Connection, folder_ids: &[String], batch: usize, unread_only: bool) -> Self {
+    fn new_range(
+        conn: &'a Connection,
+        folder_ids: &[String],
+        batch: usize,
+        filter: EnvelopeFilter,
+    ) -> Self {
         Self {
             conn,
             cursors: folder_ids
@@ -3509,7 +4764,7 @@ impl<'a> EnvelopeScanner<'a> {
                 })
                 .collect(),
             batch: batch.clamp(1, ENVELOPE_SCAN_CHUNK),
-            unread_only,
+            filter,
         }
     }
 
@@ -3522,7 +4777,7 @@ impl<'a> EnvelopeScanner<'a> {
                     &cursor.folder_id,
                     self.batch,
                     cursor.row_offset,
-                    self.unread_only,
+                    self.filter,
                 )?;
                 cursor.row_offset = cursor.row_offset.saturating_add(rows.len());
                 if rows.is_empty() {
@@ -3558,37 +4813,44 @@ fn scan_folder_chunk(
     folder_id: &str,
     limit: usize,
     offset: usize,
-    unread_only: bool,
+    filter: EnvelopeFilter,
 ) -> Result<Vec<ScannedEnvelope>> {
-    // Push the unread filter into SQL. Without it a sparse-unread page scans
-    // every envelope in the folder and hydrates label copies for rows that
-    // are then discarded (hundreds of ms at 20k rows; enough to stall the
-    // UI thread).
-    let sql = if unread_only {
+    // Push the filters into SQL so sparse pages don't scan and hydrate rows
+    // that will be discarded.
+    let mut sql = String::from(
         r#"SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
                   m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
                   m.keywords_json, m.has_attachment, f.account_id, m.rowid
              FROM messages m
              JOIN folders f ON f.id = m.folder_id
-            WHERE m.folder_id = ?
-              AND instr(m.flags_json, '"Seen"') = 0
-            ORDER BY m.received_at DESC, m.rowid DESC
-            LIMIT ? OFFSET ?"#
-    } else {
-        r#"SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
-                  m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
-                  m.keywords_json, m.has_attachment, f.account_id, m.rowid
-             FROM messages m
-             JOIN folders f ON f.id = m.folder_id
-            WHERE m.folder_id = ?
-            ORDER BY m.received_at DESC, m.rowid DESC
-            LIMIT ? OFFSET ?"#
-    };
-    let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt.query_map(
-        params![folder_id, limit as i64, offset as i64],
-        read_envelope_row,
-    )?;
+            WHERE m.folder_id = ?"#,
+    );
+    let mut binds: Vec<Value> = vec![Value::Text(folder_id.to_string())];
+    if filter.unread_only {
+        sql.push_str(" AND instr(m.flags_json, '\"Seen\"') = 0");
+    }
+    if filter.read_only {
+        sql.push_str(" AND instr(m.flags_json, '\"Seen\"') > 0");
+    }
+    if filter.attachments_only {
+        sql.push_str(" AND m.has_attachment = 1");
+    }
+    if filter.starred_only {
+        sql.push_str(" AND m.flags_json LIKE '%\"Flagged\"%'");
+    }
+    if let Some(begin) = filter.begin {
+        sql.push_str(" AND COALESCE(m.received_at, 0) >= ?");
+        binds.push(Value::Integer(begin));
+    }
+    if let Some(end) = filter.end {
+        sql.push_str(" AND COALESCE(m.received_at, 0) < ?");
+        binds.push(Value::Integer(end));
+    }
+    sql.push_str(" ORDER BY m.received_at DESC, m.rowid DESC LIMIT ? OFFSET ?");
+    binds.push(Value::Integer(limit as i64));
+    binds.push(Value::Integer(offset as i64));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(binds), read_envelope_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -4137,6 +5399,436 @@ mod tests {
             .unwrap();
         assert_eq!(merged.sources.len(), 1, "surviving source retained");
         assert_eq!(merged.sources[0].mailbox_id, folder);
+    }
+
+    #[test]
+    fn security_stats_upsert_per_message_and_group_by_account() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = store.upsert_account("alice", "Alice", "alice@example.org").unwrap();
+        let bob = store.upsert_account("bob", "Bob", "bob@example.org").unwrap();
+
+        let first = MessageSecurityAnalysis {
+            trackers_blocked: 2,
+            links_cleaned: 1,
+            ..Default::default()
+        };
+        store
+            .record_message_security(&alice, "msg-1", &first)
+            .unwrap();
+        // Reopening the same message must not double-count.
+        store
+            .record_message_security(&alice, "msg-1", &first)
+            .unwrap();
+        let second = MessageSecurityAnalysis {
+            trackers_blocked: 3,
+            links_cleaned: 4,
+            ..Default::default()
+        };
+        store
+            .record_message_security(&alice, "msg-2", &second)
+            .unwrap();
+
+        let stats = store.security_stats().unwrap();
+        assert_eq!(stats.len(), 2);
+        let alice_stats = stats.iter().find(|s| s.account_db_id == alice).unwrap();
+        assert_eq!(alice_stats.trackers_blocked, 5);
+        assert_eq!(alice_stats.links_cleaned, 5);
+        assert_eq!(alice_stats.messages_opened, 2);
+        let bob_stats = stats.iter().find(|s| s.account_db_id == bob).unwrap();
+        assert_eq!(bob_stats.trackers_blocked, 0);
+        assert_eq!(bob_stats.messages_opened, 0);
+
+        store.delete_message_security(&alice, "msg-2").unwrap();
+        let stats = store.security_stats().unwrap();
+        let alice_stats = stats.iter().find(|s| s.account_db_id == alice).unwrap();
+        assert_eq!(alice_stats.trackers_blocked, 2);
+        assert_eq!(alice_stats.messages_opened, 1);
+    }
+
+    #[test]
+    fn mail_date_counts_and_range_filter_by_inbox_and_account() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = store.upsert_account("alice", "Alice", "alice@example.org").unwrap();
+        let bob = store.upsert_account("bob", "Bob", "bob@example.org").unwrap();
+        let inbox = store.upsert_folder(&alice, "INBOX", MailboxRole::Inbox).unwrap();
+        let sent = store.upsert_folder(&alice, "Sent", MailboxRole::Sent).unwrap();
+        let bob_inbox = store.upsert_folder(&bob, "INBOX", MailboxRole::Inbox).unwrap();
+
+        let mut e1 = make_envelope(1, "alice day");
+        e1.mailbox_id = inbox.clone();
+        e1.received_at = Some(1000);
+        e1.message_id = Some("<day1@example.org>".into());
+        store.upsert_envelope(&inbox, &e1).unwrap();
+
+        let mut e2 = make_envelope(2, "alice next day");
+        e2.mailbox_id = inbox.clone();
+        e2.received_at = Some(1600);
+        e2.message_id = Some("<day2@example.org>".into());
+        store.upsert_envelope(&inbox, &e2).unwrap();
+
+        let mut sent_mail = make_envelope(1, "sent same time");
+        sent_mail.mailbox_id = sent.clone();
+        sent_mail.received_at = Some(1000);
+        sent_mail.message_id = Some("<sent1@example.org>".into());
+        store.upsert_envelope(&sent, &sent_mail).unwrap();
+
+        let mut bob_mail = make_envelope(1, "bob day");
+        bob_mail.mailbox_id = bob_inbox.clone();
+        bob_mail.received_at = Some(1100);
+        bob_mail.message_id = Some("<bob1@example.org>".into());
+        store.upsert_envelope(&bob_inbox, &bob_mail).unwrap();
+
+        let counts = store.mail_date_counts(900, 1500, false).unwrap();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts.iter().find(|(id, _, _)| id == &alice).unwrap().2, 1);
+        assert_eq!(counts.iter().find(|(id, _, _)| id == &bob).unwrap().2, 1);
+
+        let page = store
+            .list_envelopes_in_folders_range(&[inbox.clone()], 1, 50, false, Some(900), Some(1500))
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].subject, "alice day");
+        assert_eq!(
+            store
+                .count_envelopes_in_folders_range(&[inbox.clone()], Some(900), Some(1500), false)
+                .unwrap(),
+            1
+        );
+
+        let unread = store
+            .list_envelopes_in_folders_range(&[inbox.clone()], 1, 50, true, Some(900), Some(1500))
+            .unwrap();
+        assert_eq!(unread.len(), 1);
+
+        let mut seen = e1;
+        seen.flags = vec![Flag::Seen];
+        seen.received_at = Some(1000);
+        store.upsert_envelope(&inbox, &seen).unwrap();
+        assert_eq!(store.mail_date_counts(900, 1500, true).unwrap().len(), 1); // bob only
+        let unread = store
+            .list_envelopes_in_folders_range(&[inbox.clone()], 1, 50, true, Some(900), Some(1500))
+            .unwrap();
+        assert!(unread.is_empty());
+    }
+
+    #[test]
+    fn envelope_filters_match_count_and_paginate() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.upsert_account("alice", "Alice", "alice@example.org").unwrap();
+        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+
+        let mut with_file = make_envelope(1, "with file");
+        with_file.mailbox_id = inbox.clone();
+        with_file.received_at = Some(4000);
+        with_file.message_id = Some("<file1@example.org>".into());
+        with_file.has_attachment = true;
+        store.upsert_envelope(&inbox, &with_file).unwrap();
+
+        let mut flagged_file = make_envelope(2, "flagged file");
+        flagged_file.mailbox_id = inbox.clone();
+        flagged_file.received_at = Some(3000);
+        flagged_file.message_id = Some("<file2@example.org>".into());
+        flagged_file.has_attachment = true;
+        flagged_file.flags = vec![Flag::Seen, Flag::Flagged];
+        store.upsert_envelope(&inbox, &flagged_file).unwrap();
+
+        let mut plain = make_envelope(3, "plain seen");
+        plain.mailbox_id = inbox.clone();
+        plain.received_at = Some(2000);
+        plain.message_id = Some("<plain@example.org>".into());
+        plain.flags = vec![Flag::Seen];
+        store.upsert_envelope(&inbox, &plain).unwrap();
+
+        let base = EnvelopeFilter {
+            attachments_only: true,
+            ..EnvelopeFilter::default()
+        };
+        let page = store
+            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 1, base)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].subject, "with file");
+        assert_eq!(
+            store
+                .count_envelopes_in_folders_filtered(&[inbox.clone()], base)
+                .unwrap(),
+            2
+        );
+
+        let flagged_and_file = EnvelopeFilter {
+            attachments_only: true,
+            starred_only: true,
+            ..EnvelopeFilter::default()
+        };
+        let page = store
+            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 50, flagged_and_file)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].subject, "flagged file");
+
+        let read = EnvelopeFilter {
+            read_only: true,
+            ..EnvelopeFilter::default()
+        };
+        let page = store
+            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 50, read)
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(
+            store
+                .count_envelopes_in_folders_filtered(&[inbox.clone()], read)
+                .unwrap(),
+            2
+        );
+
+        let unread = EnvelopeFilter {
+            unread_only: true,
+            ..EnvelopeFilter::default()
+        };
+        let page = store
+            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 50, unread)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].subject, "with file");
+    }
+
+    #[test]
+    fn category_filter_and_counts_match_each_inbox_message() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
+        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+
+        let cases = [
+            (1u32, "Your friend posted", "notifications@linkedin.com"),
+            (2, "50% off sale", "marketing@shop.example"),
+            (3, "Weekly digest", "newsletter@substack.com"),
+            (4, "Invoice attached", "billing@example.org"),
+        ];
+        for (uid, subject, addr) in cases {
+            let mut env = make_envelope(uid, subject);
+            env.mailbox_id = inbox.clone();
+            env.from = vec![Address {
+                name: None,
+                addr: addr.into(),
+            }];
+            if uid == 4 {
+                env.flags = vec![Flag::Seen];
+            }
+            store.upsert_envelope(&inbox, &env).unwrap();
+        }
+
+        let expected = [
+            (EnvelopeCategory::Primary, "Invoice attached"),
+            (EnvelopeCategory::Social, "Your friend posted"),
+            (EnvelopeCategory::Promotions, "50% off sale"),
+            (EnvelopeCategory::Newsletters, "Weekly digest"),
+        ];
+        for (category, subject) in expected {
+            let page = store
+                .list_envelopes_in_folders_filtered(
+                    &[inbox.clone()],
+                    1,
+                    50,
+                    EnvelopeFilter {
+                        category: Some(category),
+                        ..EnvelopeFilter::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(page.len(), 1, "{category:?}");
+            assert_eq!(page[0].subject, subject);
+            assert_eq!(
+                store
+                    .count_envelopes_in_folders_filtered(
+                        &[inbox.clone()],
+                        EnvelopeFilter {
+                            category: Some(category),
+                            ..EnvelopeFilter::default()
+                        },
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+
+        let counts = store.category_counts(&[inbox.clone()]).unwrap();
+        assert_eq!(counts.len(), 4);
+        let find = |id: &str| counts.iter().find(|(value, _, _)| value == id).unwrap();
+        assert_eq!((find("24").1, find("24").2), (1, 0));
+        assert_eq!((find("20").1, find("20").2), (1, 1));
+        assert_eq!((find("21").1, find("21").2), (1, 1));
+        assert_eq!((find("25").1, find("25").2), (1, 1));
+        assert_eq!(store.search_count_category("Invoice", EnvelopeCategory::Primary).unwrap(), 1);
+        assert_eq!(store.search_count_category("Invoice", EnvelopeCategory::Social).unwrap(), 0);
+    }
+
+    #[test]
+    fn retail_order_delivery_stays_primary_while_sale_is_promotion() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
+        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+        let cases = [
+            (1u32, "Order Delivery", "orders@takealot.com"),
+            (2, "Your order has shipped", "marketing@takealot.com"),
+            (3, "Black Friday sale: 50% off", "marketing@takealot.com"),
+        ];
+        for (uid, subject, addr) in cases {
+            let mut env = make_envelope(uid, subject);
+            env.mailbox_id = inbox.clone();
+            env.from = vec![Address {
+                name: None,
+                addr: addr.into(),
+            }];
+            store.upsert_envelope(&inbox, &env).unwrap();
+        }
+        let list = |category| {
+            store
+                .list_envelopes_in_folders_filtered(
+                    &[inbox.clone()],
+                    1,
+                    50,
+                    EnvelopeFilter {
+                        category: Some(category),
+                        ..EnvelopeFilter::default()
+                    },
+                )
+                .unwrap()
+                .into_iter()
+                .map(|env| env.subject)
+                .collect::<Vec<_>>()
+        };
+        let primary = list(EnvelopeCategory::Primary);
+        assert!(primary.contains(&"Order Delivery".to_string()));
+        assert!(primary.contains(&"Your order has shipped".to_string()));
+        assert_eq!(list(EnvelopeCategory::Promotions), vec!["Black Friday sale: 50% off"]);
+    }
+
+    #[test]
+    fn category_overrides_persist_move_and_learn_sender_rule() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
+        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+        let mut first = make_envelope(1, "Try Grok Bot for $1");
+        first.mailbox_id = inbox.clone();
+        first.from = vec![Address {
+            name: Some("Grok Bot".into()),
+            addr: "updates@email.grok.com".into(),
+        }];
+        store.upsert_envelope(&inbox, &first).unwrap();
+
+        let list_promotions = || {
+            store
+                .list_envelopes_in_folders_filtered(
+                    &[inbox.clone()],
+                    1,
+                    50,
+                    EnvelopeFilter {
+                        category: Some(EnvelopeCategory::Promotions),
+                        ..EnvelopeFilter::default()
+                    },
+                )
+                .unwrap()
+        };
+        assert!(list_promotions().is_empty());
+
+        let updated = store
+            .set_category_overrides(
+                &[(inbox.clone(), 1, None)],
+                EnvelopeCategory::Promotions,
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(list_promotions().len(), 1);
+
+        // A future message from the same sender inherits the learned choice.
+        let mut second = make_envelope(2, "Welcome to your new workspace");
+        second.mailbox_id = inbox.clone();
+        second.message_id = Some("<m2@example.org>".into());
+        second.thread_id = Some("<m2@example.org>".into());
+        second.from = vec![Address {
+            name: Some("Grok Bot".into()),
+            addr: "updates@email.grok.com".into(),
+        }];
+        store.upsert_envelope(&inbox, &second).unwrap();
+        assert_eq!(list_promotions().len(), 2);
+
+        // Transactional order mail moved to Primary must not learn a
+        // sender-wide Primary rule that would bury future promotions.
+        let mut order = make_envelope(3, "Order Delivery");
+        order.mailbox_id = inbox.clone();
+        order.message_id = Some("<m3@example.org>".into());
+        order.thread_id = Some("<m3@example.org>".into());
+        order.from = vec![Address {
+            name: Some("Takealot".into()),
+            addr: "orders@takealot.com".into(),
+        }];
+        store.upsert_envelope(&inbox, &order).unwrap();
+        store
+            .set_category_overrides(
+                &[(inbox.clone(), 3, Some("thread-3".into()))],
+                EnvelopeCategory::Primary,
+            )
+            .unwrap();
+        let overrides = store.list_category_overrides().unwrap();
+        assert!(!overrides
+            .iter()
+            .any(|(scope, key, _)| scope == "sender" && key == "orders@takealot.com"));
+        assert!(overrides
+            .iter()
+            .any(|(scope, key, category)| scope == "thread"
+                && *key == format!("{account}:thread-3")
+                && category == "24"));
+    }
+
+    #[test]
+    fn downloadable_counts_mirror_uncached_display_eligibility() {
+        let (store, account, folder) = fixture();
+        let max_size = 8 * 1024 * 1024u32;
+        store
+            .conn()
+            .unwrap()
+            .execute("UPDATE messages SET received_at = 1000", [])
+            .unwrap();
+
+        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (3, 3));
+        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 3);
+
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO message_cache (message_id, parsed_json, cached_at)
+                 SELECT id, '{}', 1 FROM messages WHERE server_uid = 1",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET blob_hash = 'blob' WHERE server_uid = 2",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (3, 1));
+        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 1);
+
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET size = ?1 WHERE server_uid = 3",
+                params![max_size as i64 + 1],
+            )
+            .unwrap();
+        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (2, 0));
+        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 0);
+
+        let mut undated = make_envelope(4, "undated");
+        undated.mailbox_id = folder.clone();
+        store.upsert_envelope(&folder, &undated).unwrap();
+        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (2, 0));
+        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 0);
     }
 
     #[test]

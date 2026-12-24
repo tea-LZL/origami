@@ -1,0 +1,150 @@
+import { transformStylesheet } from './transformStylesheet';
+
+describe('transformStylesheet', () => {
+    let element: Element;
+
+    beforeEach(() => {
+        element = document.body;
+    });
+
+    it('should replace fixed position with inherit in style tags', () => {
+        element.innerHTML = '<style>div { position: fixed; }</style>';
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toContain('div { position: inherit !important; }');
+    });
+
+    it('should replace sticky position with inherit in style tags', () => {
+        element.innerHTML = '<style>div { position: sticky; }</style>';
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toContain('div { position: inherit !important; }');
+    });
+
+    it('should not change style content if there is no fixed position', () => {
+        element.innerHTML = '<style>div { position: absolute; }</style>';
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toBe('div { position: absolute; }');
+    });
+
+    it('should handle multiple style tags', () => {
+        element.innerHTML = `
+            <style>div { position: fixed; }</style>
+            <style>span { position: fixed; }</style>
+        `;
+        transformStylesheet(element);
+        const styleTags = element.querySelectorAll('style');
+
+        expect(styleTags[0].textContent).toBe('div { position: inherit !important; }');
+        expect(styleTags[1].textContent).toBe('span { position: inherit !important; }');
+    });
+
+    it('should remove height-dependent media queries', () => {
+        element.innerHTML = `
+        <style>
+            article { padding: 1rem; }
+
+            @media (height >= 960px) {
+                article { font-size: 2rem; }
+            }
+
+            @media screen and (min-height: 768px) {
+                article { font-size: 3rem; }
+            }
+
+            @media (max-height: 768px) {
+                article { font-size: 4rem; }
+            }
+        </style>
+        `;
+
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toBe('article { padding: 1rem; }\n');
+    });
+
+    it('should remove height-dependant container queries', () => {
+        element.innerHTML = `
+        <style>
+            article { padding: 1rem; }
+
+            @container (height >= 960px) {
+                article { font-size: 2rem; }
+            }
+
+            @container screen and (min-height: 768px) {
+                article { font-size: 3rem; }
+            }
+
+            @container (max-height: 768px) {
+                article { font-size: 4rem; }
+            }
+        </style>
+        `;
+
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toBe('article { padding: 1rem; }\n');
+    });
+
+    it('should neutralize a </style> breakout re-introduced when reconstructing height-query styles', () => {
+        element.innerHTML = `
+        <style>
+            .x { content: "</style><img src=x onerror=alert(1)>"; }
+
+            @media (max-height: 768px) {
+                article { font-size: 4rem; }
+            }
+        </style>
+        `;
+
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+
+        expect(styleTag?.textContent).not.toContain('</');
+    });
+
+    it('removes grey page/body wrapper backgrounds while keeping content styles', () => {
+        element.innerHTML = `
+            <style>
+                body, #bodyTable { background-color: #DEE0E2; color: #111; }
+                #bodyCell { border-top: 4px solid #BBBBBB; padding: 20px; }
+                .card { background-color: #fff; }
+            </style>
+            <table id="bodyTable" bgcolor="#DEE0E2" style="background-color: #DEE0E2">
+                <tr><td id="bodyCell" style="border-top: 4px solid #BBBBBB"><div class="card">Content</div></td></tr>
+            </table>
+        `;
+
+        transformStylesheet(element);
+
+        const styleText = element.querySelector('style')?.textContent ?? '';
+        expect(styleText).not.toContain('#DEE0E2');
+        expect(styleText).not.toContain('#BBBBBB');
+        expect(styleText).not.toContain('border-top');
+        expect(styleText).toContain('color: #111');
+        expect(styleText).toContain('padding: 20px');
+        expect(styleText).toContain('background-color: #fff');
+
+        const table = element.querySelector('#bodyTable') as HTMLElement;
+        expect(table.getAttribute('bgcolor')).toBeNull();
+        expect(table.style.backgroundColor).toBe('');
+
+        const cell = element.querySelector('#bodyCell') as HTMLElement;
+        expect(cell.style.borderTop).toBe('');
+    });
+
+    it('should replace min-height: 100vh with min-height: auto', () => {
+        element.innerHTML = '<style>div { min-height: 100vh; }</style>';
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toBe('div { min-height: auto; }');
+    });
+    it('should replace min-height: 100vh with min-block-size: auto', () => {
+        element.innerHTML = '<style>div { min-block-size: 100vh; }</style>';
+        transformStylesheet(element);
+        const styleTag = element.querySelector('style');
+        expect(styleTag?.textContent).toBe('div { min-block-size: auto; }');
+    });
+});

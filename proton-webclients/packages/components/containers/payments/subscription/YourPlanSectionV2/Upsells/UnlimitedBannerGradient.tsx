@@ -1,0 +1,413 @@
+import { type ReactNode, useRef, useState } from 'react';
+
+import { c } from 'ttag';
+
+import { usePlans } from '@proton/account/plans/hooks';
+import { Button } from '@proton/atoms/Button/Button';
+import { DashboardCard, DashboardCardContent, DashboardCardImage } from '@proton/atoms/DashboardCard/DashboardCard';
+import { DashboardGrid, DashboardGridSectionHeader } from '@proton/atoms/DashboardGrid/DashboardGrid';
+import { usePopper } from '@proton/atoms/Popper/usePopper';
+import { IcChevronRight } from '@proton/icons/icons/IcChevronRight';
+import { getStorageFeature, getSyncAndBackupFeature, getVersionHistory } from '@proton/payments-hooks/features/drive';
+import type { PlanCardFeatureDefinition } from '@proton/payments-hooks/features/interface';
+import {
+    getFoldersAndLabelsFeature,
+    getNAddressesFeature,
+    getNDomainsFeature,
+} from '@proton/payments-hooks/features/mail';
+import {
+    PASS_PLUS_VAULTS,
+    get2FAAuthenticator,
+    getHideMyEmailAliases,
+    getVaults,
+} from '@proton/payments-hooks/features/pass';
+import { useSubscriptionModalRaw } from '@proton/payments-hooks/subscription/subscriptionModalContext';
+import { usePreferredPlansMap } from '@proton/payments-hooks/ui/hooks/usePreferredPlansMap';
+import { CYCLE, PLANS, PLAN_NAMES } from '@proton/payments/core/constants';
+import { getSimplePriceString } from '@proton/payments/core/price-format';
+import { getPricePerCycle } from '@proton/payments/core/price-helpers';
+import { getNormalCycleFromCustomCycle } from '@proton/payments/core/subscription/helpers';
+import type { Subscription } from '@proton/payments/core/subscription/interface';
+import { getPlanByName } from '@proton/payments/core/subscription/plans-map-wrapper';
+import { SUBSCRIPTION_STEPS } from '@proton/payments/core/subscription/subscription-modal-constants';
+import { getAppName } from '@proton/shared/lib/apps/helper';
+import type { APP_NAMES } from '@proton/shared/lib/constants';
+import {
+    APPS,
+    BRAND_NAME,
+    CALENDAR_SHORT_APP_NAME,
+    DASHBOARD_UPSELL_PATHS,
+    DRIVE_SHORT_APP_NAME,
+    MAIL_SHORT_APP_NAME,
+    PASS_SHORT_APP_NAME,
+    VPN_SHORT_APP_NAME,
+} from '@proton/shared/lib/constants';
+import { everythingInPlanOrAppNameText } from '@proton/shared/lib/i18n/ttag';
+import type { FreePlanDefault, PlansMap } from '@proton/shared/lib/payments/plan/interface';
+import isTruthy from '@proton/utils/isTruthy';
+
+import DriveLogo from '../../../../../components/logo/DriveLogo';
+import MailLogo from '../../../../../components/logo/MailLogo';
+import PassLogo from '../../../../../components/logo/PassLogo';
+import VpnLogo from '../../../../../components/logo/VpnLogo';
+import Price from '../../../../../components/price/Price';
+import getBoldFormattedText from '../../../../../helpers/getBoldFormattedText';
+import { PlanCardFeatureList } from '../../PlanCardFeatures';
+import type { GetPlanUpsellArgs, MaybeUpsell } from '../../helpers/dashboard-upsells';
+import { defaultUpsellCycleB2C, getUpsell } from '../../helpers/dashboard-upsells';
+import UpsellPanelsV2 from '../../panels/UpsellPanelsV2';
+import { PlanIcon } from '../PlanIcon';
+import PlanIconName from '../PlanIconName';
+import type { UpsellSectionProps, UpsellsHook } from '../YourPlanUpsellsSectionV2';
+import { getBillingCycleText, getDashboardUpsellTitle } from '../helpers';
+import driveImage from '../images/drive.jpg';
+import mailImage from '../images/mail.jpg';
+import passImage from '../images/pass.jpg';
+import vpnImage from '../images/vpn.jpg';
+import UpsellMultiBox from './UpsellMultiBox';
+import { useSubscriptionPriceComparison } from './helper';
+
+const getBundleUpsell = ({ plansMap, openSubscriptionModal, app, ...rest }: GetPlanUpsellArgs): MaybeUpsell => {
+    const plan = PLANS.BUNDLE;
+
+    return getUpsell({
+        plan,
+        plansMap,
+        features: [],
+        app,
+        upsellPath: DASHBOARD_UPSELL_PATHS.UNLIMITED,
+        title: rest.title,
+        customCycle: rest.customCycle || defaultUpsellCycleB2C,
+        description: '',
+        onUpgrade: () =>
+            openSubscriptionModal({
+                cycle: rest.customCycle || defaultUpsellCycleB2C,
+                plan,
+                step: SUBSCRIPTION_STEPS.CHECKOUT,
+                disablePlanSelection: true,
+            }),
+        ...rest,
+    });
+};
+
+interface CardProps {
+    name: APP_NAMES;
+    logo: ReactNode;
+    text: () => string;
+    popoverImage: string;
+    features: PlanCardFeatureDefinition[];
+}
+
+const cards = (plansMap: PlansMap, freePlan: FreePlanDefault): CardProps[] => {
+    const plan = PLANS.BUNDLE;
+
+    return [
+        {
+            name: APPS.PROTONMAIL,
+            logo: <MailLogo scale={0.66} />,
+            text: () => c('Plan card').t`Secure email that protects your privacy`,
+            popoverImage: mailImage,
+            features: [
+                getNAddressesFeature({ n: plansMap[plan]?.MaxAddresses || 15 }),
+                getNDomainsFeature({ n: plansMap[plan]?.MaxDomains || 0 }),
+                getFoldersAndLabelsFeature('unlimited'),
+            ],
+        },
+        {
+            name: APPS.PROTONDRIVE,
+            logo: <DriveLogo scale={0.66} />,
+            text: () => c('Plan card').t`Encrypted cloud storage for photos and files`,
+            popoverImage: driveImage,
+            features: [
+                getStorageFeature(plansMap[plan]?.MaxSpace ?? 536870912000, { subtext: true, freePlan }),
+                getSyncAndBackupFeature(),
+                getVersionHistory(),
+            ],
+        },
+        {
+            name: APPS.PROTONVPN_SETTINGS,
+            logo: <VpnLogo scale={0.66} />,
+            text: () => c('Plan card').t`Your gateway to online freedom`,
+            popoverImage: vpnImage,
+            features: [
+                {
+                    id: 'everything-in-plan',
+                    text: everythingInPlanOrAppNameText(PLAN_NAMES[PLANS.VPN2024]),
+                    included: true,
+                },
+            ],
+        },
+        {
+            name: APPS.PROTONPASS,
+            logo: <PassLogo scale={0.66} />,
+            text: () => c('Plan card').t`Password manager with identity protection`,
+            popoverImage: passImage,
+            features: [getVaults(PASS_PLUS_VAULTS), getHideMyEmailAliases('unlimited'), get2FAAuthenticator(true)],
+        },
+    ];
+};
+
+const PopoverCard = ({ card }: { card: CardProps }) => {
+    const [isOpen, setIsOpen] = useState(false);
+    const anchorRef = useRef<HTMLLIElement>(null);
+    const { floating, position, arrow } = usePopper({
+        reference: {
+            mode: 'element',
+            value: anchorRef.current,
+        },
+        isOpen,
+        originalPlacement: 'top',
+        availablePlacements: ['top', 'bottom'],
+        offset: -10,
+    });
+
+    const handleMouseEnter = () => setIsOpen(true);
+    const handleMouseLeave = () => setIsOpen(false);
+
+    return (
+        <>
+            <li
+                ref={anchorRef}
+                className="UpsellMultiBox-product-cards m-0 rounded-lg w-full flex flex-column gap-1 p-4 cursor-pointer"
+                onMouseEnter={handleMouseEnter}
+                onMouseLeave={handleMouseLeave}
+            >
+                {card.logo}
+                <span className="text-semibold">{card.text()}</span>
+            </li>
+
+            {isOpen && (
+                <div
+                    ref={floating}
+                    style={{ ...position, ...arrow }}
+                    className="UpsellMultiBox-popover rounded-lg shadow-lg bg-white p-4 pointer-events-none"
+                >
+                    <DashboardCard rounded="lg" className="shadow-lifted">
+                        <DashboardCardImage>
+                            <img
+                                src={card.popoverImage}
+                                alt=""
+                                className="w-custom h-custom"
+                                style={{ '--w-custom': '400px', '--h-custom': '225px', aspectRatio: '400/225' }}
+                            />
+                        </DashboardCardImage>
+                        <DashboardCardContent>
+                            <>
+                                <h4 className="mt-0 mb-3 text-2xl text-semibold">{getAppName(card.name)}</h4>
+                                <PlanCardFeatureList
+                                    features={card.features}
+                                    tooltip={false}
+                                    odd={false}
+                                    margin={false}
+                                    className="gap-2"
+                                />
+                            </>
+                        </DashboardCardContent>
+                    </DashboardCard>
+                </div>
+            )}
+        </>
+    );
+};
+
+const UnlimitedProductCards = ({ plansMap, freePlan }: { plansMap: PlansMap; freePlan: FreePlanDefault }) => {
+    return (
+        <ul className="unstyled m-0 flex flex-column lg:flex-row flex-nowrap gap-4">
+            {cards(plansMap, freePlan).map((card) => (
+                <PopoverCard key={card.name} card={card} />
+            ))}
+        </ul>
+    );
+};
+
+export const useUnlimitedBannerGradientUpsells = ({
+    app,
+    plansMap,
+    freePlan,
+    show24MonthPlan,
+    user,
+}: UpsellSectionProps): UpsellsHook => {
+    const openSubscriptionModal = useSubscriptionModalRaw();
+
+    const handleExplorePlans = () => {
+        void openSubscriptionModal({
+            step: SUBSCRIPTION_STEPS.PLAN_SELECTION,
+        });
+    };
+
+    const upsellsPayload: GetPlanUpsellArgs = {
+        app,
+        plansMap,
+        freePlan,
+        openSubscriptionModal,
+    };
+
+    const upsells = [
+        getBundleUpsell({
+            ...upsellsPayload,
+            customCycle: CYCLE.MONTHLY,
+            highlightPrice: true,
+            title: getDashboardUpsellTitle(CYCLE.MONTHLY),
+        }),
+        getBundleUpsell({
+            ...upsellsPayload,
+            customCycle: CYCLE.YEARLY,
+            highlightPrice: true,
+            title: getDashboardUpsellTitle(CYCLE.YEARLY),
+            isRecommended: !show24MonthPlan,
+        }),
+        show24MonthPlan &&
+            getBundleUpsell({
+                ...upsellsPayload,
+                customCycle: CYCLE.TWO_YEARS,
+                highlightPrice: true,
+                title: getDashboardUpsellTitle(CYCLE.TWO_YEARS),
+                isRecommended: true,
+            }),
+    ].filter(isTruthy);
+
+    return { upsells, handleExplorePlans, plansMap, freePlan, user };
+};
+
+interface Props extends UpsellsHook {
+    showProductCards?: boolean;
+    showUpsellPanels: boolean;
+    showDiscoverButton?: boolean;
+    showUpsellHeader?: boolean;
+    gridSectionHeaderCopy?: string;
+    gridSectionSubTitleCopy?: string;
+    subscription?: Subscription;
+    app: APP_NAMES;
+}
+
+const UnlimitedBannerGradient = ({
+    showProductCards = false,
+    showUpsellPanels = false,
+    showDiscoverButton = true,
+    showUpsellHeader = false,
+    gridSectionHeaderCopy,
+    gridSectionSubTitleCopy,
+    subscription,
+    upsells,
+    handleExplorePlans,
+    plansMap,
+    freePlan,
+    app,
+}: Props) => {
+    const openSubscriptionModal = useSubscriptionModalRaw();
+    const [plansResult] = usePlans();
+
+    const plan = PLANS.BUNDLE;
+    const planName = PLAN_NAMES[plan];
+
+    const handleCTAClick = (cycle: CYCLE, step: SUBSCRIPTION_STEPS) => {
+        void openSubscriptionModal({
+            cycle: cycle,
+            plan,
+            step: step,
+            disablePlanSelection: true,
+        });
+    };
+
+    const { preferredCurrency: currency } = usePreferredPlansMap();
+    const headerUpsellCycle = getNormalCycleFromCustomCycle(subscription?.Cycle || CYCLE.MONTHLY);
+
+    const headerSubTitle =
+        gridSectionSubTitleCopy ??
+        c('Plan description')
+            .t`All premium features from ${BRAND_NAME} ${MAIL_SHORT_APP_NAME}, ${PASS_SHORT_APP_NAME}, ${VPN_SHORT_APP_NAME}, ${DRIVE_SHORT_APP_NAME}, and ${CALENDAR_SHORT_APP_NAME}`;
+    const headerBottomLineCopy =
+        showUpsellHeader && headerUpsellCycle ? (
+            <span className="color-weak">{getBillingCycleText(headerUpsellCycle)}</span>
+        ) : (
+            headerSubTitle
+        );
+
+    const upsellHeader = () => {
+        const bundle = getPlanByName(plansResult?.plans ?? [], plan, currency);
+        const planPricePerCycle = getPricePerCycle(bundle, headerUpsellCycle) ?? 0;
+
+        const amount = planPricePerCycle / headerUpsellCycle;
+
+        return (
+            <div className="flex gap-3 items-center">
+                <Price
+                    currency={currency}
+                    suffix={amount ? c('Suffix').t`/month` : ''}
+                    wrapperClassName="text-semibold"
+                    currencyClassName="text-5xl color-primary"
+                    amountClassName="text-5xl color-primary"
+                    data-testid="plan-price"
+                >
+                    {amount}
+                </Price>
+                <Button color="norm" onClick={() => handleCTAClick(headerUpsellCycle, SUBSCRIPTION_STEPS.CHECKOUT)}>
+                    {c('Action').t`Upgrade`}
+                </Button>
+            </div>
+        );
+    };
+
+    const { priceDifference } = useSubscriptionPriceComparison(app, subscription, plan);
+
+    const priceString = getSimplePriceString(currency, priceDifference);
+
+    const sectionHeaderCopy = getBoldFormattedText(
+        c('Headline').t`Unlock 4 premium privacy services for just **${priceString}** more each month`,
+        'color-primary'
+    );
+
+    return (
+        <DashboardGrid>
+            {showUpsellHeader || gridSectionHeaderCopy ? (
+                <DashboardGridSectionHeader
+                    title={showUpsellHeader && priceDifference > 0 ? sectionHeaderCopy : gridSectionHeaderCopy}
+                    cta={
+                        <Button color="norm" shape="ghost" onClick={handleExplorePlans}>
+                            {c('Action').t`Compare all plans`}
+                            <IcChevronRight className="shrink-0 ml-1 rtl:mirror" />
+                        </Button>
+                    }
+                />
+            ) : undefined}
+
+            <UpsellMultiBox
+                header={
+                    <PlanIconName
+                        logo={<PlanIcon planName={plan} />}
+                        topLine={planName}
+                        bottomLine={headerBottomLineCopy}
+                    />
+                }
+                headerActionArea={
+                    <>
+                        {!showUpsellHeader && !showUpsellPanels && showDiscoverButton && (
+                            <Button
+                                color="weak"
+                                shape="outline"
+                                onClick={() => handleCTAClick(CYCLE.YEARLY, SUBSCRIPTION_STEPS.PLAN_SELECTION)}
+                            >
+                                {c('Action').t`Discover ${planName}`}
+                            </Button>
+                        )}
+                        {showUpsellHeader && upsellHeader()}
+                    </>
+                }
+                contentArea={showProductCards && <UnlimitedProductCards plansMap={plansMap} freePlan={freePlan} />}
+                upsellPanels={
+                    showUpsellPanels &&
+                    upsells && (
+                        <>
+                            <div className="flex flex-column lg:flex-row gap-4 flex-nowrap">
+                                <UpsellPanelsV2 upsells={upsells} subscription={subscription} />
+                            </div>
+                        </>
+                    )
+                }
+                style="promotionGradient"
+            />
+        </DashboardGrid>
+    );
+};
+
+export default UnlimitedBannerGradient;

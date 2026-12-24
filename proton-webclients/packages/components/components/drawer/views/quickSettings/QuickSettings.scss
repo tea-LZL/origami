@@ -1,0 +1,6 @@
+:root:not([data-ngc]) .quickSettings {
+	.header--drawer,
+	.footer {
+		background-color: var(--background-lowered, var(--bg-weak));
+	}
+}

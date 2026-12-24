@@ -1,0 +1,33 @@
+import { test } from "@playwright/test";
+import { envelope, message } from "./fixtures";
+import { installTauri } from "./tauri";
+
+test("scratch: narrow click flow debug", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 900 });
+  const rows = Array.from({ length: 60 }, (_, i) => envelope(i + 1, `Message ${i + 1}`));
+  await installTauri(page, {
+    envelopes: rows,
+    messages: Object.fromEntries(rows.map((row) => [`inbox:${row.serverUid}`, message(row, `Body ${row.serverUid}`)])),
+  });
+  await page.goto("/");
+  const virtual = page.locator(".virtual");
+  await virtual.evaluate((node) => (node.scrollTop = 800));
+  await page.waitForTimeout(100);
+
+  const info = () =>
+    page.evaluate(() => ({
+      rows: [...document.querySelectorAll(".row")].map((row) => ({
+        id: row.getAttribute("data-item-id"),
+        cls: row.className,
+      })),
+      heading: document.querySelector(".message h1")?.textContent ?? null,
+      threadDisplay: getComputedStyle(document.querySelector(".threadlist")!).display,
+      messageDisplay: getComputedStyle(document.querySelector(".message")!).display,
+      paneClasses: document.querySelector(".pane-row")?.className,
+    }));
+
+  console.log("BEFORE", JSON.stringify(await info(), null, 1));
+  await page.locator(".row").nth(3).click();
+  await page.waitForTimeout(150);
+  console.log("AFTER CLICK", JSON.stringify(await info(), null, 1));
+});

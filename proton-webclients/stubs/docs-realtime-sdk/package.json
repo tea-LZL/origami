@@ -1,0 +1,6 @@
+{
+  "name": "@proton-docs/realtime-sdk",
+  "version": "0.28.4",
+  "main": "index.js",
+  "private": true
+}

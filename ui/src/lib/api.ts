@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ComposerOriginMessage, Envelope, Flag, Mailbox } from "./types";
+import type { ComposerOriginMessage, Envelope, EnvelopeSource, Flag, Mailbox } from "./types";
 
 export interface AccountDto {
   id: string;
@@ -242,6 +242,8 @@ export const api = {
     invoke<MessageDto | null>("get_cached_message", { folderId, serverUid }),
   getMessage: (folderId: string, serverUid: number) =>
     invoke<MessageDto>("get_message", { folderId, serverUid }),
+  getMessageAny: (sources: EnvelopeSource[]) =>
+    invoke<MessageDto | null>("get_message_any", { sources }),
   getMessageRaw: (folderId: string, serverUid: number) =>
     invoke<string>("get_message_raw", { folderId, serverUid }),
   getAttachment: (folderId: string, serverUid: number, index: number) =>

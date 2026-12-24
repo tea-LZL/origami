@@ -1,0 +1,13 @@
+.add-byoe-modal-feature {
+	z-index: 1;
+	border-color: color-mix(in srgb, var(--primary) 10%, transparent);
+
+	&::before {
+		content: '';
+		opacity: 0.3;
+		background: var(--byoe-modal-gradient);
+		position: absolute;
+		inset: 0;
+		border-radius: inherit;
+	}
+}

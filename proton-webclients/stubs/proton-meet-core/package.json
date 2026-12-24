@@ -1,0 +1,6 @@
+{
+  "name": "@proton-meet/proton-meet-core",
+  "version": "1.4.3",
+  "main": "index.js",
+  "private": true
+}

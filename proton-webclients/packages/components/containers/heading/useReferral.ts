@@ -1,0 +1,58 @@
+import { useEffect, useState } from 'react';
+import type { useLocation } from 'react-router-dom';
+
+import { useAllSubscriptions } from '@proton/account/allSubscriptions/hooks';
+import { useUserSettings } from '@proton/account/userSettings/hooks';
+import { useConfig } from '@proton/app-context/useConfig';
+import { FeatureCode } from '@proton/features/interface';
+import useFeature from '@proton/features/useFeature';
+import { APPS, SECOND } from '@proton/shared/lib/constants';
+
+import useSpotlightShow from '../../components/spotlight/useSpotlightShow';
+import useSpotlightOnFeature from '../../hooks/useSpotlightOnFeature';
+import { hasSubscriptionStartedDaysAgo } from '../referral/helpers/hasSubscriptionStartedDaysAgo';
+
+export const useReferral = (location: ReturnType<typeof useLocation>) => {
+    const { APP_NAME } = useConfig();
+    const [userSettings] = useUserSettings();
+    const [subscriptions = []] = useAllSubscriptions();
+    const [redDotReferral, setRedDotReferral] = useState(false);
+
+    const { feature: referralProgramFeature } = useFeature(FeatureCode.ReferralProgram);
+
+    const subscriptionStartedThirtyDaysAgo = hasSubscriptionStartedDaysAgo(subscriptions, 30);
+    const {
+        show: showSpotlight,
+        onDisplayed: onDisplayedSpotlight,
+        onClose: onCloseSpotlight,
+    } = useSpotlightOnFeature(
+        FeatureCode.ReferralProgramSpotlight,
+        !!referralProgramFeature?.Value && !!userSettings?.Referral?.Eligible && subscriptionStartedThirtyDaysAgo
+    );
+    const shouldShowSpotlight = useSpotlightShow(showSpotlight, 3 * SECOND);
+
+    // Show referral dot if the spotlight has been displayed
+    useEffect(() => {
+        if (shouldShowSpotlight) {
+            setRedDotReferral(true);
+        }
+    }, [shouldShowSpotlight, location.pathname]);
+
+    // Hide red dot referral if user has already seen referral page
+    useEffect(() => {
+        if (location.pathname.includes('/referral')) {
+            setRedDotReferral(false);
+        }
+    }, [location.pathname]);
+
+    const visible =
+        APP_NAME !== APPS.PROTONVPN_SETTINGS && referralProgramFeature?.Value && userSettings?.Referral?.Eligible;
+
+    return {
+        shouldShowSpotlight,
+        redDotReferral,
+        onDisplayedSpotlight,
+        onCloseSpotlight,
+        visible,
+    };
+};

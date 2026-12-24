@@ -24,7 +24,7 @@ test("header follows the click while the old body stays until the new one arrive
     messages: { [keyOf(rowA)]: bodyA },
     // B is not cached: its body comes from the (delayed) network fetch.
     networkMessages: { [keyOf(rowB)]: bodyB },
-    delays: { get_message: 300 },
+    delays: { get_message_any: 300 },
   });
   await page.goto("/");
 
@@ -59,5 +59,5 @@ test("double click loads the message once", async ({ page }) => {
 
   await page.getByRole("option", { name: /B subject/ }).dblclick();
   await expect(page.getByText("B body text")).toBeVisible();
-  expect(await callCount(page, "get_cached_message")).toBe(1);
+  expect(await callCount(page, "get_message_any")).toBe(1);
 });

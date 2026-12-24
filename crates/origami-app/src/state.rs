@@ -60,7 +60,7 @@ impl AccountTasks {
 pub struct AppState {
     pub engine: Arc<SyncEngine>,
     pub store: Store,
-    pub display_lru: Mutex<crate::display_lru::DisplayLru>,
+    pub display_lru: Arc<Mutex<crate::display_lru::DisplayLru>>,
     config: Arc<RwLock<Config>>,
     account_tasks: Arc<Mutex<HashMap<String, AccountTasks>>>,
     pub(crate) account_errors: Arc<Mutex<HashMap<String, String>>>,
@@ -232,7 +232,10 @@ impl AppState {
         Ok(Self {
             engine,
             store,
-            display_lru: Mutex::new(crate::display_lru::DisplayLru::new(32 * 1024 * 1024, 300)),
+            display_lru: Arc::new(Mutex::new(crate::display_lru::DisplayLru::new(
+                32 * 1024 * 1024,
+                300,
+            ))),
             config: Arc::new(RwLock::new(config)),
             account_tasks: Arc::new(Mutex::new(HashMap::new())),
             account_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -500,6 +503,7 @@ impl AppState {
         let config = self.config.clone();
         let account_errors = self.account_errors.clone();
         let gates = self.display_fetch_gates.clone();
+        let display_lru = self.display_lru.clone();
         self.prefetch_started.call_once(|| {
             let fetch_engine = engine.clone();
             engine.prefetch_queue().run(move |key: String| {
@@ -509,11 +513,34 @@ impl AppState {
                     config.clone(),
                     account_errors.clone(),
                     gates.clone(),
+                    display_lru.clone(),
                     key,
                 )
             });
         });
     }
+}
+
+/// Cache one prefetched display body in SQLite for every physical source and
+/// warm the DisplayLru so the next open is a memory hit, not a SQLite parse.
+fn cache_prefetched_display(
+    engine: &SyncEngine,
+    lru: &Mutex<crate::display_lru::DisplayLru>,
+    sources: &[origami_core::model::EnvelopeSource],
+    display: &origami_core::message::DisplayMessage,
+    fallback_thread_id: &str,
+) -> std::result::Result<(), String> {
+    let parsed = engine
+        .cache_display_message_sources(sources, display, fallback_thread_id)
+        .map_err(|error| error.to_string())?;
+    let mut cache = lru.lock().unwrap();
+    for source in sources {
+        cache.insert(
+            crate::display_lru::display_key(&source.mailbox_id, source.server_uid),
+            parsed.clone(),
+        );
+    }
+    Ok(())
 }
 
 /// Fetch display MIME for one physical source and cache it. Never touches
@@ -526,6 +553,7 @@ async fn prefetch_display_key(
     config: Arc<RwLock<Config>>,
     account_errors: Arc<Mutex<HashMap<String, String>>>,
     gates: DisplayFetchGates,
+    lru: Arc<Mutex<crate::display_lru::DisplayLru>>,
     key: String,
 ) -> std::result::Result<(), String> {
     let Some((folder_id, uid)) = key.rsplit_once(':') else {
@@ -602,18 +630,15 @@ async fn prefetch_display_key(
         if engine.prefetch_queue().generation() != generation {
             return Ok(());
         }
-        let envelope = store
-            .get_envelope(&folder_id, server_uid)
+        let sources = store
+            .logical_sources_for_message(&folder_id, server_uid)
             .map_err(|error| error.to_string())?;
-        let Some(envelope) = envelope else {
+        if sources.is_empty() {
             // Message deleted since the UI enqueued the request.
             return Ok(());
-        };
+        }
         let fallback = format!("display:{folder_id}:{server_uid}");
-        engine
-            .cache_display_message_sources(&envelope.sources, &display, &fallback)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        cache_prefetched_display(&engine, &lru, &sources, &display, &fallback)
     }
     .await;
     drop(guard);
@@ -847,6 +872,10 @@ mod tests {
                 config.clone(),
                 Arc::new(Mutex::new(HashMap::new())),
                 DisplayFetchGates::default(),
+                Arc::new(Mutex::new(crate::display_lru::DisplayLru::new(
+                    1024 * 1024,
+                    8,
+                ))),
                 key.clone(),
             )
             .await;
@@ -942,6 +971,10 @@ mod tests {
                 config.clone(),
                 account_errors.clone(),
                 DisplayFetchGates::default(),
+                Arc::new(Mutex::new(crate::display_lru::DisplayLru::new(
+                    1024 * 1024,
+                    8,
+                ))),
                 format!("{folder}:7"),
             )
             .await;
@@ -955,6 +988,290 @@ mod tests {
                     origami_core::prefetch_queue::PrefetchPriority::Viewport,
                 )),
             "account-error skips must not trip the failure kill switch"
+        );
+    }
+
+    #[test]
+    fn cache_prefetched_display_warms_lru_for_every_given_source() {
+        use origami_core::message::{DisplayMessage, DisplaySection, MimePart};
+        use origami_core::model::{Envelope, EnvelopeSource, Flag};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let blobs = origami_core::blob::BlobStore::open(&dir.path().join("blobs")).unwrap();
+        let engine = SyncEngine::new(store.clone(), blobs);
+        let account = store
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        let archive = store
+            .upsert_folder(&account, "Archive", MailboxRole::Archive)
+            .unwrap();
+        let sources = vec![
+            EnvelopeSource {
+                mailbox_id: inbox.clone(),
+                server_uid: 7,
+            },
+            EnvelopeSource {
+                mailbox_id: archive.clone(),
+                server_uid: 7,
+            },
+        ];
+        let envelope = Envelope {
+            id: "warm".into(),
+            mailbox_id: inbox.clone(),
+            subject: "warm".into(),
+            from: Vec::new(),
+            to: Vec::new(),
+            date: None,
+            received_at: None,
+            flags: vec![Flag::Seen],
+            has_attachment: false,
+            size: 10,
+            server_uid: Some(7),
+            message_id: Some("<warm@example.org>".into()),
+            thread_id: Some("<warm@example.org>".into()),
+            keywords: Vec::new(),
+            sources: sources.clone(),
+        };
+        store.upsert_envelope(&inbox, &envelope).unwrap();
+        store.upsert_envelope(&archive, &envelope).unwrap();
+
+        let display = DisplayMessage {
+            headers: b"From: Alice <alice@example.org>\r\nSubject: warm\r\n\r\n".to_vec(),
+            parts: vec![MimePart {
+                path: "1".into(),
+                mime: "text/plain".into(),
+                text: true,
+                ..MimePart::default()
+            }],
+            attachments: Vec::new(),
+            sections: vec![DisplaySection {
+                path: "1".into(),
+                mime_headers: b"Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec(),
+                body: b"prefetched body".to_vec(),
+            }],
+        };
+        let lru = Mutex::new(crate::display_lru::DisplayLru::new(1024 * 1024, 8));
+        cache_prefetched_display(&engine, &lru, &sources, &display, "display:fallback").unwrap();
+
+        let mut cache = lru.lock().unwrap();
+        for source in &sources {
+            let parsed = cache
+                .get(&crate::display_lru::display_key(
+                    &source.mailbox_id,
+                    source.server_uid,
+                ))
+                .expect("prefetch must warm the LRU for every source");
+            assert_eq!(parsed.text.as_deref(), Some("prefetched body"));
+        }
+        assert!(store.parsed_message(&inbox, 7).unwrap().is_some());
+        assert!(store.parsed_message(&archive, 7).unwrap().is_some());
+    }
+
+    fn serve_display_imap(stream: std::net::TcpStream) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+        macro_rules! reply {
+            ($line:expr) => {{
+                let line = $line;
+                let _ = writer.write_all(line.as_bytes());
+                let _ = writer.write_all(b"\r\n");
+                let _ = writer.flush();
+            }};
+        }
+        reply!("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN] test ready");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+            let command = line.trim_end().to_string();
+            if command.is_empty() {
+                continue;
+            }
+            let mut tokens = command.split_whitespace();
+            let tag = tokens.next().unwrap_or("*").to_string();
+            let mut verb = tokens.next().unwrap_or("").to_ascii_uppercase();
+            let mut args: Vec<String> = tokens.map(str::to_string).collect();
+            if verb == "UID" {
+                verb = args
+                    .first()
+                    .map(|value| value.to_ascii_uppercase())
+                    .unwrap_or_default();
+                args.remove(0);
+            }
+            match verb.as_str() {
+                "CAPABILITY" => {
+                    reply!("* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN");
+                    reply!(&format!("{tag} OK CAPABILITY completed"));
+                }
+                "LOGIN" | "AUTHENTICATE" => reply!(&format!("{tag} OK LOGIN completed")),
+                "SELECT" | "EXAMINE" => {
+                    reply!("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)");
+                    reply!("* 1 EXISTS");
+                    reply!("* OK [UIDVALIDITY 1] UIDs valid");
+                    reply!("* OK [UIDNEXT 8] Predicted next UID");
+                    reply!(&format!("{tag} OK [READ-WRITE] SELECT completed"));
+                }
+                "FETCH" => {
+                    let first_pass = args
+                        .iter()
+                        .any(|arg| arg.to_ascii_uppercase().contains("BODYSTRUCTURE"));
+                    let header = "Subject: warm\r\n\r\n";
+                    let body = "warm body";
+                    let mime = "Content-Type: text/plain; charset=utf-8\r\n\r\n";
+                    if first_pass {
+                        let structure = format!(
+                            "\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {} 1",
+                            body.len()
+                        );
+                        let _ = write!(
+                            writer,
+                            "* 7 FETCH (UID 7 BODYSTRUCTURE ({structure}) BODY[HEADER] {{{}}}\r\n",
+                            header.len()
+                        );
+                        let _ = writer.write_all(header.as_bytes());
+                    } else {
+                        let _ = write!(
+                            writer,
+                            "* 7 FETCH (UID 7 BODY[1.MIME] {{{}}}\r\n",
+                            mime.len()
+                        );
+                        let _ = writer.write_all(mime.as_bytes());
+                        let _ = write!(writer, " BODY[1] {{{}}}\r\n", body.len());
+                        let _ = writer.write_all(body.as_bytes());
+                    }
+                    let _ = writer.write_all(b")\r\n");
+                    let _ = writer.flush();
+                    reply!(&format!("{tag} OK FETCH completed"));
+                }
+                "LOGOUT" => {
+                    reply!("* BYE logging out");
+                    reply!(&format!("{tag} OK LOGOUT completed"));
+                    return;
+                }
+                _ => reply!(&format!("{tag} OK {verb} completed")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prefetch_display_key_warms_lru_for_every_logical_source() {
+        use origami_core::config::{AccountConfig, ImapConfig, Secret};
+        use origami_core::model::{Address, Envelope, Flag};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test IMAP");
+        let port = listener.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                std::thread::spawn(move || serve_display_imap(stream));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let blobs = origami_core::blob::BlobStore::open(&dir.path().join("blobs")).unwrap();
+        let engine = Arc::new(SyncEngine::new(store.clone(), blobs));
+        let mut config = Config::default();
+        config.accounts.insert(
+            "test".to_string(),
+            AccountConfig {
+                name: "Test".into(),
+                email: "t@example.org".into(),
+                default: true,
+                imap: Some(ImapConfig {
+                    host: "127.0.0.1".into(),
+                    port: Some(port),
+                    tls: false,
+                    starttls: false,
+                    auth: AuthMechanism::Login,
+                    username: "origami".into(),
+                    secret: Some(Secret::Raw {
+                        raw: "origami".into(),
+                    }),
+                }),
+                smtp: None,
+                sieve: None,
+                signature: None,
+            },
+        );
+        let config = Arc::new(RwLock::new(config));
+
+        let account = store
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        let archive = store
+            .upsert_folder(&account, "Archive", MailboxRole::Archive)
+            .unwrap();
+        let envelope = Envelope {
+            id: "warm-inbox".into(),
+            mailbox_id: inbox.clone(),
+            subject: "warm".into(),
+            from: vec![Address {
+                name: Some("Alice".into()),
+                addr: "alice@example.org".into(),
+            }],
+            to: Vec::new(),
+            date: Some("Sat, 18 Jul 2026 10:00:00 +0000".into()),
+            received_at: None,
+            flags: vec![Flag::Seen],
+            has_attachment: false,
+            size: 9,
+            server_uid: Some(7),
+            message_id: Some("<warm@example.org>".into()),
+            thread_id: Some("<warm@example.org>".into()),
+            keywords: Vec::new(),
+            sources: Vec::new(),
+        };
+        store.upsert_envelope(&inbox, &envelope).unwrap();
+        let mut copy = envelope.clone();
+        copy.id = "warm-archive".into();
+        copy.mailbox_id = archive.clone();
+        store.upsert_envelope(&archive, &copy).unwrap();
+
+        let lru = Arc::new(Mutex::new(crate::display_lru::DisplayLru::new(
+            1024 * 1024,
+            8,
+        )));
+        let result = prefetch_display_key(
+            engine.clone(),
+            store.clone(),
+            config,
+            Arc::new(Mutex::new(HashMap::new())),
+            DisplayFetchGates::default(),
+            lru.clone(),
+            format!("{inbox}:7"),
+        )
+        .await;
+        assert!(result.is_ok(), "prefetch failed: {result:?}");
+
+        let mut cache = lru.lock().unwrap();
+        for (folder_id, label) in [(&inbox, "inbox"), (&archive, "archive")] {
+            let key = crate::display_lru::display_key(folder_id, 7);
+            let parsed = cache
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing DisplayLru entry for {label} source {key}"));
+            assert_eq!(parsed.text.as_deref(), Some("warm body"));
+        }
+        assert!(
+            store.parsed_message(&inbox, 7).unwrap().is_some(),
+            "inbox SQLite cache written"
+        );
+        assert!(
+            store.parsed_message(&archive, 7).unwrap().is_some(),
+            "sibling SQLite cache written"
         );
     }
 

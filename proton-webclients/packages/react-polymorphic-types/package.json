@@ -1,0 +1,37 @@
+{
+    "name": "@proton/react-polymorphic-types",
+    "description": "Zero-runtime polymorphic component definitions for React",
+    "license": "MIT",
+    "author": "Kristóf Poduszló <kripod@protonmail.com>",
+    "sideEffects": false,
+    "exports": {
+        "types": "./index.d.ts",
+        "import": "./empty.js",
+        "default": "./empty.js"
+    },
+    "main": "./empty.js",
+    "types": "./index.d.ts",
+    "files": [
+        "index.d.ts",
+        "empty.js"
+    ],
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:"
+    },
+    "peerDependencies": {
+        "@types/react": ">=18.3.33"
+    }
+}

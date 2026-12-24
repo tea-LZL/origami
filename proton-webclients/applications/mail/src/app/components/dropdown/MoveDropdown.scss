@@ -1,0 +1,20 @@
+@use '~@proton/styles/scss/lib/config' as *;
+@use '~@proton/styles/scss/lib/include-media' as im;
+im.$breakpoints: $breakpoints-product;
+im.$media-expressions: $media-expressions;
+
+.move-dropdown {
+	[data-level='1'] {
+		padding-inline-start: 1em;
+	}
+
+	[data-level='2'] {
+		padding-inline-start: 2em;
+	}
+
+	&-list {
+		@include im.media('>small') {
+			max-block-size: 15.5em;
+		}
+	}
+}

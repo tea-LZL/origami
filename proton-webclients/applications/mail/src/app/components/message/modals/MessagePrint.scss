@@ -1,0 +1,36 @@
+@use '~@proton/styles/scss/lib/config' as *;
+@use '~@proton/styles/scss/lib/rem' as *;
+
+.print-modal {
+	// Special case otherwise print modal is not properly displayed
+	--size: #{rem(1000)};
+}
+
+.message-print-subject {
+	font-size: #{rem(20)};
+	border-block-end: 1px solid var(--border-norm);
+}
+
+.message-print-header {
+	border-block-end: 1px solid var(--border-weak);
+}
+
+.message-recipient-item-expanded {
+	.message-recipient-item-expanded-content {
+		padding-block-start: 0.5em;
+	}
+}
+
+.is-printed-version {
+	.container-to.container-to--item {
+		display: none;
+	}
+
+	.item-date {
+		font-size: 1em;
+	}
+
+	.color-weak {
+		color: var(--text-norm);
+	}
+}

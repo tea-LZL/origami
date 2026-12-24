@@ -1,0 +1,59 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`signature > insertSignature > snapshots > should match with protonSignature false, userSignature false 1`] = `
+"<div><br></div>
+<div class="protonmail_signature_block protonmail_signature_block-empty">
+    <div class="protonmail_signature_block-user protonmail_signature_block-empty">
+        
+            </div>
+    
+            <div class="protonmail_signature_block-proton protonmail_signature_block-empty">
+        
+            </div>
+</div>
+<p>test</p>"
+`;
+
+exports[`signature > insertSignature > snapshots > should match with protonSignature false, userSignature true 1`] = `
+"<div><br></div><div><br></div>
+<div class="protonmail_signature_block">
+    <div class="protonmail_signature_block-user">
+        
+<strong>&gt;signature</strong>
+    </div>
+    
+            <div class="protonmail_signature_block-proton protonmail_signature_block-empty">
+        
+            </div>
+</div>
+<p>test</p>"
+`;
+
+exports[`signature > insertSignature > snapshots > should match with protonSignature true, userSignature false 1`] = `
+"<div><br></div><div><br></div>
+<div class="protonmail_signature_block">
+    <div class="protonmail_signature_block-user protonmail_signature_block-empty">
+        
+            </div>
+    
+            <div class="protonmail_signature_block-proton">
+        Sent with <a href="https://proton.me/mail/home" target="_blank">Proton Mail</a> secure email.
+    </div>
+</div>
+<p>test</p>"
+`;
+
+exports[`signature > insertSignature > snapshots > should match with protonSignature true, userSignature true 1`] = `
+"<div><br></div><div><br></div>
+<div class="protonmail_signature_block">
+    <div class="protonmail_signature_block-user">
+        
+<strong>&gt;signature</strong>
+    </div>
+    <div><br></div>
+    <div class="protonmail_signature_block-proton">
+        Sent with <a href="https://proton.me/mail/home" target="_blank">Proton Mail</a> secure email.
+    </div>
+</div>
+<p>test</p>"
+`;

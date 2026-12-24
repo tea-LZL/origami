@@ -1,0 +1,10 @@
+@use '~@proton/styles/scss/lib' as *;
+@use '~@proton/styles/scss/lib/include-media' as *;
+
+.free-checklist--container {
+	display: none;
+
+	@include media('<=#{em(940, 16)}') {
+		display: flex;
+	}
+}

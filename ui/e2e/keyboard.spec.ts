@@ -24,8 +24,115 @@ test("j/k move the list selection and Enter opens the focused row", async ({ pag
   await expect(page.getByRole("heading", { name: "Second message" })).toBeVisible();
 });
 
-test("Escape closes preferences and Tab stays inside the dialog", async ({ page }) => {
-  await installTauri(page);
+test("native list renders every loaded row and navigates across the set", async ({ page }) => {
+  const rows = Array.from({ length: 200 }, (_, i) => envelope(i + 1, `Loaded ${i + 1}`));
+  await installTauri(page, { envelopes: rows });
+  await page.goto("/");
+
+  const list = page.getByRole("listbox", { name: "Messages" });
+  await expect(list).toBeVisible();
+  await expect(page.getByRole("option")).toHaveCount(200);
+  await expect(page.locator(".virtual .spacer, .virtual .window")).toHaveCount(0);
+
+  // Programmatic scrolling must not churn JS state or replace row nodes.
+  const scrolled = await page.evaluate(async () => {
+    const scroller = document.querySelector<HTMLElement>(".virtual")!;
+    const first = document.querySelector<HTMLElement>('[data-item-id="envelope-1"]')!;
+    const records: MutationRecord[] = [];
+    const observer = new MutationObserver((batch) => records.push(...batch));
+    observer.observe(scroller, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+    });
+    scroller.scrollTop = 4000;
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    observer.disconnect();
+    return {
+      mutations: records.length,
+      sameNode: document.querySelector('[data-item-id="envelope-1"]') === first,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+  expect(scrolled.scrollTop).toBe(4000);
+  expect(scrolled.sameNode).toBe(true);
+  expect(scrolled.mutations).toBe(0);
+
+  // Keyboard movement works across all rendered rows and scrolls the target
+  // into view.
+  const first = page.locator('[data-item-id="envelope-1"]');
+  await first.click();
+  await expect(first).toHaveClass(/active/);
+  await page.keyboard.press("j");
+  const second = page.locator('[data-item-id="envelope-2"]');
+  await expect(second).toBeFocused();
+  await expect(second).toHaveClass(/active/);
+
+  await page.keyboard.press("PageDown");
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-item-id") ?? ""))
+    .not.toBe("envelope-2");
+  const pagedId = (await page.evaluate(
+    () => document.activeElement?.getAttribute("data-item-id") ?? "",
+  ));
+  expect(Number(pagedId.replace("envelope-", ""))).toBeGreaterThan(2);
+  await expect(page.locator(`[data-item-id="${pagedId}"]`)).toHaveClass(/active/);
+  await expect(page.locator(`[data-item-id="${pagedId}"]`)).toBeInViewport();
+
+  await page.keyboard.press("End");
+  const last = page.locator('[data-item-id="envelope-200"]');
+  await expect(last).toBeFocused();
+  await expect(last).toHaveClass(/active/);
+  await expect(last).toBeInViewport();
+
+  await page.keyboard.press("PageUp");
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-item-id") ?? ""))
+    .not.toBe("envelope-200");
+  const pageUpId = await page.evaluate(
+    () => document.activeElement?.getAttribute("data-item-id") ?? "",
+  );
+  expect(Number(pageUpId.replace("envelope-", ""))).toBeLessThan(200);
+  await expect(page.locator(`[data-item-id="${pageUpId}"]`)).toBeFocused();
+  await expect(page.locator(`[data-item-id="${pageUpId}"]`)).toBeInViewport();
+
+  await page.keyboard.press("Home");
+  await expect(first).toBeFocused();
+  await expect(first).toHaveClass(/active/);
+  await expect(first).toBeInViewport();
+});
+
+test("keyboard keeps the 600-row window following the active row", async ({ page }) => {
+  const rows = Array.from({ length: 800 }, (_, i) => envelope(i + 1, `Capped ${i + 1}`));
+  await installTauri(page, { envelopes: rows });
+  await page.goto("/");
+
+  const list = page.getByRole("listbox", { name: "Messages" });
+  await expect(list).toBeVisible();
+  await expect(page.getByRole("option")).toHaveCount(600);
+
+  const first = page.locator('[data-item-id="envelope-1"]');
+  await first.click();
+  await expect(first).toHaveClass(/active/);
+
+  await page.keyboard.press("End");
+  const last = page.locator('[data-item-id="envelope-800"]');
+  await expect(last).toBeFocused();
+  await expect(last).toHaveClass(/active/);
+  await expect(last).toBeInViewport();
+  await expect(page.locator('[data-item-id="envelope-1"]')).toHaveCount(0);
+
+  await page.keyboard.press("Home");
+  await expect(first).toBeFocused();
+  await expect(first).toHaveClass(/active/);
+  await expect(first).toBeInViewport();
+  await expect(page.getByRole("option")).toHaveCount(600);
+});
+
+test("Escape closes preferences and Tab stays inside the dialog", async ({ page }) => {  await installTauri(page);
   await page.goto("/");
 
   await page.getByRole("button", { name: "Preferences" }).click();

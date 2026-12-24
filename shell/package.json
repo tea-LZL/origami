@@ -1,0 +1,53 @@
+{
+  "name": "origami-shell",
+  "productName": "Origami",
+  "version": "0.12.0",
+  "private": true,
+  "description": "Chromium (Electron) shell for Origami: lifted Proton Mail frontend + Rust core sidecar",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build-frontend": "bash build-frontend.sh",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "dev.origami.mail",
+    "productName": "Origami",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "origami.css",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../proton-dist",
+        "to": "proton-dist"
+      },
+      {
+        "from": "../target/release/origami-sidecar",
+        "to": "origami-sidecar"
+      },
+      {
+        "from": "../assets/origami-icon-light.png",
+        "to": "origami-icons/origami-icon-light.png"
+      },
+      {
+        "from": "../assets/origami-icon-dark.png",
+        "to": "origami-icons/origami-icon-dark.png"
+      }
+    ],
+    "linux": {
+      "target": [
+        "dir"
+      ],
+      "icon": "../crates/origami-app/icons/icon.png",
+      "category": "Network;Email"
+    }
+  }
+}

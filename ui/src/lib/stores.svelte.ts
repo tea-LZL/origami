@@ -15,7 +15,7 @@ import {
   type StoredComposerDraft,
 } from "./api";
 import { withUnreadToken } from "./searchHighlight";
-import { mergeThreadMembers } from "./threads";
+import { mergeThreadMembers, threadKey } from "./threads";
 import { createPrefetcher } from "./prefetch";
 import { perfMark, perfMeasure } from "./perf";
 import { insertIncomingEnvelope } from "./incoming";
@@ -145,6 +145,10 @@ export interface ComposerSession {
   syncState: "local" | "syncing" | "synced" | "error";
   lastSavedAt: number | null;
   lastSyncedHash: string | null;
+  /** Window state: collapsed to its docked title bar. UI-only, never persisted. */
+  minimized: boolean;
+  /** Window state: expanded to fill the workspace. UI-only, never persisted. */
+  expanded: boolean;
 }
 
 export interface State {
@@ -155,6 +159,12 @@ export interface State {
   unifiedInbox: boolean;
   unreadOnly: boolean;
   envelopes: Envelope[];
+  /**
+   * Bumped on structural list changes (folder/search load, paging, incoming
+   * insert, removal), not on row-only flag/attachment patches. Incremental
+   * thread counts memoize on this revision. See getThreadCounts().
+   */
+  envelopeListVersion: number;
   envelopesLoading: boolean;
   envelopesLoadingMore: boolean;
   selectingAll: boolean;
@@ -220,6 +230,7 @@ const initial: State = {
   unifiedInbox: false,
   unreadOnly: false,
   envelopes: [],
+  envelopeListVersion: 0,
   envelopesLoading: false,
   envelopesLoadingMore: false,
   selectingAll: false,
@@ -404,6 +415,9 @@ function currentFolderViewKey(): string | null {
 }
 
 export function recordFolderScroll(scrollTop: number) {
+  // Search results are transient; scrolling them must not overwrite the
+  // folder's saved position.
+  if (app.value.searchQuery.trim()) return;
   folderScrollTop = scrollTop;
   const key = currentFolderViewKey();
   if (!key) return;
@@ -414,10 +428,17 @@ export function recordFolderScroll(scrollTop: number) {
 export function restoredFolderScroll(): number {
   const key = currentFolderViewKey();
   if (!key) return 0;
-  return folderViews.get(key)?.scrollTop ?? 0;
+  const cached = folderViews.get(key);
+  if (cached) return cached.scrollTop;
+  // A view that has never been snapshotted still has a live baseline in
+  // folderScrollTop; use it only while that key is the view on screen.
+  return currentFolderViewKey() === key ? folderScrollTop : 0;
 }
 
 function snapshotFolderView() {
+  // Search results are transient; snapshotting them would overwrite the
+  // folder's cached envelopes, selection, and scroll.
+  if (app.value.searchQuery.trim()) return;
   const key = currentFolderViewKey();
   if (!key) return;
   folderViews.set(key, {
@@ -431,8 +452,15 @@ function snapshotFolderView() {
   });
 }
 
-function patch(partial: Partial<State>) {
+function patch(
+  partial: Partial<State>,
+  options: { keepThreadCounts?: boolean } = {},
+) {
   Object.assign(app.value, partial);
+  if (partial.envelopes !== undefined && !options.keepThreadCounts) {
+    // Structural list change: invalidate memoized thread counts.
+    app.value.envelopeListVersion += 1;
+  }
 }
 
 /** Run a chore after the browser has had a chance to paint the click. */
@@ -453,8 +481,95 @@ function patchEnvelope(id: string, changes: Partial<Envelope>): boolean {
   if (keys.every((key) => current[key] === changes[key])) return false;
   const envelopes = [...app.value.envelopes];
   envelopes[index] = { ...current, ...changes };
-  patch({ envelopes });
+  // Flag/attachment patches keep list membership and thread keys intact, so
+  // thread counts do not need to be rebuilt.
+  const affectsThreadMembership = keys.some(
+    (key) => key === "id" || key === "threadId" || key === "subject" || key === "messageId",
+  );
+  patch({ envelopes }, { keepThreadCounts: !affectsThreadMembership });
   return true;
+}
+
+type ThreadKeyMemo = {
+  key: string;
+  threadId: string | null;
+  subject: string;
+  messageId: string | null;
+};
+let threadKeyById = new Map<string, ThreadKeyMemo>();
+let threadCountMemo: {
+  version: number;
+  viewKey: string;
+  length: number;
+  firstId: string | null;
+  lastId: string | null;
+  counts: Map<string, number>;
+} | null = null;
+
+function threadCountViewKey(): string {
+  const folder = app.value.unifiedInbox
+    ? "unified"
+    : app.value.selectedFolderId ?? "";
+  return `${folder}\u0000${app.value.unreadOnly ? "1" : "0"}\u0000${app.value.searchQuery}`;
+}
+
+/**
+ * Thread counts for the loaded list, keyed by threadKey. The memo lives
+ * outside reactivity and is invalidated only by:
+ * - envelopeListVersion (structural list changes: folder/search load, paging,
+ *   incoming insert, unread-filter removal), and
+ * - the folder/search/unread view key plus list bounds (defensive fallback for
+ *   direct list resets such as deleting a folder from the sidebar).
+ * Row-only patches (opening/mark-read/flag/attachment) keep the version and
+ * view key, so this returns the same Map reference without scanning or
+ * re-normalizing subjects. threadKey results are cached by envelope id so a
+ * later load only pays subject normalization for new rows.
+ */
+const threadCountsDerived = $derived.by((): Map<string, number> => {
+  const envelopes = app.value.envelopes;
+  const version = app.value.envelopeListVersion ?? 0;
+  const viewKey = threadCountViewKey();
+  const length = envelopes.length;
+  const firstId = envelopes[0]?.id ?? null;
+  const lastId = envelopes[length - 1]?.id ?? null;
+  const memo = threadCountMemo;
+  if (
+    memo
+    && memo.version === version
+    && memo.viewKey === viewKey
+    && memo.length === length
+    && memo.firstId === firstId
+    && memo.lastId === lastId
+  ) {
+    return memo.counts;
+  }
+
+  const counts = new Map<string, number>();
+  const nextKeys = new Map<string, ThreadKeyMemo>();
+  for (const envelope of envelopes) {
+    const cached = threadKeyById.get(envelope.id);
+    const key = cached
+      && cached.threadId === (envelope.threadId ?? null)
+      && cached.subject === envelope.subject
+      && cached.messageId === (envelope.messageId ?? null)
+      ? cached.key
+      : threadKey(envelope);
+    nextKeys.set(envelope.id, {
+      key,
+      threadId: envelope.threadId ?? null,
+      subject: envelope.subject,
+      messageId: envelope.messageId ?? null,
+    });
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  threadKeyById = nextKeys;
+  threadCountMemo = { version, viewKey, length, firstId, lastId, counts };
+  return counts;
+});
+
+/** Current memoized thread counts map for the loaded envelope list. */
+export function getThreadCounts(): Map<string, number> {
+  return threadCountsDerived;
 }
 
 /** Mark-as-read delay seconds: 0 = immediately, -1 = never. */
@@ -645,6 +760,9 @@ export function toggleList() {
     return;
   }
   fullAppReturnLayout = null;
+  // Hiding the list unmounts it; record what it was showing so remounting
+  // restores the same view. snapshotFolderView skips transient search results.
+  if (!app.value.listCollapsed) snapshotFolderView();
   patch({ listCollapsed: !app.value.listCollapsed });
   syncLayoutPreset();
   savePreferences();
@@ -944,6 +1062,10 @@ export async function selectFolder(folderId: string) {
 }
 
 export async function selectUnifiedInbox() {
+  // Selecting the unified inbox again must not clear the list or its
+  // selection; there is nothing to restore or snapshot.
+  if (app.value.unifiedInbox) return;
+  snapshotFolderView();
   messageRequest += 1;
   if (staleMessageTimer !== null) {
     clearTimeout(staleMessageTimer);
@@ -1132,48 +1254,28 @@ export async function selectEnvelope(envelope: Envelope, options?: SelectOptions
     }, MESSAGE_STALE_GRACE_MS);
   }
   try {
-    let message: MessageDto | null = null;
-    let loadedSource: EnvelopeSource | null = null;
-    let lastError: unknown = null;
     const orderedSources = [primary, ...sources.filter((item) => item !== primary)];
-    // Stop at the first cached copy: waiting for every source in parallel makes
-    // a cache hit pay for the slowest sibling lookup.
-    for (const source of orderedSources) {
-      try {
-        const cached = await api.getCachedMessage(source.mailboxId, source.serverUid);
-        if (cached) {
-          message = cached;
-          loadedSource = source;
-          break;
-        }
-      } catch {
-        // A missing or unreadable cache row is normal; try the next source.
-      }
-    }
-    if (!message) {
-      for (const source of orderedSources) {
-        try {
-          message = await api.getMessage(source.mailboxId, source.serverUid);
-          loadedSource = source;
-          break;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-    }
-    if (!message) throw lastError ?? new Error("message not found");
+    // One hop: Rust resolves every physical source in order (DisplayLru ->
+    // SQLite -> network) and returns the first hit.
+    const message = await api.getMessageAny(orderedSources);
+    if (!message) throw new Error("message not found");
     if (
       request !== messageRequest
       || app.value.selectedEnvelope?.id !== envelope.id
     ) return;
+    const loadedSource = orderedSources.find(
+      (source) =>
+        source.mailboxId === message.envelope.mailboxId
+        && source.serverUid === message.envelope.serverUid,
+    ) ?? primary;
     const attachmentState = message.attachments.length > 0;
     const messageWithAttachmentState = {
       ...message,
       envelope: {
         ...message.envelope,
         ...envelope,
-        mailboxId: (loadedSource ?? primary).mailboxId,
-        serverUid: (loadedSource ?? primary).serverUid,
+        mailboxId: loadedSource.mailboxId,
+        serverUid: loadedSource.serverUid,
         sources,
         hasAttachment: attachmentState,
       },
@@ -1182,13 +1284,10 @@ export async function selectEnvelope(envelope: Envelope, options?: SelectOptions
       clearTimeout(staleMessageTimer);
       staleMessageTimer = null;
     }
-    patch({
-      message: messageWithAttachmentState,
-      messageLoading: false,
-      envelopes: app.value.envelopes.map((item) =>
-        item.id === envelope.id ? { ...item, hasAttachment: attachmentState } : item
-      ),
-    });
+    patch({ message: messageWithAttachmentState, messageLoading: false });
+    // Only the opened row's attachment flag can change; patching it in place
+    // keeps every other row and the list identity stable.
+    patchEnvelope(envelope.id, { hasAttachment: attachmentState });
     perfMark("origami:message:patched");
     perfMeasure("origami:select->message", "origami:select:start");
     prefetcher.focusMove(envelope);
@@ -1473,6 +1572,7 @@ async function applyFlag(targets: Envelope[], flag: Flag, enabled: boolean) {
       updatesByFolder.set(source.mailboxId, updates);
     }
   }
+  const beforeCount = app.value.envelopes.length;
   const envelopes = retainForUnreadFilter(app.value.envelopes.map((envelope) =>
     affected.has(envelope.id) ? { ...envelope, flags: nextFlags(envelope) } : envelope
   ));
@@ -1485,7 +1585,9 @@ async function applyFlag(targets: Envelope[], flag: Flag, enabled: boolean) {
         },
       }
     : app.value.message;
-  patch({ envelopes, message });
+  // Flag edits do not change thread keys or membership unless the unread-only
+  // filter drops rows; only then must thread counts be recomputed.
+  patch({ envelopes, message }, { keepThreadCounts: envelopes.length === beforeCount });
 
   try {
     await Promise.all(
@@ -1516,6 +1618,25 @@ export async function setEnvelopeFlag(envelope: Envelope, flag: Flag, enabled: b
 /** Mark every message in a folder read, optimistically clearing its badges. */
 export async function markFolderAsRead(folder: Mailbox) {
   const sourceIds = new Set([folder.id, ...folder.sourceIds]);
+  const beforeCount = app.value.envelopes.length;
+  const envelopes = retainForUnreadFilter(app.value.envelopes.map((envelope): Envelope =>
+    envelopeSources(envelope).some((source) => sourceIds.has(source.mailboxId))
+      && !envelope.flags.includes("Seen")
+      ? { ...envelope, flags: [...envelope.flags, "Seen"] }
+      : envelope
+  ));
+  const message: MessageDto | null = app.value.message
+    && envelopeSources(app.value.message.envelope)
+      .some((source) => sourceIds.has(source.mailboxId))
+    && !app.value.message.envelope.flags.includes("Seen")
+    ? {
+        ...app.value.message,
+        envelope: {
+          ...app.value.message.envelope,
+          flags: [...app.value.message.envelope.flags, "Seen"],
+        },
+      }
+    : app.value.message;
   patch({
     folders: app.value.folders.map((item) =>
       (item.id === folder.id || item.sourceIds.some((id) => sourceIds.has(id)))
@@ -1523,25 +1644,9 @@ export async function markFolderAsRead(folder: Mailbox) {
         ? { ...item, unread: 0 }
         : item
     ),
-    envelopes: retainForUnreadFilter(app.value.envelopes.map((envelope) =>
-      envelopeSources(envelope).some((source) => sourceIds.has(source.mailboxId))
-        && !envelope.flags.includes("Seen")
-        ? { ...envelope, flags: [...envelope.flags, "Seen"] }
-        : envelope
-    )),
-    message: app.value.message
-      && envelopeSources(app.value.message.envelope)
-        .some((source) => sourceIds.has(source.mailboxId))
-      && !app.value.message.envelope.flags.includes("Seen")
-      ? {
-          ...app.value.message,
-          envelope: {
-            ...app.value.message.envelope,
-            flags: [...app.value.message.envelope.flags, "Seen"],
-          },
-        }
-      : app.value.message,
-  });
+    envelopes,
+    message,
+  }, { keepThreadCounts: envelopes.length === beforeCount });
 
   let marked: number | null = null;
   try {
@@ -1597,7 +1702,8 @@ export async function setSelectedKeyword(rawKeyword: string, enabled: boolean) {
         },
       }
     : app.value.message;
-  patch({ envelopes, message });
+  // Tag edits only change keywords; membership and thread keys are unchanged.
+  patch({ envelopes, message }, { keepThreadCounts: true });
 
   const byFolder = new Map<string, {
     serverUid: number;
@@ -1987,6 +2093,46 @@ function newComposerId(): string {
   return `composer-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+/** Proton-style cap: at most 3 compose windows visible at once. */
+export const COMPOSER_WINDOW_LIMIT = 3;
+
+export function composerVisibleWindows(): ComposerSession[] {
+  return app.value.composerSessions
+    .filter((session) => composerIsVisibleWindow(session))
+    .slice(-COMPOSER_WINDOW_LIMIT);
+}
+
+function bodyTextWithoutSignature(html: string): string {
+  return html
+    .replace(/<p><\/p><p>-- <\/p><p>[\s\S]*<\/p>$/, "")
+    .replace(/<[^>]*>/g, "")
+    .replaceAll("&nbsp;", " ")
+    .trim();
+}
+
+/**
+ * Pristine = the user has typed nothing yet (a signature-only body counts
+ * as untouched). Pristine drafts are never persisted or synced, matching
+ * Proton: no draft exists until something is typed.
+ */
+export function draftIsPristine(session: ComposerSession): boolean {
+  const hasRecipients = [session.draft.to, session.draft.cc, session.draft.bcc]
+    .some((value) => value.trim() !== "");
+  return !hasRecipients
+    && session.draft.subject.trim() === ""
+    && bodyTextWithoutSignature(session.draft.html) === ""
+    && session.attachments.length === 0
+    && !session.threading.inReplyTo
+    && session.threading.references.length === 0;
+}
+
+export function composerHasPersisted(session: ComposerSession): boolean {
+  return session.saveState !== "idle"
+    || session.syncState !== "local"
+    || session.lastSavedAt !== null
+    || session.lastSyncedHash !== null;
+}
+
 /** A session with nothing worth keeping is never persisted or synced. */
 export function composerIsBlank(session: ComposerSession): boolean {
   const hasRecipients = [session.draft.to, session.draft.cc, session.draft.bcc]
@@ -2078,7 +2224,11 @@ function findComposerSession(id: string): ComposerSession | null {
   return app.value.composerSessions.find((session) => session.id === id) ?? null;
 }
 
-function composerSessionFromSaved(id: string, saved: SavedComposerDraft): ComposerSession {
+function composerSessionFromSaved(
+  id: string,
+  saved: SavedComposerDraft,
+  minimized = false,
+): ComposerSession {
   return {
     id,
     accountId: saved.accountId ?? null,
@@ -2089,6 +2239,8 @@ function composerSessionFromSaved(id: string, saved: SavedComposerDraft): Compos
     syncState: "local",
     lastSavedAt: null,
     lastSyncedHash: null,
+    minimized,
+    expanded: false,
   };
 }
 
@@ -2103,6 +2255,8 @@ function composerSessionFromLocalDraft(saved: Partial<ComposerSession["draft"]>)
     syncState: "local",
     lastSavedAt: null,
     lastSyncedHash: null,
+    minimized: true,
+    expanded: false,
   };
 }
 
@@ -2119,7 +2273,7 @@ export async function restoreComposerSessions(): Promise<void> {
   }
   const sessions: ComposerSession[] = [];
   for (const row of [...rows].reverse()) {
-    const session = composerSessionFromSaved(row.id, row.draft);
+    const session = composerSessionFromSaved(row.id, row.draft, true);
     if (composerIsBlank(session)) {
       api.deleteComposerDraft(row.id).catch(() => {});
       continue;
@@ -2155,6 +2309,10 @@ export function openComposer(
     patch({ lastNotice: "Add an account before composing a message." });
     return;
   }
+  if (composerVisibleWindows().length >= COMPOSER_WINDOW_LIMIT) {
+    patch({ lastNotice: "You can have at most 3 compose windows open" });
+    return;
+  }
   const folder = app.value.folders.find((item) => item.id === app.value.selectedFolderId);
   const account = app.value.accounts.find((item) => item.dbId === folder?.accountId)
     ?? app.value.accounts[0];
@@ -2176,6 +2334,8 @@ export function openComposer(
     syncState: "local",
     lastSavedAt: null,
     lastSyncedHash: null,
+    minimized: false,
+    expanded: false,
   };
   patch({
     composerSessions: [...app.value.composerSessions, session],
@@ -2186,14 +2346,59 @@ export function openComposer(
 }
 
 export function activateComposer(id: string) {
-  if (!findComposerSession(id)) return;
+  const session = findComposerSession(id);
+  if (!session) return;
+  session.minimized = false;
+  // A session outside the 3-window render slice becomes most-recent so it
+  // renders as a window again.
+  const visible = composerVisibleWindows();
+  if (!visible.some((item) => item.id === id)) {
+    patch({
+      composerSessions: [
+        ...app.value.composerSessions.filter((item) => item.id !== id),
+        session,
+      ],
+      activeComposerId: id,
+      discardConfirmId: null,
+    });
+    return;
+  }
   patch({ activeComposerId: id, discardConfirmId: null });
 }
 
-export function minimizeComposer() {
-  const id = app.value.activeComposerId;
+/** Expand or restore one session's window; other sessions keep their state. */
+export function setComposerExpanded(id: string, expanded: boolean) {
+  const session = findComposerSession(id);
+  if (!session) return;
+  session.expanded = expanded;
+}
+
+/** A session renders as a window unless its send is held or in flight. */
+export function composerIsVisibleWindow(session: ComposerSession): boolean {
+  return app.value.heldSends[session.id] === undefined
+    && app.value.sendingComposerId !== session.id;
+}
+
+export function minimizeComposer(targetId?: string) {
+  const id = targetId ?? app.value.activeComposerId;
   if (!id) return;
-  patch({ activeComposerId: null, discardConfirmId: null });
+  const session = findComposerSession(id);
+  if (!session) return;
+  session.minimized = true;
+  session.expanded = false;
+  // Minimizing a background window never steals focus. Minimizing the
+  // focused window moves focus to the most recent remaining open window
+  // (last in the list), skipping held/in-flight sessions.
+  if (app.value.activeComposerId === id) {
+    let next: string | null = null;
+    for (let index = app.value.composerSessions.length - 1; index >= 0; index -= 1) {
+      const candidate = app.value.composerSessions[index];
+      if (candidate.id === id || candidate.minimized || !composerIsVisibleWindow(candidate)) continue;
+      next = candidate.id;
+      break;
+    }
+    patch({ activeComposerId: next, discardConfirmId: null });
+  }
   void (async () => {
     await flushComposerSave(id);
     scheduleComposerSync(id);
@@ -2214,28 +2419,40 @@ function removeComposerSession(id: string, index: number, activateNext = true) {
     composerSyncTimers.delete(id);
   }
   const sessions = app.value.composerSessions.filter((session) => session.id !== id);
-  const active = app.value.activeComposerId === id
-    ? (activateNext ? sessions[Math.min(index, sessions.length - 1)]?.id ?? null : null)
-    : app.value.activeComposerId;
+  const wasActive = app.value.activeComposerId === id;
+  const next = wasActive && activateNext
+    ? sessions[Math.min(index, sessions.length - 1)] ?? null
+    : null;
+  if (next) next.minimized = false;
+  const active = wasActive ? next?.id ?? null : app.value.activeComposerId;
   patch({ composerSessions: sessions, activeComposerId: active, discardConfirmId: null });
 }
 
 export async function discardComposer(id: string) {
   const index = app.value.composerSessions.findIndex((session) => session.id === id);
   if (index === -1) return;
+  const session = app.value.composerSessions[index];
   patch({ discardConfirmId: null });
-  try {
-    await api.deleteComposerDraft(id);
-  } catch {
-    patch({ lastNotice: "Draft removed locally; server copy may remain" });
+  // Never persisted (nothing typed yet): there is no draft row to delete.
+  if (!(draftIsPristine(session) && !composerHasPersisted(session))) {
+    try {
+      await api.deleteComposerDraft(id);
+    } catch {
+      patch({ lastNotice: "Draft removed locally; server copy may remain" });
+    }
   }
   removeComposerSession(id, index);
 }
 
-/** Blank sessions close synchronously: they were never persisted. */
+/** Blank/pristine sessions close synchronously: they were never persisted. */
 export function requestDiscardComposer(id: string) {
   const session = findComposerSession(id);
   if (!session) return;
+  if (draftIsPristine(session) && !composerHasPersisted(session)) {
+    const index = app.value.composerSessions.findIndex((item) => item.id === id);
+    removeComposerSession(id, index);
+    return;
+  }
   if (composerIsBlank(session)) {
     const index = app.value.composerSessions.findIndex((item) => item.id === id);
     removeComposerSession(id, index);
@@ -2400,6 +2617,10 @@ export async function adoptServerDraft(envelope?: Envelope): Promise<void> {
       activateComposer(saved.id);
       return;
     }
+    if (composerVisibleWindows().length >= COMPOSER_WINDOW_LIMIT) {
+      patch({ lastNotice: "You can have at most 3 compose windows open" });
+      return;
+    }
     const session = composerSessionFromSaved(saved.id, saved.draft);
     patch({
       composerSessions: [...app.value.composerSessions, session],
@@ -2421,6 +2642,12 @@ export async function flushComposerSave(id: string): Promise<void> {
   }
   const session = findComposerSession(id);
   if (!session) return;
+  // Nothing typed yet: no draft row is created (Proton model). A pristine
+  // session that was previously persisted keeps the existing blank path.
+  if (draftIsPristine(session) && !composerHasPersisted(session)) {
+    session.saveState = "idle";
+    return;
+  }
   if (composerIsBlank(session)) {
     session.saveState = "idle";
     return;
@@ -2448,7 +2675,16 @@ export async function flushComposerSave(id: string): Promise<void> {
 }
 
 export function scheduleComposerSave(id: string) {
-  if (!findComposerSession(id)) return;
+  const session = findComposerSession(id);
+  if (!session) return;
+  if (draftIsPristine(session) && !composerHasPersisted(session)) {
+    const pending = composerSaveTimers.get(id);
+    if (pending !== undefined) {
+      clearTimeout(pending);
+      composerSaveTimers.delete(id);
+    }
+    return;
+  }
   const pending = composerSaveTimers.get(id);
   if (pending !== undefined) clearTimeout(pending);
   composerSaveTimers.set(id, setTimeout(() => {
@@ -2459,6 +2695,7 @@ export function scheduleComposerSave(id: string) {
 async function syncComposerSession(id: string) {
   const session = findComposerSession(id);
   if (!session || composerIsBlank(session)) return;
+  if (draftIsPristine(session) && !composerHasPersisted(session)) return;
   // The backend sync uploads whatever the DB row holds, so flush first and
   // remember the hash of exactly that payload.
   await flushComposerSave(id);
@@ -2482,6 +2719,7 @@ async function syncComposerSession(id: string) {
 function scheduleComposerSync(id: string) {
   const session = findComposerSession(id);
   if (!session) return;
+  if (draftIsPristine(session) && !composerHasPersisted(session)) return;
   const pending = composerSyncTimers.get(id);
   clearTimeout(pending);
   // Every remote sync APPENDs the whole message and deletes the previous copy,
@@ -2596,11 +2834,13 @@ async function deliverComposer(id: string) {
   const account = app.value.accounts.find((item) => item.id === session.accountId)
     ?? app.value.accounts[0];
   if (!account) {
+    session.minimized = false;
     patch({ lastError: "no account configured", activeComposerId: id });
     return;
   }
   const recipients = composerRecipients(session);
   if (typeof recipients === "string") {
+    session.minimized = false;
     patch({ lastError: recipients, activeComposerId: id });
     return;
   }
@@ -2656,6 +2896,8 @@ async function deliverComposer(id: string) {
       patch({ lastNotice: "Draft removed locally; server copy may remain" });
     });
   } catch (e) {
+    const current = findComposerSession(id);
+    if (current) current.minimized = false;
     patch({ lastError: String(e), activeComposerId: id });
   } finally {
     if (app.value.sendingComposerId === id) patch({ sendingComposerId: null });
@@ -2700,6 +2942,8 @@ export async function sendComposer(id: string) {
 export function undoSend(id: string) {
   if (app.value.heldSends[id] === undefined) return;
   clearHeldSend(id);
+  const session = findComposerSession(id);
+  if (session) session.minimized = false;
   patch({ activeComposerId: id, lastNotice: "Send undone" });
 }
 

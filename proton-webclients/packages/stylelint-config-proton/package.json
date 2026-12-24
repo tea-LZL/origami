@@ -1,0 +1,25 @@
+{
+    "name": "@proton/stylelint-config-proton",
+    "license": "ISC",
+    "author": "Proton AG",
+    "main": "index.js",
+    "files": [
+        "index.js"
+    ],
+    "scripts": {
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "dependencies": {
+        "stylelint": "catalog:",
+        "stylelint-config-prettier-scss": "^1.0.0",
+        "stylelint-config-standard-scss": "catalog:",
+        "stylelint-use-logical-spec": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:"
+    }
+}

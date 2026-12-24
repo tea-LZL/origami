@@ -1,0 +1,42 @@
+{
+    "name": "lumo-ui-storybook",
+    "private": true,
+    "scripts": {
+        "build": "storybook build --loglevel warn --quiet",
+        "check:types": "tsc --checkers 1",
+        "dev": "storybook dev -p 6007",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "dependencies": {
+        "@proton/atoms": "workspace:^",
+        "@proton/charts": "workspace:^",
+        "@proton/colors": "workspace:^",
+        "@proton/components": "workspace:^",
+        "@proton/icons": "workspace:^",
+        "@proton/lumo-ui": "workspace:^",
+        "@proton/pack": "workspace:^",
+        "@proton/styles": "workspace:^",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+        "webpack": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/types": "workspace:^",
+        "@storybook/addon-docs": "catalog:",
+        "@storybook/react-webpack5": "catalog:",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "mini-css-extract-plugin": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "storybook": "catalog:",
+        "terser-webpack-plugin": "catalog:",
+        "typescript": "catalog:"
+    }
+}

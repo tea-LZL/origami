@@ -1,0 +1,60 @@
+{
+    "name": "@proton/key-transparency",
+    "description": "ProtonMail Key Transparency Web Client",
+    "license": "MIT",
+    "author": "ProtonMail",
+    "exports": {
+        "./helpers/apiHelpers": "./lib/helpers/apiHelpers.ts",
+        "./helpers/createKTVerifier": "./lib/helpers/createKTVerifier.ts",
+        "./helpers/ktActivation": "./lib/helpers/ktActivation.ts",
+        "./helpers/utils": "./lib/helpers/utils.ts",
+        "./interfaces": "./lib/interfaces.ts",
+        "./keys/getAndVerifyApiKeys": "./lib/keys/getAndVerifyApiKeys.ts",
+        "./keys/getPublicKeysEmailHelper": "./lib/keys/getPublicKeysEmailHelper.ts",
+        "./keys/getVerifiedPublicKeys": "./lib/keys/getVerifiedPublicKeys.ts",
+        "./shared/createKeyMigrationKTVerifier": "./lib/shared/createKeyMigrationKTVerifier.ts",
+        "./shared/createPreAuthKTVerifier": "./lib/shared/createPreAuthKTVerifier.ts",
+        "./shared/resetSelfAudit": "./lib/shared/resetSelfAudit.ts",
+        "./shared/resignSKLWithPrimaryKey": "./lib/shared/resignSKLWithPrimaryKey.ts",
+        "./shared/runSelfAudit": "./lib/shared/runSelfAudit.ts",
+        "./shared/selfAuditStatus": "./lib/shared/selfAuditStatus.ts",
+        "./storage/selfAuditResult": "./lib/storage/selfAuditResult.ts",
+        "./verification/verifyKeys": "./lib/verification/verifyKeys.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "i18n:validate": "proton-i18n validate lint-functions",
+        "lint": "oxlint --quiet",
+        "test": "TZ=UTC vitest",
+        "test:ci": "TZ=UTC vitest run"
+    },
+    "dependencies": {
+        "@noble/ed25519": "catalog:",
+        "@proton/cross-storage": "workspace:^",
+        "@proton/metrics": "workspace:^",
+        "@proton/shared": "workspace:^",
+        "@proton/utils": "workspace:^",
+        "@protontech/crypto": "catalog:",
+        "asn1js": "^3.1.0",
+        "date-fns": "catalog:",
+        "pkijs": "^3.4.3",
+        "pvutils": "^1.2.0",
+        "ttag": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/i18n": "workspace:^",
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/polyfill": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@types/node": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "happy-dom": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    }
+}

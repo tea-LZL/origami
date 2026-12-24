@@ -1,0 +1,41 @@
+import { c } from 'ttag';
+
+import { getPlanTitle, isTrial } from '@proton/payments/core/subscription/helpers';
+import type { Subscription } from '@proton/payments/core/subscription/interface';
+
+interface Props {
+    changedSubscription: Subscription | undefined;
+    hasPaymentMethod: boolean;
+    taxFields: React.ReactNode;
+    isPassBasic?: boolean;
+}
+
+export const NoPaymentRequiredNote = ({ changedSubscription, hasPaymentMethod, taxFields, isPassBasic }: Props) => {
+    const trial = isTrial(changedSubscription);
+    const planTitle = getPlanTitle(changedSubscription);
+
+    if (isPassBasic) {
+        return <div className="mb-4">{c('Info').t`No payment is required.`}</div>;
+    }
+
+    return (
+        <div>
+            {!trial && <div className="mb-4">{c('Info').t`No payment is required at this time.`}</div>}
+            {trial && !hasPaymentMethod && (
+                <>
+                    <div className="mb-4">
+                        {c('Info')
+                            .t`You have a trial ${planTitle} subscription. If you would like to continue your subscription after the trial period, please add a payment method.`}
+                    </div>
+                    {taxFields}
+                </>
+            )}
+            {trial && hasPaymentMethod && (
+                <div className="mb-4">
+                    {c('Info')
+                        .t`You have a trial ${planTitle} subscription. No payment is required at this time. Your subscription will be automatically renewed at the end of the trial period.`}
+                </div>
+            )}
+        </div>
+    );
+};

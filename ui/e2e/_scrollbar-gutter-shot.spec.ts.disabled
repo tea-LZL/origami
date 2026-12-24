@@ -1,0 +1,30 @@
+import { expect, test } from "@playwright/test";
+import { envelope } from "./fixtures";
+import { installTauri } from "./tauri";
+
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
+
+test("scrollbar gutter screenshot", async ({ page }) => {
+  const rows = Array.from({ length: 60 }, (_, i) => envelope(i + 1, `Gutter row ${i + 1}`));
+  await installTauri(page, { envelopes: rows });
+  await page.goto("/");
+  const virtual = page.locator(".virtual");
+  await expect(virtual).toBeVisible();
+  await page.getByRole("option", { name: /Gutter row 8/ }).hover();
+  const geometry = await virtual.evaluate((node) => {
+    const row = node.querySelector<HTMLElement>(".row:hover")!;
+    const s = node.getBoundingClientRect();
+    const r = row.getBoundingClientRect();
+    const cs = getComputedStyle(node);
+    return {
+      scrollerRight: s.right,
+      rowRight: r.right,
+      gap: s.right - r.right,
+      gutter: node.offsetWidth - node.clientWidth,
+      paddingRight: cs.paddingRight,
+      scrollbarGutter: cs.scrollbarGutter,
+    };
+  });
+  console.log("scrollbar-gutter geometry", JSON.stringify(geometry));
+  await virtual.screenshot({ path: "/tmp/opencode/compose-fix/scrollbar-gutter.png" });
+});

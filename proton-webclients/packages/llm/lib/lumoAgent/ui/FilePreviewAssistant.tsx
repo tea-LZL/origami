@@ -1,0 +1,72 @@
+import { c } from 'ttag';
+
+import { Button } from '@proton/atoms/Button/Button';
+import { Tooltip } from '@proton/atoms/Tooltip/Tooltip';
+import { IcCross } from '@proton/icons/icons/IcCross';
+import LumoWordmark from '@proton/lumo-ui/shared-components/LumoWordmark/LumoWordmark';
+import { LUMO_SHORT_APP_NAME } from '@proton/shared/lib/constants';
+import { useTheme } from '@proton/theme/ThemeProvider';
+
+import LumoAgentPanel from './LumoAgentPanel';
+import { LumoConversationHeaderActions } from './LumoConversationHeaderActions';
+import type { LumoAgentConfig } from './types';
+import useLumoAgent from './useLumoAgent';
+
+import '@proton/lumo-ui/styles/lumo-ui.scss';
+
+import './lumoAgent.scss';
+
+// TODO: the conversation lives in this component's state, so it lasts as long as the file stays open.
+// Persist it the way Lumo's own history does (encrypted, server-side) rather than putting file contents
+// in browser storage.
+
+interface Props {
+    config: LumoAgentConfig;
+    onClose: () => void;
+}
+
+/**
+ * The assistant side panel for the file open in the preview. One conversation per file: the caller keys
+ * this component on the file, so moving to another one starts fresh.
+ *
+ * It draws its own header because the panel is not wrapped in `DrawerView` — same wordmark and actions as
+ * {@link DrawerLumoView}, plus a close button of its own (DrawerView's closes the app-wide drawer).
+ */
+export const FilePreviewAssistant = ({ config, onClose }: Props) => {
+    const { items, isBusy, hasConversation, draft, setDraft, send, stop, confirm, cancel, clear } =
+        useLumoAgent(config);
+    const theme = useTheme();
+
+    const closeLabel = c('Action').t`Close`;
+
+    return (
+        <div id="lumo-side-panel" className="flex flex-column flex-nowrap h-full overflow-hidden">
+            <div className="flex flex-nowrap items-center justify-space-between gap-2 p-2 border-bottom border-weak">
+                <LumoWordmark dark={theme.information.dark} alt={LUMO_SHORT_APP_NAME} />
+                <div className="flex flex-nowrap items-center">
+                    <LumoConversationHeaderActions hasConversation={hasConversation} clear={clear} />
+                    <Tooltip title={closeLabel}>
+                        <Button icon color="weak" shape="ghost" onClick={onClose}>
+                            <IcCross alt={closeLabel} />
+                        </Button>
+                    </Tooltip>
+                </div>
+            </div>
+            <div className="lumo-ui flex-1 overflow-hidden">
+                <LumoAgentPanel
+                    items={items}
+                    isBusy={isBusy}
+                    cardRenderers={config.cardRenderers}
+                    serverToolMeta={config.serverToolMeta}
+                    draft={draft}
+                    onDraftChange={setDraft}
+                    onSend={send}
+                    onStop={stop}
+                    onClose={onClose}
+                    onConfirm={confirm}
+                    onCancel={cancel}
+                />
+            </div>
+        </div>
+    );
+};

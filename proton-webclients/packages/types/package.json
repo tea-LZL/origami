@@ -1,0 +1,15 @@
+{
+    "name": "@proton/types",
+    "version": "0.0.1",
+    "types": "./index.d.ts",
+    "scripts": {
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:"
+    }
+}

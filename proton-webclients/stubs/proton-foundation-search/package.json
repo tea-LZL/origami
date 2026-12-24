@@ -1,0 +1,6 @@
+{
+  "name": "@proton/proton-foundation-search",
+  "version": "2.0.0-rc1",
+  "main": "index.js",
+  "private": true
+}

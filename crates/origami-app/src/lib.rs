@@ -1,8 +1,8 @@
-mod commands;
+pub mod commands;
 pub mod display_lru;
 mod notifications;
 mod oauth_flow;
-mod state;
+pub mod state;
 
 use origami_core::model::Flag;
 use tauri::Manager;
@@ -366,6 +366,7 @@ pub fn run() {
             commands::list_unified_inbox,
             commands::get_cached_message,
             commands::get_message,
+            commands::get_message_any,
             commands::get_message_raw,
             commands::adopt_server_draft,
             commands::get_attachment,
@@ -379,8 +380,10 @@ pub fn run() {
             commands::empty_trash,
             commands::sync_now,
             commands::prefetch_display,
+            commands::prefetch_messages,
             commands::prefetch_selected_folder,
             commands::prefetch_history,
+            commands::download_progress,
             commands::trim_display_cache,
             commands::search,
             commands::search_count,

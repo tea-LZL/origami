@@ -1,0 +1,57 @@
+import type { Plan } from '@proton/shared/lib/payments/plan/interface';
+
+import type { PLANS } from '../constants';
+import type { Currency, Cycle } from '../interface';
+
+export interface ResolvedOffer {
+    name: string;
+    discountedAmount: number;
+    defaultAmount: number;
+    discountPercent: number;
+}
+
+export type ResolvedPromotion =
+    | { kind: 'offer'; offer: ResolvedOffer }
+    | { kind: 'coupon'; coupon: string }
+    | { kind: 'none' };
+
+interface ResolveOfferParams {
+    plans: Plan[];
+    planName: PLANS;
+    cycle: Cycle;
+    currency: Currency;
+    offerName: string;
+}
+
+export const resolveOffer = ({
+    plans,
+    planName,
+    cycle,
+    currency,
+    offerName,
+}: ResolveOfferParams): ResolvedOffer | undefined => {
+    const plan = plans.find((candidate) => candidate.Name === planName && candidate.Currency === currency);
+    const offer = plan?.Offers?.[cycle];
+    const discountedAmount = plan?.Pricing[cycle];
+    const defaultAmount = plan?.DefaultPricing?.[cycle];
+
+    if (offer?.Name.toLowerCase() !== offerName.toLowerCase() || discountedAmount === undefined || !defaultAmount) {
+        return undefined;
+    }
+
+    return {
+        name: offer.Name,
+        discountedAmount,
+        defaultAmount,
+        discountPercent: Math.round((1 - discountedAmount / defaultAmount) * 100),
+    };
+};
+
+/** An offer that resolves wins over a coupon. */
+export const resolvePromotion = ({ offer, coupon }: { offer?: ResolvedOffer; coupon?: string }): ResolvedPromotion => {
+    if (offer) {
+        return { kind: 'offer', offer };
+    }
+
+    return coupon ? { kind: 'coupon', coupon } : { kind: 'none' };
+};

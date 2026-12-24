@@ -4,6 +4,7 @@ vi.mock("./api", () => ({
   api: {
     getCachedMessage: vi.fn(),
     getMessage: vi.fn(),
+    getMessageAny: vi.fn(),
     storeFlags: vi.fn(),
     storeFlagsBatch: vi.fn().mockResolvedValue(undefined),
     markFolderRead: vi.fn().mockResolvedValue(0),
@@ -20,7 +21,7 @@ import { app, applyFontScale, applyInterfaceScale, markFolderAsRead, selectEnvel
 import type { MessageDto } from "./api";
 import type { Envelope, Mailbox } from "./types";
 
-const cached = vi.mocked(api.getCachedMessage);
+const getAny = vi.mocked(api.getMessageAny);
 const storeFlags = vi.mocked(api.storeFlags);
 
 // jsdom may not provide localStorage in every environment (see
@@ -98,9 +99,7 @@ describe("delayed mark as read", () => {
     app.value.message = null;
     app.value.markReadDelay = 0;
     app.value.unreadOnly = false;
-    cached.mockReset().mockImplementation(async (folderId: string, serverUid: number) =>
-      message("row-1"),
-    );
+    getAny.mockReset().mockImplementation(async () => message("row-1"));
     storeFlags.mockReset().mockResolvedValue(undefined);
   });
 
@@ -116,7 +115,7 @@ describe("delayed mark as read", () => {
 
   it("marks read after the open, not inside the click handler", async () => {
     vi.useFakeTimers();
-    cached.mockResolvedValue(withoutSeen("row-1"));
+    getAny.mockResolvedValue(withoutSeen("row-1"));
     const order: string[] = [];
     setTimeout(() => order.push("paint-boundary"), 0);
     storeFlags.mockImplementation(async () => { order.push("storeFlags"); });
@@ -130,8 +129,8 @@ describe("delayed mark as read", () => {
     vi.useFakeTimers();
     // Each cached body must belong to the row being opened; a body for the
     // wrong id would short-circuit the open before the mark-read block.
-    cached.mockImplementation(async (_folderId: string, serverUid: number) =>
-      withoutSeen(serverUid === 2 ? "row-2" : "row-1"),
+    getAny.mockImplementation(async (sources) =>
+      withoutSeen(sources[0]?.serverUid === 2 ? "row-2" : "row-1"),
     );
     await selectEnvelope(envelope("row-1", [], 1));
     await vi.advanceTimersByTimeAsync(0);
@@ -150,8 +149,8 @@ describe("delayed mark as read", () => {
   it("unread_only_drops_the_previous_row_after_opening_another", async () => {
     app.value.unreadOnly = true;
     app.value.envelopes = [envelope("row-1"), envelope("row-2", [], 2)];
-    cached.mockImplementation(async (_folderId: string, serverUid: number) =>
-      withoutSeen(serverUid === 2 ? "row-2" : "row-1"),
+    getAny.mockImplementation(async (sources) =>
+      withoutSeen(sources[0]?.serverUid === 2 ? "row-2" : "row-1"),
     );
     await selectEnvelope(envelope("row-1"));
     await vi.advanceTimersByTimeAsync(0);

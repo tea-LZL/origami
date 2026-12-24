@@ -1,0 +1,6 @@
+{
+  "name": "@proton-docs/sheets-editor",
+  "version": "0.15.2",
+  "main": "index.js",
+  "private": true
+}

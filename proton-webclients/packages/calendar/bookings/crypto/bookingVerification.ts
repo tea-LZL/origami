@@ -1,0 +1,60 @@
+import { CryptoProxy, VERIFICATION_STATUS } from '@protontech/crypto';
+
+import { SentryCalendarInitiatives, traceInitiativeError } from '@proton/shared/lib/helpers/sentry';
+import type { VerificationPreferences } from '@proton/shared/lib/interfaces/VerificationPreferences';
+import { shouldCheckSignatureVerificationStatus } from '@proton/shared/lib/keys/verificationPreferencesHelpers';
+
+import type { APISlot } from '../types';
+import { JSONFormatTextData } from './bookingEncryptionHelpers';
+import { bookingSlotSignatureContextValue } from './cryptoHelpers';
+
+export const verifyBookingSlots = async ({
+    bookingSlots,
+    bookingUID,
+    verificationPreferences,
+}: {
+    bookingSlots: APISlot[];
+    bookingUID: string;
+    verificationPreferences: VerificationPreferences;
+}) => {
+    const slotsArray = [];
+
+    for (const slot of bookingSlots) {
+        slotsArray.push(
+            CryptoProxy.verifyMessage({
+                textData: JSONFormatTextData({
+                    EndTime: slot.EndTime,
+                    RRule: slot.RRule,
+                    StartTime: slot.StartTime,
+                    Timezone: slot.Timezone,
+                }),
+                binarySignature: Uint8Array.fromBase64(slot.DetachedSignature),
+                verificationKeys: verificationPreferences.verifyingKeys,
+                signatureContext:
+                    verificationPreferences && verificationPreferences.verifyingKeys.length > 0
+                        ? { value: bookingSlotSignatureContextValue(bookingUID), required: true }
+                        : undefined,
+            })
+        );
+    }
+
+    const results = await Promise.all(slotsArray);
+    let failedToVerify = false;
+    if (
+        verificationPreferences &&
+        shouldCheckSignatureVerificationStatus(verificationPreferences) &&
+        results.some((res) => res.verificationStatus !== VERIFICATION_STATUS.SIGNED_AND_VALID)
+    ) {
+        traceInitiativeError(SentryCalendarInitiatives.BOOKINGS, {
+            type: 'bookingSlots',
+            verificationStatusArray: results.map(({ verificationStatus }) => verificationStatus),
+            bookingUID,
+        });
+
+        failedToVerify = true;
+    }
+
+    return {
+        failedToVerify,
+    };
+};

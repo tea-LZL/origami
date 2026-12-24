@@ -1,0 +1,9 @@
+{
+    "extends": "../../tsconfig.base.json",
+    "compilerOptions": {
+        "lib": ["dom", "dom.iterable", "esnext", "WebWorker"],
+        "types": ["@proton/types", "global-types-monorepo", "webpack-env", "node", "vitest/globals"]
+    },
+    // The browser test config imports Playwright types, which pull in Electron's global DOM types.
+    "exclude": ["**/node_modules/*", "**/dist/*", "**/.*/", "e2e", "vitest.browser.config.ts"]
+}

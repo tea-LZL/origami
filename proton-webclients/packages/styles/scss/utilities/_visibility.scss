@@ -1,0 +1,72 @@
+@use 'sass:map';
+@use '../lib/config' as *;
+@use '../lib/rem' as *;
+
+/* to hide text with accessibility… a11y */
+.invisible,
+.sr-only {
+	position: absolute;
+	inset-block-start: 0; // needed for Safari dumb and 💩 behaviour
+	block-size: 1px;
+	inline-size: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	border: 0;
+	clip: rect(0 0 0 0);
+	clip-path: inset(50%);
+	white-space: nowrap; // otherwise each word wraps to its own line in the 1px box, and some screen readers read them run together
+}
+
+/* sr-only until it has keyboard focus, then shown in the top start corner, e.g. a skip link: class="sr-only sr-only-focusable" */
+.sr-only-focusable:focus {
+	inset-block-start: var(--space-2);
+	inset-inline-start: var(--space-2);
+	z-index: map.get($z-indexes, 'up') + 1; // above the collapsed sidebar, which is also 'up' and comes later in the page
+	block-size: auto;
+	inline-size: auto;
+	padding-block: var(--space-2);
+	padding-inline: var(--space-4);
+	margin: 0;
+	overflow: visible;
+	clip: auto;
+	clip-path: none;
+	white-space: normal;
+	border: 1px solid var(--border-norm);
+	border-radius: var(--border-radius-full);
+	background-color: var(--background-norm);
+	color: var(--text-norm);
+	font-weight: var(--font-weight-semibold);
+	text-decoration: none;
+}
+
+/* The macOS window buttons are drawn over the top start corner of the desktop apps */
+.is-electron-mac .sr-only-focusable:focus {
+	inset-inline-start: rem(80);
+	-webkit-app-region: no-drag;
+}
+
+.visibility-hidden {
+	visibility: hidden;
+}
+
+.invisible-number-input-arrow {
+	/* Chrome, Safari, Edge, Opera */
+	&::-webkit-outer-spin-button,
+	input::-webkit-outer-spin-button,
+	&::-webkit-inner-spin-button,
+	input::-webkit-inner-spin-button {
+		appearance: none;
+		margin: 0;
+	}
+
+	/* Firefox */
+	input[type='number'],
+	&[type='number'] {
+		appearance: textfield;
+	}
+}
+
+.one-of:not(:empty) ~ .one-of {
+	display: none;
+}

@@ -4,6 +4,7 @@ vi.mock("./api", () => ({
   api: {
     getCachedMessage: vi.fn(),
     getMessage: vi.fn(),
+    getMessageAny: vi.fn(),
     storeFlags: vi.fn().mockResolvedValue(undefined),
     storeFlagsBatch: vi.fn().mockResolvedValue(undefined),
     storeKeywordsBatch: vi.fn().mockResolvedValue(undefined),
@@ -145,8 +146,8 @@ describe("auto-advance after destructive actions", () => {
     app.value.selectedMessageIds = [];
     app.value.selectionAnchorId = null;
     app.value.undoAction = null;
-    vi.mocked(api.getCachedMessage).mockImplementation(async (_folderId, serverUid) =>
-      message(serverUid === env("page2").serverUid ? "page2" : "row"),
+    vi.mocked(api.getMessageAny).mockImplementation(async (sources) =>
+      message(sources[0]?.serverUid === env("page2").serverUid ? "page2" : "row"),
     );
     vi.mocked(api.listEnvelopes).mockResolvedValue([]);
     vi.mocked(api.listFolders).mockResolvedValue(app.value.folders);
@@ -448,5 +449,135 @@ describe("auto-advance after destructive actions", () => {
 
     expect(restoredFolderScroll()).toBe(60);
     app.value.searchQuery = "";
+  });
+
+  it("search_scroll_does_not_overwrite_the_folder_snapshot", () => {
+    app.value.selectedFolderId = "search-guard-folder";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.listCollapsed = false;
+    recordFolderScroll(75);
+    openEnvelopeFullApp(env("guard-first"));
+    app.value.searchQuery = "invoice";
+    recordFolderScroll(0);
+
+    expect(restoredFolderScroll()).toBe(75);
+    app.value.searchQuery = "";
+  });
+
+  it("folder_restores_scroll_and_selection_after_visiting_the_unified_inbox", async () => {
+    const folderRows = [env("f1"), env("f2"), env("f3")];
+    app.value.selectedFolderId = "return-folder";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.listCollapsed = false;
+    app.value.envelopes = folderRows;
+    app.value.selectedEnvelope = folderRows[1]!;
+    app.value.selectedMessageIds = ["f2", "f3"];
+    app.value.selectionAnchorId = "f2";
+    vi.mocked(api.listEnvelopes).mockResolvedValue(folderRows);
+    recordFolderScroll(240);
+
+    await selectUnifiedInbox();
+    expect(app.value.unifiedInbox).toBe(true);
+    expect(app.value.selectedFolderId).toBeNull();
+
+    // Switching back restores the snapshot taken when leaving the folder.
+    await selectFolder("return-folder");
+    expect(app.value.unifiedInbox).toBe(false);
+    expect(app.value.selectedFolderId).toBe("return-folder");
+    expect(app.value.envelopes.map((e) => e.id)).toEqual(["f1", "f2", "f3"]);
+    expect(app.value.selectedEnvelope?.id).toBe("f2");
+    expect(app.value.selectedMessageIds).toEqual(["f2", "f3"]);
+    expect(app.value.selectionAnchorId).toBe("f2");
+    expect(restoredFolderScroll()).toBe(240);
+  });
+
+  it("selecting_the_unified_inbox_again_keeps_the_current_list", async () => {
+    app.value.unifiedInbox = true;
+    app.value.selectedFolderId = null;
+    app.value.searchQuery = "";
+    const row = env("kept-row");
+    app.value.envelopes = [row];
+    app.value.selectedEnvelope = row;
+    app.value.selectedMessageIds = ["kept-row"];
+    recordFolderScroll(90);
+
+    await selectUnifiedInbox();
+
+    expect(api.listUnifiedInbox).not.toHaveBeenCalled();
+    expect(app.value.envelopes).toEqual([row]);
+    expect(app.value.selectedEnvelope?.id).toBe("kept-row");
+    expect(app.value.selectedMessageIds).toEqual(["kept-row"]);
+    expect(restoredFolderScroll()).toBe(90);
+  });
+
+  it("hiding_and_showing_the_list_preserves_scroll_for_a_never_snapshotted_folder", () => {
+    app.value.selectedFolderId = "toggle-never-snapshotted";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.listCollapsed = false;
+    recordFolderScroll(180);
+
+    // No cached view yet: the live baseline still answers while on screen.
+    expect(restoredFolderScroll()).toBe(180);
+
+    toggleList();
+    expect(app.value.listCollapsed).toBe(true);
+    expect(restoredFolderScroll()).toBe(180);
+
+    toggleList();
+    expect(app.value.listCollapsed).toBe(false);
+    expect(restoredFolderScroll()).toBe(180);
+  });
+
+  it("hiding_the_list_does_not_snapshot_search_results_over_the_folder_view", async () => {
+    const folderRow = env("keep-row");
+    app.value.selectedFolderId = "toggle-search-guard";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    app.value.listCollapsed = false;
+    app.value.envelopes = [folderRow];
+    app.value.selectedEnvelope = folderRow;
+    app.value.selectedMessageIds = ["keep-row"];
+    vi.mocked(api.listEnvelopes).mockResolvedValue([folderRow]);
+    recordFolderScroll(30);
+
+    // Cache the browse view by hiding and showing the list once.
+    toggleList();
+    toggleList();
+    expect(app.value.listCollapsed).toBe(false);
+
+    // Search results replace the list; hiding now must skip the snapshot.
+    app.value.searchQuery = "invoice";
+    app.value.envelopes = [env("search-hit")];
+    app.value.selectedEnvelope = env("search-hit");
+    app.value.selectedMessageIds = ["search-hit"];
+    toggleList();
+    toggleList();
+
+    // Switch away while still searching, then come back: the browse view is
+    // restored with its cached selection and scroll.
+    await selectFolder("other-after-toggle");
+    await selectFolder("toggle-search-guard");
+    app.value.searchQuery = "";
+    expect(app.value.selectedEnvelope?.id).toBe("keep-row");
+    expect(app.value.selectedMessageIds).toEqual(["keep-row"]);
+    expect(restoredFolderScroll()).toBe(30);
+  });
+
+  it("clearing_a_search_restores_the_live_folder_scroll_without_a_snapshot", () => {
+    app.value.selectedFolderId = "search-live-fallback";
+    app.value.unifiedInbox = false;
+    app.value.searchQuery = "";
+    recordFolderScroll(320);
+
+    app.value.searchQuery = "invoice";
+    // Search scrolling is ignored; the folder position stays restorable.
+    recordFolderScroll(40);
+    expect(restoredFolderScroll()).toBe(320);
+
+    app.value.searchQuery = "";
+    expect(restoredFolderScroll()).toBe(320);
   });
 });

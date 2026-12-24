@@ -29,3 +29,11 @@ packaging/arch/*.pkg.tar.zst.sha256
 
 # Local git worktrees
 .worktrees/
+
+# Proton lift (Chromium shell): build outputs, vendored deps
+/proton-dist/
+/shell/node_modules/
+/shell/dist/
+/shell/e2e-*.png
+/shell/e2e-rects.json
+/proton-webclients/applications/mail/dist/

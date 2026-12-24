@@ -27,7 +27,7 @@ use crate::display_lru::{display_key, parsed_with_cache};
 use crate::oauth_flow;
 use crate::state::{self, AppState};
 
-type CmdResult<T> = Result<T, String>;
+pub type CmdResult<T> = Result<T, String>;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     origami_core::redact::redact_secrets(&e.to_string())
@@ -114,6 +114,7 @@ pub struct MailboxDto {
     pub role: MailboxRole,
     pub total: u32,
     pub unread: u32,
+    pub subscribed: bool,
     pub source_ids: Vec<String>,
 }
 
@@ -131,6 +132,7 @@ fn collapse_folders_with_counts(
                 role: folder.role,
                 total: folder.total,
                 unread: folder.unread,
+                subscribed: folder.subscribed,
                 source_ids: vec![folder.id],
             });
             continue;
@@ -163,6 +165,7 @@ fn collapse_folders_with_counts(
                 role: MailboxRole::Sent,
                 total,
                 unread,
+                subscribed: folder.subscribed,
                 source_ids: vec![folder.id],
             });
         }
@@ -253,12 +256,23 @@ fn account_dtos_from_config(
 
 #[tauri::command]
 pub fn list_accounts(state: State<'_, AppState>) -> CmdResult<Vec<AccountDto>> {
+    list_accounts_impl(state.inner())
+}
+
+pub fn list_accounts_impl(state: &AppState) -> CmdResult<Vec<AccountDto>> {
     account_dtos_from_config(&state.store, &state.read_config())
 }
 
 #[tauri::command]
 pub fn list_folders(
     state: State<'_, AppState>,
+    account_db_id: Option<String>,
+) -> CmdResult<Vec<MailboxDto>> {
+    list_folders_impl(state.inner(), account_db_id)
+}
+
+pub fn list_folders_impl(
+    state: &AppState,
     account_db_id: Option<String>,
 ) -> CmdResult<Vec<MailboxDto>> {
     match account_db_id {
@@ -289,6 +303,14 @@ pub async fn create_folder(
     account_id: String,
     name: String,
 ) -> CmdResult<()> {
+    create_folder_impl(state.inner(), account_id, name).await
+}
+
+pub async fn create_folder_impl(
+    state: &AppState,
+    account_id: String,
+    name: String,
+) -> CmdResult<()> {
     let name = name.trim();
     if name.is_empty() {
         return Err("folder name is required".to_string());
@@ -316,6 +338,14 @@ pub async fn set_folder_subscribed(
     folder_id: String,
     subscribed: bool,
 ) -> CmdResult<()> {
+    set_folder_subscribed_impl(state.inner(), folder_id, subscribed).await
+}
+
+pub async fn set_folder_subscribed_impl(
+    state: &AppState,
+    folder_id: String,
+    subscribed: bool,
+) -> CmdResult<()> {
     let (account_config_id, _account_db_id, mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
     state
@@ -339,6 +369,14 @@ pub async fn rename_folder(
     folder_id: String,
     name: String,
 ) -> CmdResult<()> {
+    rename_folder_impl(state.inner(), folder_id, name).await
+}
+
+pub async fn rename_folder_impl(
+    state: &AppState,
+    folder_id: String,
+    name: String,
+) -> CmdResult<()> {
     if state.store.folder_role(&folder_id).map_err(err)? != Some(MailboxRole::Other) {
         return Err("special folders cannot be renamed".to_string());
     }
@@ -354,6 +392,10 @@ pub async fn rename_folder(
 
 #[tauri::command]
 pub async fn delete_folder(state: State<'_, AppState>, folder_id: String) -> CmdResult<()> {
+    delete_folder_impl(state.inner(), folder_id).await
+}
+
+pub async fn delete_folder_impl(state: &AppState, folder_id: String) -> CmdResult<()> {
     if state.store.folder_role(&folder_id).map_err(err)? != Some(MailboxRole::Other) {
         return Err("special folders cannot be deleted".to_string());
     }
@@ -371,6 +413,16 @@ pub async fn list_envelopes(
     page_size: u32,
     unread_only: Option<bool>,
 ) -> CmdResult<Vec<Envelope>> {
+    list_envelopes_impl(state.inner(), folder_id, page, page_size, unread_only).await
+}
+
+pub async fn list_envelopes_impl(
+    state: &AppState,
+    folder_id: String,
+    page: u32,
+    page_size: u32,
+    unread_only: Option<bool>,
+) -> CmdResult<Vec<Envelope>> {
     // Sync commands run inline in the IPC handler; a large folder scan must
     // not block the webview/GTK loop.
     let store = state.store.clone();
@@ -383,9 +435,146 @@ pub async fn list_envelopes(
     .map_err(err)
 }
 
+pub async fn list_label_envelopes_impl(
+    state: &AppState,
+    folder_ids: Vec<String>,
+    page: u32,
+    page_size: u32,
+    unread_only: Option<bool>,
+    begin: Option<i64>,
+    end: Option<i64>,
+    attachments_only: Option<bool>,
+    starred_only: Option<bool>,
+    read_only: Option<bool>,
+    category: Option<String>,
+) -> CmdResult<Vec<Envelope>> {
+    let store = state.store.clone();
+    let filter = origami_core::store::EnvelopeFilter {
+        unread_only: unread_only.unwrap_or(false),
+        read_only: read_only.unwrap_or(false),
+        attachments_only: attachments_only.unwrap_or(false),
+        starred_only: starred_only.unwrap_or(false),
+        category: category
+            .as_deref()
+            .and_then(origami_core::store::EnvelopeCategory::from_id),
+        begin,
+        end,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        store.list_envelopes_in_folders_filtered(&folder_ids, page, page_size, filter)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+pub fn count_label_envelopes_impl(
+    state: &AppState,
+    folder_ids: Vec<String>,
+    begin: Option<i64>,
+    end: Option<i64>,
+    unread_only: Option<bool>,
+    attachments_only: Option<bool>,
+    starred_only: Option<bool>,
+    read_only: Option<bool>,
+    category: Option<String>,
+) -> CmdResult<u64> {
+    let filter = origami_core::store::EnvelopeFilter {
+        unread_only: unread_only.unwrap_or(false),
+        read_only: read_only.unwrap_or(false),
+        attachments_only: attachments_only.unwrap_or(false),
+        starred_only: starred_only.unwrap_or(false),
+        category: category
+            .as_deref()
+            .and_then(origami_core::store::EnvelopeCategory::from_id),
+        begin,
+        end,
+    };
+    state
+        .store
+        .count_envelopes_in_folders_filtered(&folder_ids, filter)
+        .map_err(err)
+}
+
+pub fn category_counts_impl(
+    state: &AppState,
+    folder_ids: Vec<String>,
+) -> CmdResult<Vec<(String, u64, u64)>> {
+    state.store.category_counts(&folder_ids).map_err(err)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryOverrideEntryDto {
+    pub folder_id: String,
+    pub server_uid: u32,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+}
+
+pub fn category_overrides_impl(
+    state: &AppState,
+) -> CmdResult<Vec<(String, String, String)>> {
+    state.store.list_category_overrides().map_err(err)
+}
+
+pub fn set_category_overrides_impl(
+    state: &AppState,
+    entries: Vec<CategoryOverrideEntryDto>,
+    category: String,
+) -> CmdResult<u64> {
+    let category = origami_core::store::EnvelopeCategory::from_id(&category)
+        .ok_or_else(|| format!("unknown category `{category}`"))?;
+    let entries: Vec<(String, u32, Option<String>)> = entries
+        .into_iter()
+        .map(|entry| (entry.folder_id, entry.server_uid, entry.conversation_id))
+        .collect();
+    state
+        .store
+        .set_category_overrides(&entries, category)
+        .map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDateCountDto {
+    pub account_db_id: String,
+    pub email: String,
+    pub count: u64,
+}
+
+pub fn mail_date_counts_impl(
+    state: &AppState,
+    begin: i64,
+    end: i64,
+    unread_only: Option<bool>,
+) -> CmdResult<Vec<AccountDateCountDto>> {
+    let rows = state
+        .store
+        .mail_date_counts(begin, end, unread_only.unwrap_or(false))
+        .map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(account_db_id, email, count)| AccountDateCountDto {
+            account_db_id,
+            email,
+            count,
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub async fn list_unified_inbox(
     state: State<'_, AppState>,
+    page: u32,
+    page_size: u32,
+    unread_only: Option<bool>,
+) -> CmdResult<Vec<Envelope>> {
+    list_unified_inbox_impl(state.inner(), page, page_size, unread_only).await
+}
+
+pub async fn list_unified_inbox_impl(
+    state: &AppState,
     page: u32,
     page_size: u32,
     unread_only: Option<bool>,
@@ -447,6 +636,117 @@ fn invalidate_display_lru(state: &AppState, folder_id: &str, server_uid: u32) {
         .remove(&display_key(folder_id, server_uid));
 }
 
+/// One physical folder/UID source for a logical message.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSource {
+    pub mailbox_id: String,
+    pub server_uid: u32,
+}
+
+/// Local cache lookup for one physical source: DisplayLru first, then the
+/// SQLite parsed cache (warming the LRU on a hit).
+fn local_parsed_message(
+    lru: &std::sync::Mutex<crate::display_lru::DisplayLru>,
+    store: &origami_core::store::Store,
+    folder_id: &str,
+    server_uid: u32,
+) -> origami_core::Result<Option<ParsedMessage>> {
+    let key = display_key(folder_id, server_uid);
+    let mut lru = lru.lock().unwrap();
+    parsed_with_cache(&mut lru, &key, || {
+        store.parsed_message_for_logical_message(folder_id, server_uid)
+    })
+}
+
+/// First source order hit in the DisplayLru tier.
+fn find_lru_source(
+    lru: &std::sync::Mutex<crate::display_lru::DisplayLru>,
+    sources: &[MessageSource],
+) -> Option<(usize, ParsedMessage)> {
+    let mut lru = lru.lock().unwrap();
+    for (index, source) in sources.iter().enumerate() {
+        if let Some(parsed) = lru.get(&display_key(&source.mailbox_id, source.server_uid)) {
+            return Some((index, parsed));
+        }
+    }
+    None
+}
+
+/// First source order hit in the SQLite parsed-cache tier, warming the LRU
+/// for the source that supplied the body.
+fn find_sqlite_source(
+    lru: &std::sync::Mutex<crate::display_lru::DisplayLru>,
+    store: &origami_core::store::Store,
+    sources: &[MessageSource],
+) -> Option<(usize, ParsedMessage)> {
+    for (index, source) in sources.iter().enumerate() {
+        match store.parsed_message_for_logical_message(&source.mailbox_id, source.server_uid) {
+            Ok(Some(parsed)) => {
+                lru.lock().unwrap().insert(
+                    display_key(&source.mailbox_id, source.server_uid),
+                    parsed.clone(),
+                );
+                return Some((index, parsed));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // A missing or unreadable cache row is normal; try the next
+                // source (matches the UI's old per-source catch).
+                tracing::debug!(
+                    folder = %source.mailbox_id,
+                    uid = source.server_uid,
+                    %error,
+                    "local display cache lookup failed for source"
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a message from this machine only, tier-first: any DisplayLru hit
+/// beats any SQLite hit. Returns the first matching source and parsed body.
+fn resolve_local_sources(
+    lru: &std::sync::Mutex<crate::display_lru::DisplayLru>,
+    store: &origami_core::store::Store,
+    sources: &[MessageSource],
+) -> Option<(usize, ParsedMessage)> {
+    find_lru_source(lru, sources).or_else(|| find_sqlite_source(lru, store, sources))
+}
+
+/// Try each source in order with `resolve`, returning the first success.
+/// Hard errors are remembered so an all-failed open surfaces the last one,
+/// matching the UI's previous per-source retry loop.
+async fn first_resolved<T, F, Fut>(
+    sources: &[MessageSource],
+    mut resolve: F,
+) -> CmdResult<Option<T>>
+where
+    F: FnMut(MessageSource) -> Fut,
+    Fut: std::future::Future<Output = CmdResult<T>>,
+{
+    let mut last_error = None;
+    for source in sources {
+        match resolve(source.clone()).await {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) => {
+                tracing::debug!(
+                    folder = %source.mailbox_id,
+                    uid = source.server_uid,
+                    %error,
+                    "message source did not resolve"
+                );
+                last_error = Some(error);
+            }
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
 /// Local cache only: never opens IMAP. None means the UI should show a
 /// skeleton and call `get_message`.
 #[tauri::command]
@@ -455,16 +755,16 @@ pub fn get_cached_message(
     folder_id: String,
     server_uid: u32,
 ) -> CmdResult<Option<MessageDto>> {
-    let key = display_key(&folder_id, server_uid);
-    let loaded = {
-        let mut lru = state.display_lru.lock().unwrap();
-        parsed_with_cache(&mut lru, &key, || {
-            state
-                .store
-                .parsed_message_for_logical_message(&folder_id, server_uid)
-        })
-        .map_err(err)?
-    };
+    get_cached_message_impl(state.inner(), folder_id, server_uid)
+}
+
+pub fn get_cached_message_impl(
+    state: &AppState,
+    folder_id: String,
+    server_uid: u32,
+) -> CmdResult<Option<MessageDto>> {
+    let loaded = local_parsed_message(&state.display_lru, &state.store, &folder_id, server_uid)
+        .map_err(err)?;
     let Some(parsed) = loaded else {
         return Ok(None);
     };
@@ -506,16 +806,17 @@ async fn fetch_parsed_via_backend(
     }
 }
 
-/// Fetch normalized display data (or fall back to a full body) for display.
-#[tauri::command]
-pub async fn get_message(
-    state: State<'_, AppState>,
-    folder_id: String,
+/// Load one physical source's parsed body: DisplayLru, then SQLite, then the
+/// blob store / network path (shared gate so a click joins an in-flight
+/// prefetch). Inserts the result into the DisplayLru.
+async fn load_parsed_message(
+    state: &AppState,
+    folder_id: &str,
     server_uid: u32,
-) -> CmdResult<MessageDto> {
-    let key = display_key(&folder_id, server_uid);
+) -> CmdResult<ParsedMessage> {
+    let key = display_key(folder_id, server_uid);
     if let Some(parsed) = state.display_lru.lock().unwrap().get(&key) {
-        return message_dto(&state, &folder_id, server_uid, parsed);
+        return Ok(parsed);
     }
 
     // Join an in-flight prefetch for the same physical source. The second
@@ -528,20 +829,20 @@ pub async fn get_message(
         }
         if let Some(parsed) = state
             .store
-            .parsed_message_for_logical_message(&folder_id, server_uid)
+            .parsed_message_for_logical_message(folder_id, server_uid)
             .map_err(err)?
         {
             return Ok(parsed);
         }
 
         let (account_config_id, _account_db_id, mailbox) =
-            state.resolve_folder(&folder_id).map_err(err)?;
-        match state.store.blob_hash(&folder_id, server_uid).map_err(err)? {
+            state.resolve_folder(folder_id).map_err(err)?;
+        match state.store.blob_hash(folder_id, server_uid).map_err(err)? {
             Some(hash) => {
                 let raw = state.engine.blobs().get(&hash).map_err(err)?;
                 state
                     .engine
-                    .cache_parsed_message(&folder_id, server_uid, &hash, &raw)
+                    .cache_parsed_message(folder_id, server_uid, &hash, &raw)
                     .map_err(err)
             }
             None => {
@@ -549,9 +850,9 @@ pub async fn get_message(
                 loop {
                     let backend = state.backend(&account_config_id).await.map_err(err)?;
                     match fetch_parsed_via_backend(
-                        state.inner(),
+                        state,
                         &backend,
-                        &folder_id,
+                        folder_id,
                         &mailbox,
                         server_uid,
                     )
@@ -581,7 +882,65 @@ pub async fn get_message(
         .lock()
         .unwrap()
         .insert(key, parsed.clone());
-    message_dto(&state, &folder_id, server_uid, parsed)
+    Ok(parsed)
+}
+
+/// Fetch normalized display data (or fall back to a full body) for display.
+#[tauri::command]
+pub async fn get_message(
+    state: State<'_, AppState>,
+    folder_id: String,
+    server_uid: u32,
+) -> CmdResult<MessageDto> {
+    get_message_impl(state.inner(), folder_id, server_uid).await
+}
+
+pub async fn get_message_impl(
+    state: &AppState,
+    folder_id: String,
+    server_uid: u32,
+) -> CmdResult<MessageDto> {
+    let parsed = load_parsed_message(state, &folder_id, server_uid).await?;
+    message_dto(state, &folder_id, server_uid, parsed)
+}
+
+/// One-hop open for a logical message: resolve every physical source in Rust
+/// (DisplayLru across sources, then SQLite across sources, then the existing
+/// network path per source). `sources` must already be in preference order.
+#[tauri::command]
+pub async fn get_message_any(
+    state: State<'_, AppState>,
+    sources: Vec<MessageSource>,
+) -> CmdResult<Option<MessageDto>> {
+    get_message_any_impl(state.inner(), sources).await
+}
+
+pub async fn get_message_any_impl(
+    state: &AppState,
+    sources: Vec<MessageSource>,
+) -> CmdResult<Option<MessageDto>> {
+    if let Some((index, parsed)) = resolve_local_sources(&state.display_lru, &state.store, &sources)
+    {
+        let source = &sources[index];
+        match message_dto(&state, &source.mailbox_id, source.server_uid, parsed) {
+            Ok(dto) => return Ok(Some(dto)),
+            Err(error) => {
+                tracing::debug!(
+                    folder = %source.mailbox_id,
+                    uid = source.server_uid,
+                    %error,
+                    "local message source has no envelope"
+                );
+            }
+        }
+    }
+
+    let app = state;
+    first_resolved(&sources, move |source| async move {
+        let parsed = load_parsed_message(app, &source.mailbox_id, source.server_uid).await?;
+        message_dto(app, &source.mailbox_id, source.server_uid, parsed)
+    })
+    .await
 }
 
 /// Base64 bytes of the full RFC 822 message, for forward-as-attachment.
@@ -909,8 +1268,17 @@ pub async fn get_attachment(
     server_uid: u32,
     index: usize,
 ) -> CmdResult<String> {
+    get_attachment_impl(state.inner(), folder_id, server_uid, index).await
+}
+
+pub async fn get_attachment_impl(
+    state: &AppState,
+    folder_id: String,
+    server_uid: u32,
+    index: usize,
+) -> CmdResult<String> {
     use base64::Engine;
-    let loaded = load_attachment(state.inner(), &folder_id, server_uid, index).await?;
+    let loaded = load_attachment(state, &folder_id, server_uid, index).await?;
     Ok(base64::engine::general_purpose::STANDARD.encode(loaded.bytes))
 }
 
@@ -934,6 +1302,15 @@ pub async fn open_attachment(
 #[tauri::command]
 pub async fn store_flags(
     state: State<'_, AppState>,
+    folder_id: String,
+    server_uid: u32,
+    flags: Vec<Flag>,
+) -> CmdResult<()> {
+    store_flags_impl(state.inner(), folder_id, server_uid, flags).await
+}
+
+pub async fn store_flags_impl(
+    state: &AppState,
     folder_id: String,
     server_uid: u32,
     flags: Vec<Flag>,
@@ -1143,6 +1520,15 @@ pub async fn move_messages(
     destination_folder_id: String,
     server_uids: Vec<u32>,
 ) -> CmdResult<()> {
+    move_messages_impl(state.inner(), folder_id, destination_folder_id, server_uids).await
+}
+
+pub async fn move_messages_impl(
+    state: &AppState,
+    folder_id: String,
+    destination_folder_id: String,
+    server_uids: Vec<u32>,
+) -> CmdResult<()> {
     let (account_config_id, account_db_id, source_mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
     let (destination_account_id, _, destination_mailbox) =
@@ -1185,6 +1571,14 @@ pub async fn move_messages(
 #[tauri::command]
 pub async fn delete_messages(
     state: State<'_, AppState>,
+    folder_id: String,
+    server_uids: Vec<u32>,
+) -> CmdResult<()> {
+    delete_messages_impl(state.inner(), folder_id, server_uids).await
+}
+
+pub async fn delete_messages_impl(
+    state: &AppState,
     folder_id: String,
     server_uids: Vec<u32>,
 ) -> CmdResult<()> {
@@ -1289,6 +1683,10 @@ pub struct ProviderHintDto {
 /// Resolve known defaults for an email address domain.
 #[tauri::command]
 pub fn provider_hints(email: String) -> ProviderHintDto {
+    provider_hints_impl(email)
+}
+
+pub fn provider_hints_impl(email: String) -> ProviderHintDto {
     let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
     let oauth = OAuthProvider::from_domain(&email);
     match provider_hints::for_domain(domain.to_lowercase().as_str()) {
@@ -1387,8 +1785,43 @@ pub fn oauth_client_id(
 /// (the in-memory `AppState.config` is stale until the next restart).
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn add_account(
     state: State<'_, AppState>,
+    account_id: String,
+    name: String,
+    email: String,
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    auth: String,
+    username: String,
+    password: Option<String>,
+    oauth_access_token: Option<String>,
+    oauth_refresh_token: Option<String>,
+) -> CmdResult<AccountDto> {
+    add_account_impl(
+        state.inner(),
+        account_id,
+        name,
+        email,
+        imap_host,
+        imap_port,
+        smtp_host,
+        smtp_port,
+        auth,
+        username,
+        password,
+        oauth_access_token,
+        oauth_refresh_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn add_account_impl(
+    state: &AppState,
     account_id: String,
     name: String,
     email: String,
@@ -1442,6 +1875,10 @@ pub async fn add_account(
     } else {
         return Err("password or oauth token required".to_string());
     };
+
+    if imap.is_none() && smtp.is_none() {
+        return Err("at least one server (IMAP or SMTP) is required".to_string());
+    }
 
     let imap_probe = imap.as_ref().map(|config| ImapConfig {
         secret: Some(origami_core::config::Secret::Raw {
@@ -1498,19 +1935,34 @@ pub async fn add_account(
     };
 
     config.accounts.insert(account_id.clone(), account.clone());
-    state.save_config(&config).map_err(err)?;
+    if let Err(e) = state.save_config(&config) {
+        // Roll back the keyring writes above; nothing was persisted.
+        let _ = origami_core::config::delete_keyring_secret(&account_id);
+        let _ = origami_core::config::delete_keyring_secret(&format!("{account_id}-refresh"));
+        return Err(err(e));
+    }
 
     // Insert the account row into the store so the UI's folder/envelope
     // queries work immediately (otherwise they wait for the sync task
     // to start, which races with the UI navigating to the new account).
-    let db_id = state
-        .store
-        .upsert_account(
-            &account_id,
-            &config.accounts[&account_id].name,
-            &config.accounts[&account_id].email,
-        )
-        .map_err(err)?;
+    let db_id = match state.store.upsert_account(
+        &account_id,
+        &config.accounts[&account_id].name,
+        &config.accounts[&account_id].email,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            // Roll back partial writes so a failed add leaves no account
+            // behind (config entry would otherwise be rematerialized by
+            // list_accounts, and keyring secrets would be orphaned).
+            let mut config = state.read_config();
+            config.accounts.remove(&account_id);
+            let _ = state.save_config(&config);
+            let _ = origami_core::config::delete_keyring_secret(&account_id);
+            let _ = origami_core::config::delete_keyring_secret(&format!("{account_id}-refresh"));
+            return Err(err(e));
+        }
+    };
 
     let signature = config
         .accounts
@@ -1542,6 +1994,19 @@ pub async fn remove_account(
     state: State<'_, AppState>,
     account_id: String,
 ) -> CmdResult<Vec<AccountDto>> {
+    remove_account_impl(state.inner(), account_id).await
+}
+
+pub async fn remove_account_impl(
+    state: &AppState,
+    account_id: String,
+) -> CmdResult<Vec<AccountDto>> {
+    // Core-side last-account guard (the UI also refuses, but races/stale
+    // lists must not be able to empty the app).
+    if state.read_config().accounts.len() <= 1 {
+        return Err("cannot remove the last account".to_string());
+    }
+
     // Cancel, abort, and wait for the sync/refresh workers so none can write
     // an account row after the purge (a stopping full sync would otherwise
     // re-create the account through upsert_account).
@@ -1604,6 +2069,12 @@ pub struct AccountStatusDto {
 #[tauri::command]
 pub async fn account_statuses(
     state: State<'_, AppState>,
+) -> CmdResult<HashMap<String, AccountStatusDto>> {
+    account_statuses_impl(state.inner()).await
+}
+
+pub async fn account_statuses_impl(
+    state: &AppState,
 ) -> CmdResult<HashMap<String, AccountStatusDto>> {
     let config = state.read_config();
     let errors = state.account_errors_snapshot();
@@ -1827,6 +2298,10 @@ fn dropped_file_mime(path: &Path) -> &'static str {
 
 #[tauri::command]
 pub async fn retry_outbox(state: State<'_, AppState>, account_id: String) -> CmdResult<()> {
+    retry_outbox_impl(state.inner(), account_id).await
+}
+
+pub async fn retry_outbox_impl(state: &AppState, account_id: String) -> CmdResult<()> {
     let (_, account) = state.account(Some(&account_id)).map_err(err)?;
     // "Retry now" only flushes the queue; a full convergence sync would rescan
     // every folder before replaying the same ops. Per-op failures are persisted
@@ -1881,12 +2356,23 @@ impl From<NotificationConfig> for NotificationSettingsDto {
 
 #[tauri::command]
 pub fn get_notification_settings(state: State<'_, AppState>) -> CmdResult<NotificationSettingsDto> {
+    get_notification_settings_impl(state.inner())
+}
+
+pub fn get_notification_settings_impl(state: &AppState) -> CmdResult<NotificationSettingsDto> {
     Ok(state.read_config().notifications.into())
 }
 
 #[tauri::command]
 pub fn update_notification_settings(
     state: State<'_, AppState>,
+    settings: NotificationSettingsDto,
+) -> CmdResult<()> {
+    update_notification_settings_impl(state.inner(), settings)
+}
+
+pub fn update_notification_settings_impl(
+    state: &AppState,
     settings: NotificationSettingsDto,
 ) -> CmdResult<()> {
     let notifications = NotificationConfig {
@@ -1931,6 +2417,13 @@ pub struct AccountSettingsDto {
 #[tauri::command]
 pub fn get_account_settings(
     state: State<'_, AppState>,
+    account_id: String,
+) -> CmdResult<AccountSettingsDto> {
+    get_account_settings_impl(state.inner(), account_id)
+}
+
+pub fn get_account_settings_impl(
+    state: &AppState,
     account_id: String,
 ) -> CmdResult<AccountSettingsDto> {
     let (_, account) = state.account(Some(&account_id)).map_err(err)?;
@@ -1983,8 +2476,45 @@ pub fn get_account_settings(
 /// replace the config entry, and start a fresh loop.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_account(
     state: State<'_, AppState>,
+    account_id: String,
+    name: Option<String>,
+    email: Option<String>,
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    auth: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    oauth_access_token: Option<String>,
+    oauth_refresh_token: Option<String>,
+    signature: Option<String>,
+) -> CmdResult<()> {
+    update_account_impl(
+        state.inner(),
+        account_id,
+        name,
+        email,
+        imap_host,
+        imap_port,
+        smtp_host,
+        smtp_port,
+        auth,
+        username,
+        password,
+        oauth_access_token,
+        oauth_refresh_token,
+        signature,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_account_impl(
+    state: &AppState,
     account_id: String,
     name: Option<String>,
     email: Option<String>,
@@ -2115,6 +2645,10 @@ pub async fn update_account(
 /// Trigger an immediate one-shot sync of an account (or all).
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) -> CmdResult<()> {
+    sync_now_impl(state.inner(), account_id).await
+}
+
+pub async fn sync_now_impl(state: &AppState, account_id: Option<String>) -> CmdResult<()> {
     if let Some(id) = account_id {
         let (_, account) = state.account(Some(&id)).map_err(err)?;
         state
@@ -2135,6 +2669,63 @@ pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) ->
         }
     }
     Ok(())
+}
+
+/// One explicit display-cache prefetch request from the UI list.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefetchMessageDto {
+    pub folder_id: String,
+    pub server_uid: u32,
+}
+
+/// Warm the display cache for messages visible in the current list (or
+/// hovered). Uses one pooled IMAP connection per account and fetches in
+/// batches, so it is safe to call on every list page. Fire-and-forget from
+/// the UI: errors never surface as user-visible failures.
+#[tauri::command]
+pub async fn prefetch_messages(
+    state: State<'_, AppState>,
+    requests: Vec<PrefetchMessageDto>,
+) -> CmdResult<u32> {
+    prefetch_messages_impl(state.inner(), requests).await
+}
+
+pub async fn prefetch_messages_impl(
+    state: &AppState,
+    requests: Vec<PrefetchMessageDto>,
+) -> CmdResult<u32> {
+    if requests.is_empty() {
+        return Ok(0);
+    }
+    let mut by_account: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    for request in requests {
+        if let Ok((account_id, _, _)) = state.resolve_folder(&request.folder_id) {
+            by_account
+                .entry(account_id)
+                .or_default()
+                .push((request.folder_id, request.server_uid));
+        }
+    }
+    let mut cached = 0u32;
+    for (account_id, requests) in by_account {
+        let backend = match state.backend(&account_id).await {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::debug!(account = %account_id, %error, "list prefetch skipped");
+                continue;
+            }
+        };
+        cached += state
+            .engine
+            .prefetch_message_sources(&backend, &account_id, &requests)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(account = %account_id, %error, "list prefetch failed");
+                0
+            });
+    }
+    Ok(cached)
 }
 
 /// One queued display prefetch request from the UI.
@@ -2210,6 +2801,49 @@ pub struct OfflineCacheBatchDto {
     cached: u32,
     remaining: u32,
     failed: bool,
+    total: u32,
+    downloaded: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressDto {
+    total: u32,
+    downloaded: u32,
+    remaining: u32,
+}
+
+#[tauri::command]
+pub async fn download_progress(
+    state: State<'_, AppState>,
+) -> CmdResult<DownloadProgressDto> {
+    download_progress_impl(state.inner()).await
+}
+
+/// Current eligible-message download totals across accounts with IMAP.
+pub async fn download_progress_impl(state: &AppState) -> CmdResult<DownloadProgressDto> {
+    let config = state.read_config();
+    let mut total = 0u32;
+    let mut remaining = 0u32;
+    for (id, account) in &config.accounts {
+        if account.imap.is_none() {
+            continue;
+        }
+        let Some(db_id) = state.store.account_db_id(id).map_err(err)? else {
+            continue;
+        };
+        let (account_total, account_remaining) = state
+            .store
+            .downloadable_counts(&db_id, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .map_err(err)?;
+        total = total.saturating_add(account_total);
+        remaining = remaining.saturating_add(account_remaining);
+    }
+    Ok(DownloadProgressDto {
+        total,
+        downloaded: total.saturating_sub(remaining),
+        remaining,
+    })
 }
 
 /// Cache one batch of display data for every account that still has gaps.
@@ -2220,48 +2854,68 @@ pub async fn prefetch_history(
     state: State<'_, AppState>,
     limit: Option<u32>,
 ) -> CmdResult<OfflineCacheBatchDto> {
+    prefetch_history_impl(state.inner(), limit).await
+}
+
+pub async fn prefetch_history_impl(
+    state: &AppState,
+    limit: Option<u32>,
+) -> CmdResult<OfflineCacheBatchDto> {
     let config = state.read_config();
     let limit = limit.unwrap_or(250).clamp(1, 1_000);
-    let mut cached = 0u32;
-    let mut remaining = 0u32;
     let mut failed = false;
-    for (id, account) in &config.accounts {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (id, account) in config.accounts {
         if account.imap.is_none() {
             continue;
         }
-        let Some(db_id) = state.store.account_db_id(id).map_err(err)? else {
+        let Some(db_id) = state.store.account_db_id(&id).map_err(err)? else {
             continue;
         };
-        let left = state
+        let (_, left) = state
             .store
-            .uncached_display_count(&db_id, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
+            .downloadable_counts(&db_id, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
             .map_err(err)?;
         if left == 0 {
             continue;
         }
-        let backend = match state.backend(id).await {
+        let backend = match state.backend(&id).await {
             Ok(backend) => backend,
             Err(error) => {
                 tracing::debug!(account = %id, %error, "offline cache batch skipped");
                 failed = true;
-                remaining += left;
                 continue;
             }
         };
-        cached += state
-            .engine
-            .prefetch_history(&backend, id, account, limit)
-            .await
-            .map_err(err)?;
-        remaining += state
-            .store
-            .uncached_display_count(&db_id, 0, origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE)
-            .map_err(err)?;
+        let engine = state.engine.clone();
+        tasks.spawn(async move {
+            engine
+                .prefetch_history(&backend, &id, &account, limit)
+                .await
+                .map_err(err)
+        });
     }
+    let mut cached = 0u32;
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(count)) => cached = cached.saturating_add(count),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "offline cache batch failed");
+                failed = true;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "offline cache task failed");
+                failed = true;
+            }
+        }
+    }
+    let progress = download_progress_impl(state).await?;
     Ok(OfflineCacheBatchDto {
         cached,
-        remaining,
+        remaining: progress.remaining,
         failed,
+        total: progress.total,
+        downloaded: progress.downloaded,
     })
 }
 
@@ -2277,6 +2931,14 @@ pub fn search(
     query: String,
     limit: Option<u32>,
 ) -> CmdResult<Vec<Envelope>> {
+    search_impl(state.inner(), query, limit)
+}
+
+pub fn search_impl(
+    state: &AppState,
+    query: String,
+    limit: Option<u32>,
+) -> CmdResult<Vec<Envelope>> {
     state.store.search(&query, limit.unwrap_or(50)).map_err(err)
 }
 
@@ -2284,6 +2946,14 @@ pub fn search(
 #[tauri::command]
 pub fn thread_envelopes(
     state: State<'_, AppState>,
+    folder_id: String,
+    thread_id: String,
+) -> CmdResult<Vec<Envelope>> {
+    thread_envelopes_impl(state.inner(), folder_id, thread_id)
+}
+
+pub fn thread_envelopes_impl(
+    state: &AppState,
     folder_id: String,
     thread_id: String,
 ) -> CmdResult<Vec<Envelope>> {
@@ -2297,7 +2967,21 @@ pub fn thread_envelopes(
 
 #[tauri::command]
 pub fn search_count(state: State<'_, AppState>, query: String) -> CmdResult<u32> {
+    search_count_impl(state.inner(), query)
+}
+
+pub fn search_count_impl(state: &AppState, query: String) -> CmdResult<u32> {
     state.store.search_count(&query).map_err(err)
+}
+
+pub fn search_count_category_impl(
+    state: &AppState,
+    query: String,
+    category: String,
+) -> CmdResult<u32> {
+    let category = origami_core::store::EnvelopeCategory::from_id(&category)
+        .ok_or_else(|| format!("unknown category `{category}`"))?;
+    state.store.search_count_category(&query, category).map_err(err)
 }
 
 #[tauri::command]
@@ -2307,9 +2991,33 @@ pub fn search_page(
     page: u32,
     page_size: u32,
 ) -> CmdResult<Vec<Envelope>> {
+    search_page_impl(state.inner(), query, page, page_size)
+}
+
+pub fn search_page_impl(
+    state: &AppState,
+    query: String,
+    page: u32,
+    page_size: u32,
+) -> CmdResult<Vec<Envelope>> {
     state
         .store
         .search_page(&query, page, page_size)
+        .map_err(err)
+}
+
+pub fn search_page_category_impl(
+    state: &AppState,
+    query: String,
+    page: u32,
+    page_size: u32,
+    category: String,
+) -> CmdResult<Vec<Envelope>> {
+    let category = origami_core::store::EnvelopeCategory::from_id(&category)
+        .ok_or_else(|| format!("unknown category `{category}`"))?;
+    state
+        .store
+        .search_page_category(&query, page, page_size, category)
         .map_err(err)
 }
 
@@ -2368,6 +3076,10 @@ pub struct RuleDraft {
 
 #[tauri::command]
 pub fn list_rules(state: State<'_, AppState>) -> CmdResult<Vec<Rule>> {
+    list_rules_impl(state.inner())
+}
+
+pub fn list_rules_impl(state: &AppState) -> CmdResult<Vec<Rule>> {
     state.store.list_rules().map_err(err)
 }
 
@@ -2462,6 +3174,13 @@ pub async fn run_rules_now(
     state: State<'_, AppState>,
     account_id: Option<String>,
 ) -> CmdResult<u32> {
+    run_rules_now_impl(state.inner(), account_id).await
+}
+
+pub async fn run_rules_now_impl(
+    state: &AppState,
+    account_id: Option<String>,
+) -> CmdResult<u32> {
     let config = state.read_config();
     let targets: Vec<(String, AccountConfig)> = match account_id {
         Some(id) => {
@@ -2524,6 +3243,13 @@ pub async fn list_correspondents(
     state: State<'_, AppState>,
     limit: Option<u32>,
 ) -> CmdResult<Vec<origami_core::model::Correspondent>> {
+    list_correspondents_impl(state.inner(), limit).await
+}
+
+pub async fn list_correspondents_impl(
+    state: &AppState,
+    limit: Option<u32>,
+) -> CmdResult<Vec<origami_core::model::Correspondent>> {
     // The address book scans every message's cached addresses; keep it off
     // the GTK main thread like list_envelopes.
     let store = state.store.clone();
@@ -2536,6 +3262,14 @@ pub async fn list_correspondents(
 #[tauri::command]
 pub fn save_composer_draft(
     state: State<'_, AppState>,
+    id: String,
+    draft: serde_json::Value,
+) -> CmdResult<()> {
+    save_composer_draft_impl(state.inner(), id, draft)
+}
+
+pub fn save_composer_draft_impl(
+    state: &AppState,
     id: String,
     draft: serde_json::Value,
 ) -> CmdResult<()> {
@@ -2565,6 +3299,10 @@ fn parse_saved_composer_drafts(rows: Vec<(String, String)>) -> Vec<SavedComposer
 
 #[tauri::command]
 pub fn list_composer_drafts(state: State<'_, AppState>) -> CmdResult<Vec<SavedComposerDraftDto>> {
+    list_composer_drafts_impl(state.inner())
+}
+
+pub fn list_composer_drafts_impl(state: &AppState) -> CmdResult<Vec<SavedComposerDraftDto>> {
     Ok(parse_saved_composer_drafts(
         state.store.list_drafts().map_err(err)?,
     ))
@@ -2716,14 +3454,18 @@ pub async fn delete_composer_draft(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<()> {
+    let _ = &app;
+    delete_composer_draft_impl(state.inner(), id).await
+}
+
+pub async fn delete_composer_draft_impl(state: &AppState, id: String) -> CmdResult<()> {
     let remote = state.store.draft_remote(&id).map_err(err)?;
     // Local delete commits immediately; the remote copy is best-effort and
     // must not block the send-click path.
     state.store.delete_draft(&id).map_err(err)?;
     if let Some(remote) = remote {
-        tauri::async_runtime::spawn(async move {
-            let state = app.state::<AppState>();
-            if let Ok(backend) = state.backend(&remote.account_id).await {
+        if let Ok(backend) = state.backend(&remote.account_id).await {
+            tauri::async_runtime::spawn(async move {
                 let current = backend
                     .select_folder(&remote.mailbox, false)
                     .await
@@ -2735,8 +3477,8 @@ pub async fn delete_composer_draft(
                         .delete_messages(&remote.mailbox, &[remote.uid])
                         .await;
                 }
-            }
-        });
+            });
+        }
     }
     Ok(())
 }
@@ -2744,7 +3486,51 @@ pub async fn delete_composer_draft(
 /// One-shot startup notice (for example, a recovered local database).
 #[tauri::command]
 pub fn startup_notice(state: State<'_, AppState>) -> Option<String> {
+    startup_notice_impl(state.inner())
+}
+
+pub fn startup_notice_impl(state: &AppState) -> Option<String> {
     state.startup_notice.clone()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageUsageDto {
+    pub used_bytes: u64,
+    pub data_dir: String,
+}
+
+fn directory_size(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total += directory_size(&entry.path());
+        } else if meta.is_file() {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// Local on-disk mail store size (db + WAL + blobs + secrets) for the
+/// sidebar storage meter. The limit is a UI preference (default 10 GB).
+#[tauri::command]
+pub fn storage_usage() -> StorageUsageDto {
+    storage_usage_impl()
+}
+
+pub fn storage_usage_impl() -> StorageUsageDto {
+    let dir = origami_core::config::data_dir();
+    StorageUsageDto {
+        used_bytes: directory_size(&dir),
+        data_dir: dir.display().to_string(),
+    }
 }
 
 #[derive(Serialize)]
@@ -2758,6 +3544,10 @@ pub struct SendResultDto {
 /// delivery outcome arrives via the `sendFinished` sync event.
 #[tauri::command]
 pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult<SendResultDto> {
+    send_message_impl(state.inner(), draft).await
+}
+
+pub async fn send_message_impl(state: &AppState, draft: Draft) -> CmdResult<SendResultDto> {
     let raw = origami_core::compose::build_message(&draft).map_err(err)?;
 
     let config = state.read_config();
@@ -2790,9 +3580,253 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
     Ok(SendResultDto { accepted: true })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyImageDto {
+    pub content_type: String,
+    pub data_base64: String,
+    pub tracker: Option<String>,
+}
+
+/// 1×1 transparent PNG returned in place of a blocked tracking pixel.
+const TRACKER_PLACEHOLDER_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+/// Normalize proxy input URLs: trim, upgrade protocol-relative URLs,
+/// and undo accidental percent-encoding of the whole URL.
+fn normalize_proxy_url(raw: &str) -> Option<url::Url> {
+    let mut candidate = raw.trim().to_string();
+    if candidate.is_empty() {
+        return None;
+    }
+    if candidate.starts_with("//") {
+        candidate = format!("https:{candidate}");
+    }
+    for _ in 0..2 {
+        if let Ok(parsed) = url::Url::parse(&candidate) {
+            return matches!(parsed.scheme(), "http" | "https").then_some(parsed);
+        }
+        match urlencoding::decode(&candidate) {
+            Ok(decoded) => {
+                let decoded = decoded.into_owned();
+                if decoded == candidate {
+                    break;
+                }
+                candidate = decoded;
+                if candidate.starts_with("//") {
+                    candidate = format!("https:{candidate}");
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+async fn fetch_image_bytes(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>), String> {
+    let response = client
+        .get(url)
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .send()
+        .await
+        .map_err(|error| format!("image fetch failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "image fetch failed with HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !content_type.starts_with("image/") {
+        return Err("remote response is not an image".into());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("image read failed: {error}"))?
+        .to_vec();
+    if bytes.is_empty() {
+        return Err("remote image is empty".into());
+    }
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("remote image is too large".into());
+    }
+    Ok((content_type, bytes))
+}
+
+/// Local privacy proxy for remote message images. Dry runs only classify
+/// the URL (for tracker counters); real loads skip trackers and return a
+/// transparent placeholder, and fetch allowed images with no cookies and
+/// no referrer. If the sender's site blocks local/datacenter fetches
+/// (e.g. a Cloudflare challenge), retry once through DuckDuckGo's public
+/// image proxy — trackers are classified above and never sent there.
+pub async fn proxy_remote_image_impl(
+    url: String,
+    dry_run: bool,
+) -> CmdResult<ProxyImageDto> {
+    let parsed = normalize_proxy_url(&url);
+    let tracker = parsed
+        .as_ref()
+        .and_then(|candidate| origami_core::security::classify_tracker_url(candidate.as_str()));
+    if dry_run {
+        return Ok(ProxyImageDto {
+            content_type: String::new(),
+            data_base64: String::new(),
+            tracker,
+        });
+    }
+    let Some(parsed) = parsed else {
+        // Non-network URLs (cid:/data:/blob: or malformed values) are not
+        // fetchable through the proxy; return a transparent placeholder
+        // instead of breaking the img and triggering error fallbacks.
+        return Ok(ProxyImageDto {
+            content_type: "image/png".into(),
+            data_base64: TRACKER_PLACEHOLDER_PNG_BASE64.into(),
+            tracker: None,
+        });
+    };
+    if tracker.is_some() {
+        return Ok(ProxyImageDto {
+            content_type: "image/png".into(),
+            data_base64: TRACKER_PLACEHOLDER_PNG_BASE64.into(),
+            tracker,
+        });
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        )
+        .build()
+        .map_err(err)?;
+    let (content_type, bytes) = match fetch_image_bytes(&client, parsed.as_str()).await {
+        Ok(result) => result,
+        Err(primary_error) => {
+            tracing::warn!(
+                url = %parsed,
+                %primary_error,
+                "primary image fetch failed; trying public image proxy fallback"
+            );
+            let proxy_url = format!(
+                "https://external-content.duckduckgo.com/iu/?u={}&f=1&nofb=1",
+                urlencoding::encode(parsed.as_str())
+            );
+            fetch_image_bytes(&client, &proxy_url)
+                .await
+                .map_err(|fallback_error| {
+                    tracing::warn!(
+                        url = %parsed,
+                        %fallback_error,
+                        "fallback image proxy fetch failed"
+                    );
+                    primary_error
+                })?
+        }
+    };
+    use base64::Engine;
+    Ok(ProxyImageDto {
+        content_type,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        tracker,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordSecurityDto {
+    pub trackers_blocked: u32,
+    pub links_cleaned: u32,
+}
+
+pub fn record_message_security_impl(
+    state: &AppState,
+    account_db_id: String,
+    message_id: String,
+    html: String,
+) -> CmdResult<RecordSecurityDto> {
+    let analysis = origami_core::security::analyze_message_html(&html);
+    state
+        .store
+        .record_message_security(&account_db_id, &message_id, &analysis)
+        .map_err(err)?;
+    Ok(RecordSecurityDto {
+        trackers_blocked: analysis.trackers_blocked,
+        links_cleaned: analysis.links_cleaned,
+    })
+}
+
+pub fn delete_message_security_impl(
+    state: &AppState,
+    account_db_id: String,
+    message_id: String,
+) -> CmdResult<()> {
+    state
+        .store
+        .delete_message_security(&account_db_id, &message_id)
+        .map_err(err)
+}
+
+pub fn security_stats_impl(
+    state: &AppState,
+) -> CmdResult<Vec<origami_core::security::AccountSecurityStats>> {
+    state.store.security_stats().map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_image_dry_run_classifies_trackers_and_blocks_real_tracker_fetches() {
+        let tracker = proxy_remote_image_impl(
+            "https://abc.list-manage.com/track/open.php?u=1".into(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tracker.tracker.as_deref(), Some("Mailchimp"));
+        assert!(tracker.data_base64.is_empty());
+
+        let normal = proxy_remote_image_impl("https://cdn.example.com/photo.jpg".into(), true)
+            .await
+            .unwrap();
+        assert!(normal.tracker.is_none());
+
+        let blocked = proxy_remote_image_impl(
+            "https://abc.list-manage.com/track/open.php?u=1".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.tracker.as_deref(), Some("Mailchimp"));
+        assert_eq!(blocked.content_type, "image/png");
+        assert!(!blocked.data_base64.is_empty());
+
+        let non_http = proxy_remote_image_impl("file:///etc/passwd".into(), false)
+            .await
+            .unwrap();
+        assert!(non_http.tracker.is_none());
+        assert_eq!(non_http.content_type, "image/png");
+        assert!(!non_http.data_base64.is_empty());
+
+        let encoded = proxy_remote_image_impl(
+            "https%3A%2F%2Fabc.list-manage.com%2Ftrack%2Fopen.php%3Fu%3D1".into(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(encoded.tracker.as_deref(), Some("Mailchimp"));
+    }
 
     #[test]
     fn uid_generation_guard_rejects_stale_or_unknown_mappings() {
@@ -2935,6 +3969,159 @@ mod tests {
         let path =
             write_attachment_file(root.path(), "..", "application/octet-stream", 3, b"x").unwrap();
         assert_eq!(path.file_name().unwrap(), "attachment-3");
+    }
+
+    #[test]
+    fn single_hop_prefers_lru_then_sqlite_in_source_order() {
+        use origami_core::message::ParsedMessage;
+        use origami_core::model::{Envelope, EnvelopeSource, Flag, MailboxRole};
+        use origami_core::store::Store;
+
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let first = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        let second = store
+            .upsert_folder(&account, "Archive", MailboxRole::Archive)
+            .unwrap();
+        let third = store
+            .upsert_folder(&account, "Sent", MailboxRole::Sent)
+            .unwrap();
+        for (folder, uid) in [(&first, 1u32), (&second, 2), (&third, 3)] {
+            let envelope = Envelope {
+                id: format!("m{uid}"),
+                mailbox_id: folder.clone(),
+                subject: "same".into(),
+                from: Vec::new(),
+                to: Vec::new(),
+                date: None,
+                received_at: None,
+                flags: vec![Flag::Seen],
+                has_attachment: false,
+                size: 10,
+                server_uid: Some(uid),
+                message_id: Some("<same@example.org>".into()),
+                thread_id: Some("<same@example.org>".into()),
+                keywords: Vec::new(),
+                sources: vec![EnvelopeSource {
+                    mailbox_id: folder.clone(),
+                    server_uid: uid,
+                }],
+            };
+            store.upsert_envelope(folder, &envelope).unwrap();
+        }
+        let sources = vec![
+            MessageSource {
+                mailbox_id: first.clone(),
+                server_uid: 1,
+            },
+            MessageSource {
+                mailbox_id: second.clone(),
+                server_uid: 2,
+            },
+            MessageSource {
+                mailbox_id: third.clone(),
+                server_uid: 3,
+            },
+        ];
+        store
+            .set_parsed_message(
+                &first,
+                1,
+                &ParsedMessage {
+                    text: Some("sqlite-first".into()),
+                    ..ParsedMessage::default()
+                },
+            )
+            .unwrap();
+        store
+            .set_parsed_message(
+                &third,
+                3,
+                &ParsedMessage {
+                    text: Some("sqlite-third".into()),
+                    ..ParsedMessage::default()
+                },
+            )
+            .unwrap();
+        let lru = std::sync::Mutex::new(crate::display_lru::DisplayLru::new(1024, 8));
+        lru.lock().unwrap().insert(
+            crate::display_lru::display_key(&second, 2),
+            ParsedMessage {
+                text: Some("lru-second".into()),
+                ..ParsedMessage::default()
+            },
+        );
+
+        // An LRU hit on a later source still beats an SQLite hit on the primary.
+        let (index, parsed) = resolve_local_sources(&lru, &store, &sources).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(parsed.text.as_deref(), Some("lru-second"));
+
+        // With the LRU cold, SQLite hits resolve in source order and warm the LRU.
+        lru.lock().unwrap().clear();
+        let (index, parsed) = resolve_local_sources(&lru, &store, &sources).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(parsed.text.as_deref(), Some("sqlite-first"));
+        assert!(lru
+            .lock()
+            .unwrap()
+            .get(&crate::display_lru::display_key(&first, 1))
+            .is_some());
+
+        // No local copy anywhere resolves to None.
+        let empty_lru = std::sync::Mutex::new(crate::display_lru::DisplayLru::new(1024, 8));
+        let missing = vec![MessageSource {
+            mailbox_id: second.clone(),
+            server_uid: 99,
+        }];
+        assert!(resolve_local_sources(&empty_lru, &store, &missing).is_none());
+    }
+
+    #[tokio::test]
+    async fn first_resolved_tries_sources_in_order_and_surfaces_last_error() {
+        let source = |folder: &str, uid: u32| MessageSource {
+            mailbox_id: folder.to_string(),
+            server_uid: uid,
+        };
+        let sources = vec![source("a", 1), source("b", 2), source("c", 3)];
+
+        let seen = std::sync::Mutex::new(Vec::new());
+        let resolved = first_resolved(&sources, |source| {
+            let seen = &seen;
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push((source.mailbox_id.clone(), source.server_uid));
+                if source.mailbox_id == "a" {
+                    Err("first failed".to_string())
+                } else {
+                    Ok(source.mailbox_id)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(resolved.as_deref(), Some("b"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("a".to_string(), 1), ("b".to_string(), 2)],
+            "resolution must stop at the first successful source"
+        );
+
+        let failed = first_resolved(&sources, |source| async move {
+            Err::<String, String>(format!("{} failed", source.mailbox_id))
+        })
+        .await;
+        assert_eq!(failed, Err("c failed".to_string()));
+
+        let none = first_resolved::<String, _, _>(&[], |_| async { Ok("unused".to_string()) })
+            .await
+            .unwrap();
+        assert!(none.is_none());
     }
 
     #[test]

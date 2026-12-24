@@ -1,0 +1,6 @@
+{
+  "name": "@protontech/mail-html-to-text-fast-wasm",
+  "version": "0.1.2",
+  "main": "index.js",
+  "private": true
+}

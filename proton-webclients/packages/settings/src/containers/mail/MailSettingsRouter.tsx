@@ -1,0 +1,242 @@
+import type { MutableRefObject, ReactNode } from 'react';
+import { useRef } from 'react';
+import { Redirect, Route, Switch, useRouteMatch } from 'react-router-dom';
+
+import { useAddresses } from '@proton/account/addresses/hooks';
+import { useUser } from '@proton/account/user/hooks';
+import { useLoadAllowedTimeZones } from '@proton/calendar-settings/hooks/useLoadAllowedTimeZones';
+import { InboxDesktopSettingsSection } from '@proton/components/containers/desktop/InboxDesktopSettingsSection';
+import { SimpleEditorProvider } from '@proton/components/containers/editor/SimpleEditorContext';
+import PmMeSection from '@proton/components/containers/general/PmMeSection';
+import ImportExportAppSection from '@proton/components/containers/importExportApp/ImportExportAppSection';
+import PrivateMainAreaLoading from '@proton/components/containers/layout/PrivateMainAreaLoading';
+import PrivateMainSettingsArea from '@proton/components/containers/layout/PrivateMainSettingsArea';
+import { getIsSectionAvailable, getSectionPath } from '@proton/components/containers/layout/helper';
+import {
+    type SettingsAreaConfig,
+    SettingsCardMaxWidth,
+    SettingsLayoutVariant,
+} from '@proton/components/containers/layout/interface';
+import MobileAppSettingsSection from '@proton/components/containers/mobile/MobileAppSettingsSection';
+import useIsInboxElectronApp from '@proton/components/hooks/useIsInboxElectronApp';
+import SimpleEditor from '@proton/mail-composer/components/editor/SimpleEditor';
+import AliasPromotionSection from '@proton/mail-settings/addresses/AliasPromotionSection';
+import IdentitySection from '@proton/mail-settings/addresses/IdentitySection';
+import { AutoReplySection } from '@proton/mail-settings/autoReply/AutoReplySection';
+import { ProtonMailBridgeSection } from '@proton/mail-settings/bridge/ProtonMailBridgeSection';
+import EmailPrivacySection from '@proton/mail-settings/emailPrivacy/EmailPrivacySection';
+import FiltersSection from '@proton/mail-settings/filters/FiltersSection';
+import SpamFiltersSection from '@proton/mail-settings/filters/SpamFiltersSection';
+import ForwardSection from '@proton/mail-settings/forward/ForwardSection';
+import FoldersSection from '@proton/mail-settings/labels/FoldersSection';
+import LabelsSection from '@proton/mail-settings/labels/LabelsSection';
+import LayoutsSection from '@proton/mail-settings/layouts/LayoutsSection';
+import MessagesOtherSection from '@proton/mail-settings/layouts/MessagesOtherSection';
+import MessagesSection from '@proton/mail-settings/messages/MessagesSection';
+import { OtherMailPreferencesSection } from '@proton/mail-settings/otherMailPreferences/OtherMailPreferencesSection';
+import { AddressVerificationSection } from '@proton/mail-settings/security/AddressVerificationSection';
+import { ExternalPGPSettingsSection } from '@proton/mail-settings/security/ExternalPGPSettingsSection';
+import SMTPSubmissionSection, { useShowSmtpSubmissionUpsell } from '@proton/mail-settings/smtp/SMTPSubmissionSection';
+import { useFolders } from '@proton/mail/store/labels/hooks';
+import { useMailSettings } from '@proton/mail/store/mailSettings/hooks';
+import CatchAllSection from '@proton/organization/domains/CatchAllSection';
+import DomainsSection, { useShowDomainsUpsell } from '@proton/organization/domains/DomainsSection';
+
+import AddressesSection from '../addresses/AddressesSection';
+import AddressKeysSection from '../keys/AddressKeysSection';
+import PostQuantumKeysOptInSection from '../keys/PostQuantumKeysOptInSection/PostQuantumKeysOptInSection';
+import UserKeysSection from '../keys/UserKeysSection';
+import MessagesGeneralSection from './MessagesGeneralSection';
+import type { getMailAppRoutes } from './routes';
+import { getHasPmMeAddress } from './routes';
+import { CategoriesViewSections } from './sections/CategoriesViewSections';
+
+// The next two pages use the narrow width while they only show upgrade banners, and the
+// wider one once they show content. While loading, they keep the wider width.
+
+const DomainNamesSettings = ({
+    config,
+    onceRef,
+}: {
+    config: SettingsAreaConfig;
+    onceRef: MutableRefObject<boolean>;
+}) => {
+    const showUpsell = useShowDomainsUpsell();
+    return (
+        <PrivateMainSettingsArea
+            config={config}
+            variant={SettingsLayoutVariant.Card}
+            maxWidth={showUpsell ? SettingsCardMaxWidth.Narrow : SettingsCardMaxWidth.Medium}
+        >
+            <DomainsSection onceRef={onceRef} variant={SettingsLayoutVariant.Card} />
+            <CatchAllSection variant={SettingsLayoutVariant.Card} />
+        </PrivateMainSettingsArea>
+    );
+};
+
+const ImapSmtpSettings = ({ config }: { config: SettingsAreaConfig }) => {
+    const [user] = useUser();
+    const showSmtpSubmissionUpsell = useShowSmtpSubmissionUpsell();
+    // Bridge shows its upgrade banner without paid Mail
+    const showUpsellOnly = !user.hasPaidMail && showSmtpSubmissionUpsell === true;
+    return (
+        <PrivateMainSettingsArea
+            config={config}
+            variant={SettingsLayoutVariant.Card}
+            maxWidth={showUpsellOnly ? SettingsCardMaxWidth.Narrow : SettingsCardMaxWidth.Medium}
+        >
+            <ProtonMailBridgeSection />
+            <SMTPSubmissionSection />
+        </PrivateMainSettingsArea>
+    );
+};
+
+const MailSettingsRouter = ({
+    mailAppRoutes,
+    redirect,
+}: {
+    mailAppRoutes: ReturnType<typeof getMailAppRoutes>;
+    redirect: ReactNode;
+}) => {
+    const { path } = useRouteMatch();
+    const [addresses, loadingAddresses] = useAddresses();
+    const onceRef = useRef<boolean>(false);
+    const { isElectronEnabled } = useIsInboxElectronApp();
+    useLoadAllowedTimeZones();
+
+    useMailSettings(); // Preload mail settings
+    useFolders(); // Preload folders
+
+    const {
+        routes: { general, identity, folder, filter, autoReply, domainNames, keys, imap, desktop, backup, privacy },
+    } = mailAppRoutes;
+
+    return (
+        <SimpleEditorProvider editor={SimpleEditor}>
+            <Switch>
+                <Route path={getSectionPath(path, general)}>
+                    {loadingAddresses && !Array.isArray(addresses) ? (
+                        <PrivateMainAreaLoading variant={SettingsLayoutVariant.Card} />
+                    ) : (
+                        <PrivateMainSettingsArea
+                            config={general}
+                            variant={SettingsLayoutVariant.Card}
+                            maxWidth={SettingsCardMaxWidth.Narrow}
+                        >
+                            <MessagesGeneralSection />
+                            <CategoriesViewSections />
+                            <LayoutsSection />
+                            <MessagesSection />
+                            <MessagesOtherSection />
+                            <OtherMailPreferencesSection />
+                        </PrivateMainSettingsArea>
+                    )}
+                </Route>
+                <Route path={getSectionPath(path, desktop)}>
+                    <PrivateMainSettingsArea
+                        config={desktop}
+                        variant={SettingsLayoutVariant.Card}
+                        maxWidth={SettingsCardMaxWidth.Medium}
+                    >
+                        <MobileAppSettingsSection />
+                        {isElectronEnabled && <InboxDesktopSettingsSection />}
+                    </PrivateMainSettingsArea>
+                </Route>
+                <Route path={getSectionPath(path, identity)}>
+                    <PrivateMainSettingsArea
+                        config={identity}
+                        variant={SettingsLayoutVariant.Card}
+                        maxWidth={SettingsCardMaxWidth.Narrow}
+                    >
+                        <PmMeSection isPMAddressActive={getHasPmMeAddress(addresses)} />
+                        <IdentitySection />
+                        <AliasPromotionSection />
+                        <AddressesSection />
+                    </PrivateMainSettingsArea>
+                </Route>
+                <Route path={getSectionPath(path, folder)}>
+                    <PrivateMainSettingsArea
+                        config={folder}
+                        variant={SettingsLayoutVariant.Card}
+                        maxWidth={SettingsCardMaxWidth.Narrow}
+                    >
+                        <FoldersSection variant={SettingsLayoutVariant.Card} />
+                        <LabelsSection variant={SettingsLayoutVariant.Card} />
+                    </PrivateMainSettingsArea>
+                </Route>
+                <Route path={getSectionPath(path, filter)}>
+                    <PrivateMainSettingsArea
+                        config={filter}
+                        variant={SettingsLayoutVariant.Card}
+                        maxWidth={SettingsCardMaxWidth.Narrow}
+                    >
+                        <FiltersSection />
+                        <SpamFiltersSection variant={SettingsLayoutVariant.Card} />
+                    </PrivateMainSettingsArea>
+                </Route>
+                <Route path={getSectionPath(path, autoReply)}>
+                    <PrivateMainSettingsArea
+                        config={autoReply}
+                        variant={SettingsLayoutVariant.Card}
+                        maxWidth={SettingsCardMaxWidth.Narrow}
+                    >
+                        <ForwardSection />
+                        <AutoReplySection />
+                    </PrivateMainSettingsArea>
+                </Route>
+                {getIsSectionAvailable(domainNames) && (
+                    <Route path={getSectionPath(path, domainNames)}>
+                        <DomainNamesSettings config={domainNames} onceRef={onceRef} />
+                    </Route>
+                )}
+                <Route path={getSectionPath(path, keys)}>
+                    <PrivateMainSettingsArea
+                        config={keys}
+                        variant={SettingsLayoutVariant.Card}
+                        maxWidth={SettingsCardMaxWidth.Medium}
+                    >
+                        <AddressVerificationSection />
+                        <ExternalPGPSettingsSection />
+                        <PostQuantumKeysOptInSection />
+                        <AddressKeysSection />
+                        <UserKeysSection />
+                    </PrivateMainSettingsArea>
+                </Route>
+                <Route path={getSectionPath(path, imap)}>
+                    <ImapSmtpSettings config={imap} />
+                </Route>
+                <Route path={`${path}/invitation/view`}>
+                    <Redirect to={`${path}/dashboard#your-plan`} />
+                </Route>
+                <Route path={`${path}/import-export`}>
+                    <Redirect to={`${path}/easy-switch`} />
+                </Route>
+                {getIsSectionAvailable(backup) && (
+                    <Route path={getSectionPath(path, backup)}>
+                        <PrivateMainSettingsArea
+                            config={backup}
+                            variant={SettingsLayoutVariant.Card}
+                            maxWidth={SettingsCardMaxWidth.Medium}
+                        >
+                            <ImportExportAppSection key="import-export-app" />
+                        </PrivateMainSettingsArea>
+                    </Route>
+                )}
+                {getIsSectionAvailable(privacy) && (
+                    <Route path={getSectionPath(path, privacy)}>
+                        <PrivateMainSettingsArea
+                            config={privacy}
+                            variant={SettingsLayoutVariant.Card}
+                            maxWidth={SettingsCardMaxWidth.Narrow}
+                        >
+                            <EmailPrivacySection />
+                        </PrivateMainSettingsArea>
+                    </Route>
+                )}
+                {redirect}
+            </Switch>
+        </SimpleEditorProvider>
+    );
+};
+
+export default MailSettingsRouter;

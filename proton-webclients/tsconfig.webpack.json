@@ -1,0 +1,15 @@
+{
+    "compilerOptions": {
+        "module": "commonjs",
+        "target": "esnext",
+        "esModuleInterop": true,
+        "allowJs": true,
+        "types": ["node"]
+    },
+    "ts-node": {
+        "ignore": ["node_modules/(?!@proton|\\.pnpm/@protontech\\+proton-apps)"],
+        "moduleTypes": {
+            "**/@protontech/proton-apps/src/**": "cjs"
+        }
+    }
+}

@@ -4,6 +4,7 @@ vi.mock("./api", () => ({
   api: {
     getCachedMessage: vi.fn(),
     getMessage: vi.fn(),
+    getMessageAny: vi.fn(),
     storeFlags: vi.fn(),
     storeFlagsBatch: vi.fn(),
     listFolders: vi.fn().mockResolvedValue([]),

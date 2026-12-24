@@ -11,6 +11,8 @@ export function makeSession(id: string, overrides: Record<string, unknown> = {})
     syncState: "local",
     lastSavedAt: null as number | null,
     lastSyncedHash: null as string | null,
+    minimized: false,
+    expanded: false,
     ...overrides,
   };
 }
@@ -35,6 +37,7 @@ export const app = $state({
 });
 
 export const activateComposer = vi.fn();
+export const setComposerExpanded = vi.fn();
 export const minimizeComposer = vi.fn();
 export const requestDiscardComposer = vi.fn();
 export const cancelDiscardComposer = vi.fn();

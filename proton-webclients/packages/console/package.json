@@ -1,0 +1,58 @@
+{
+    "name": "@proton/console",
+    "description": "Admin Console pages shared with Account and VPN settings",
+    "license": "GPL-3.0",
+    "author": "",
+    "sideEffects": false,
+    "type": "module",
+    "exports": {
+        "./billing/getBillingPageAvailability": "./src/billing/getBillingPageAvailability.ts",
+        "./dashboard/widgetApi": "./src/dashboard/widgetApi.ts",
+        "./dashboard/widgetContract": "./src/dashboard/widgetContract.ts",
+        "./dashboard/widgetStubs": "./src/dashboard/widgetStubs.ts",
+        "./organization/getAccessControlPageAvailability": "./src/organization/getAccessControlPageAvailability.ts",
+        "./organization/getActivityMonitorPageAvailability": "./src/organization/getActivityMonitorPageAvailability.ts",
+        "./organization/getAdminRolesPageAvailability": "./src/organization/getAdminRolesPageAvailability.ts",
+        "./organization/getAlwaysOnVpnPageAvailability": "./src/organization/getAlwaysOnVpnPageAvailability.ts",
+        "./organization/getDataRetentionPageAvailability": "./src/organization/getDataRetentionPageAvailability.ts",
+        "./organization/getOrganizationFiltersPageAvailability": "./src/organization/getOrganizationFiltersPageAvailability.ts",
+        "./organization/getOrganizationKeysPageAvailability": "./src/organization/getOrganizationKeysPageAvailability.ts",
+        "./organization/getDomainNamesPageAvailability": "./src/organization/getDomainNamesPageAvailability.ts",
+        "./organization/getGatewaysPageAvailability": "./src/organization/getGatewaysPageAvailability.ts",
+        "./organization/getGroupsPageAvailability": "./src/organization/getGroupsPageAvailability.ts",
+        "./organization/getSecurityPageAvailability": "./src/organization/getSecurityPageAvailability.ts",
+        "./organization/getServiceAccountsPageAvailability": "./src/organization/getServiceAccountsPageAvailability.ts",
+        "./organization/getSharedServersPageAvailability": "./src/organization/getSharedServersPageAvailability.ts",
+        "./organization/getSingleSignOnPageAvailability": "./src/organization/getSingleSignOnPageAvailability.ts",
+        "./organization/getUsersPageAvailability": "./src/organization/getUsersPageAvailability.ts",
+        "./pass/getPassOrganizationAccess": "./src/pass/getPassOrganizationAccess.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "test": "TZ=UTC vitest run",
+        "test:ci": "pnpm run test --run",
+        "test:ui": "pnpm run test --ui",
+        "test:watch": "pnpm run test --watch"
+    },
+    "dependencies": {
+        "@proton/payments": "workspace:^",
+        "@proton/shared": "workspace:^"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "@vitejs/plugin-react": "catalog:",
+        "@vitest/coverage-v8": "catalog:",
+        "@vitest/ui": "catalog:",
+        "happy-dom": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    }
+}

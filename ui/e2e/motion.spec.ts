@@ -75,7 +75,112 @@ test("reduced motion collapses the compose pane transition to 0 ms", async ({ pa
   expectReducedMotion(reduced);
 });
 
-test("reduced motion collapses the folder children transition to 0 ms", async ({ page }) => {
+test("reduced motion disables compose window mount and collapse transitions", async ({ page }) => {
+  await installTauri(page, {});
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+  const win = page.locator(".compose-window");
+  await expect(win).toBeVisible();
+  await expect(win.getByLabel("Subject")).toBeVisible();
+  const { winFull, winReduced, transFull, transReduced } = await win.evaluate((element) => {
+    const root = document.documentElement;
+    root.dataset.motion = "full";
+    const winFull = getComputedStyle(element).animationDuration;
+    const transFull = getComputedStyle(element).transitionDuration;
+    root.dataset.motion = "reduced";
+    const winReduced = getComputedStyle(element).animationDuration;
+    const transReduced = getComputedStyle(element).transitionDuration;
+    root.dataset.motion = "system";
+    return { winFull, winReduced, transFull, transReduced };
+  });
+  // Positive controls: mount animation 150ms; the window's only CSS
+  // transition is the 80ms opacity dim (size motion is WAAPI FLIP).
+  expect(durationsInSeconds(winFull)).toEqual([0.15]);
+  expect(durationsInSeconds(transFull)).toEqual([0.08]);
+  // ...fully disabled under reduced motion, not merely shortened.
+  expectReducedMotion(winReduced);
+  expectReducedMotion(transReduced);
+});
+
+test("compose window expand moves via transform FLIP, instant under reduced motion", async ({ page }) => {
+  await installTauri(page, {});
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+  const win = page.locator(".compose-window");
+  await expect(win).toBeVisible();
+  await expect(win.getByLabel("Subject")).toBeVisible();
+
+  const transformAnims = () =>
+    win.evaluate((element) =>
+      element.getAnimations().flatMap((a) => {
+        if (a.playState !== "running") return [];
+        const effect = a.effect as KeyframeEffect | null;
+        const keys = (effect?.getKeyframes() ?? []).flatMap((k) => Object.keys(k));
+        return keys.includes("transform")
+          ? [{ duration: effect?.getTiming().duration, keys }]
+          : [];
+      }),
+    );
+
+  // Geometry switches instantly; a WAAPI translate+opacity FLIP on the
+  // 240ms --transition-panel token carries the window to the corner.
+  await win.getByRole("button", { name: "Maximize composer" }).click();
+  await expect.poll(async () => (await transformAnims()).length).toBeGreaterThanOrEqual(1);
+  const anims = await transformAnims();
+  for (const a of anims) expect(a.duration).toBe(240);
+  await expect
+    .poll(async () => ((await win.boundingBox())?.width ?? 0) > 1100)
+    .toBe(true);
+
+  await win.getByRole("button", { name: "Restore composer" }).click();
+  await expect
+    .poll(async () => {
+      const w = (await win.boundingBox())?.width ?? 0;
+      return w > 630 && w < 650;
+    })
+    .toBe(true);
+  await page.waitForTimeout(300);
+
+  // Under reduced motion the token is 0ms: no transform animation runs
+  // and the geometry is still instant.
+  await page.evaluate(() => {
+    document.documentElement.dataset.motion = "reduced";
+  });
+  await win.getByRole("button", { name: "Maximize composer" }).click();
+  expect(await transformAnims()).toEqual([]);
+  await expect
+    .poll(async () => ((await win.boundingBox())?.width ?? 0) > 1100)
+    .toBe(true);
+  await page.evaluate(() => {
+    document.documentElement.dataset.motion = "system";
+  });
+});
+
+test("minimize collapses to the header bar and restore reopens", async ({ page }) => {
+  await installTauri(page, {});
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+  const win = page.locator(".compose-window");
+  await expect(win).toBeVisible();
+  await expect(win.getByLabel("Subject")).toBeVisible();
+  const fullHeight = (await win.boundingBox())!.height;
+  expect(fullHeight).toBeGreaterThan(300);
+
+  await win.getByRole("button", { name: "Minimize composer" }).click();
+  await expect(win).toHaveClass(/\bminimized\b/);
+  await expect
+    .poll(async () => (await win.boundingBox())?.height ?? 0)
+    .toBeLessThan(70);
+
+  await win.getByRole("button", { name: "Restore composer" }).click();
+  await expect(win).not.toHaveClass(/\bminimized\b/);
+  await expect(win.getByLabel("Subject")).toBeVisible();
+  await expect
+    .poll(async () => (await win.boundingBox())?.height ?? 0)
+    .toBeGreaterThan(300);
+});
+
+test("folder children expand with no transition at all", async ({ page }) => {
   await installTauri(page, {
     accounts: [account()],
     folders: [
@@ -91,25 +196,24 @@ test("reduced motion collapses the folder children transition to 0 ms", async ({
       },
     ],
   });
-  // The `data-motion` switch: the stored preference drives the root attribute.
-  await page.addInitScript(() => localStorage.setItem("origami-preferences", JSON.stringify({ motion: "reduced" })));
   await page.goto("/");
   const tree = page.getByRole("tree", { name: "Work folders" });
   await tree.getByRole("button", { name: "Expand Projects" }).click();
   const children = page.locator(".folder-children").first();
   await expect(children).toHaveClass(/\bopen\b/);
-  const { reduced, full } = await children.evaluate((element) => {
-    const root = document.documentElement;
-    const reduced = getComputedStyle(element).transitionDuration;
-    root.dataset.motion = "full";
-    const full = getComputedStyle(element).transitionDuration;
-    root.dataset.motion = "reduced";
-    return { reduced, full };
+  // Expanding and collapsing a folder is instant by design: the row track
+  // flips 0fr <-> 1fr and the chevron rotates without any transition, at full
+  // motion as well as reduced. Remaining animated surfaces keep their
+  // reduced-motion coverage in the tests above and below.
+  const { childrenDuration, twistDuration } = await children.evaluate((element) => {
+    const twist = element.parentElement?.querySelector(".twist") ?? null;
+    return {
+      childrenDuration: getComputedStyle(element).transitionDuration,
+      twistDuration: twist ? getComputedStyle(twist, "::before").transitionDuration : "0s",
+    };
   });
-  // Prove the element really carries the 140 ms folder transition...
-  expect(full).toBe("0.14s");
-  // ...then that the reduced-motion switch fully disables it.
-  expectReducedMotion(reduced);
+  for (const duration of durationsInSeconds(childrenDuration)) expect(duration).toBe(0);
+  for (const duration of durationsInSeconds(twistDuration)) expect(duration).toBe(0);
 });
 
 test("reduced motion disables the incoming-mail pulse", async ({ page }) => {

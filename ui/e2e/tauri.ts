@@ -12,8 +12,8 @@ export interface Scenario {
   searchResults?: Envelope[];
   /** Keyed by `${mailboxId}:${serverUid}`. */
   messages?: Record<string, MessageDto>;
-  /** Same keys as `messages`, but only `get_message` answers these: the body
-   *  exists on the server and not yet in the local cache. */
+  /** Same keys as `messages`, but only the network fallback answers these:
+   *  the body exists on the server and not yet in the local cache. */
   networkMessages?: Record<string, MessageDto>;
   /** Milliseconds to wait before answering a command, keyed by command name. */
   delays?: Record<string, number>;
@@ -101,6 +101,18 @@ export async function installTauri(page: Page, scenario: Scenario = {}): Promise
           return seed.messages[`${String(args.folderId)}:${String(args.serverUid)}`]
             ?? seed.networkMessages[`${String(args.folderId)}:${String(args.serverUid)}`]
             ?? null;
+        case "get_message_any": {
+          const sources = (args.sources ?? []) as { mailboxId: string; serverUid: number }[];
+          for (const source of sources) {
+            const cached = seed.messages[`${source.mailboxId}:${source.serverUid}`];
+            if (cached) return cached;
+          }
+          for (const source of sources) {
+            const remote = seed.networkMessages[`${source.mailboxId}:${source.serverUid}`];
+            if (remote) return remote;
+          }
+          return null;
+        }
         case "send_message":
           return { accepted: true };
         case "get_notification_settings":

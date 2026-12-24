@@ -1,0 +1,589 @@
+packages:
+    - applications/*
+    - ci/bin/update-chargebee-iframe
+    - applications/pass-desktop/native
+    - packages/*
+    - packages/lumo-ui/storybook
+    - packages/wasm/*
+    - packages/pass/docs/starlight
+    - tests
+    - tests/mail-composer
+    - tests/mail-renderer
+    - tests/packages/*
+    - utilities/*
+
+# Each workspace declares the type packages it uses. Most list node and webpack-env in
+# compilerOptions.types through tsconfig.base.json, so these ranges are shared here.
+# check:constraints requires every workspace to declare these dependencies as "catalog:" or
+# "catalog:<name>" from a named catalog below, and every external dependency shared by two or more
+# workspaces to be listed here; see utilities/repo-rules/README.md for the exceptions.
+# `pnpm add` saves every new dependency to the default catalog and rejects a version outside the
+# catalog's range. Add a `catalog:<name>` dependency by editing package.json.
+catalogMode: strict
+catalog:
+    '@ariakit/react': 0.4.29
+    '@astrojs/starlight': ^0.43.3
+    '@axe-core/playwright': ^4.14.0
+    '@cantoo/pdf-lib': ^2.11.1
+    '@dnd-kit/abstract': ^0.5.4
+    '@dnd-kit/collision': ^0.5.4
+    '@dnd-kit/dom': ^0.5.4
+    '@dnd-kit/helpers': ^0.5.4
+    '@dnd-kit/react': ^0.5.4
+    '@electron-forge/cli': ^8.0.1
+    '@electron-forge/maker-deb': ^8.0.1
+    '@electron-forge/maker-dmg': ^8.0.1
+    '@electron-forge/maker-msix': ^8.0.1
+    '@electron-forge/maker-rpm': ^8.0.1
+    '@electron-forge/maker-squirrel': ^8.0.1
+    '@electron-forge/maker-zip': ^8.0.1
+    '@electron-forge/plugin-auto-unpack-natives': ^8.0.1
+    '@electron-forge/plugin-fuses': ^8.0.1
+    '@electron-forge/plugin-webpack': ^8.0.1
+    '@electron-forge/publisher-github': ^8.0.1
+    '@electron-forge/shared-types': ^8.0.1
+    '@electron/fuses': ^2.1.3
+    '@embedpdf/pdfium': ^2.15.1
+    '@emoji-mart/data': ^1.0.3
+    '@excalidraw/excalidraw': 0.18.1
+    '@floating-ui/dom': ^1.8.0
+    '@inquirer/prompts': ^7.10.1
+    # Meet's Lexical. Docs takes its own from the `docs` catalog. `lexical` and every `@lexical/*`
+    # package in one catalog must share one exact version.
+    '@lexical/react': 0.31.2
+    '@lexical/utils': 0.31.2
+    '@mattiasbuelens/web-streams-adapter': 0.1.0
+    '@noble/ed25519': 1.7.5
+    '@noble/hashes': ^1.8.2
+    '@openpgp/web-stream-tools': ^0.3.1
+    # Must stay on the same version as oxlint.
+    '@oxlint/plugins': 1.98.0
+    '@pdfme/common': ^6.1.13
+    '@pdfme/schemas': ^6.1.13
+    # ci-base and the tests image install this version, through ci/bin/playwright-version.sh. Keep
+    # `playwright` and the Playwright images in ci/jobs on the same version.
+    '@playwright/test': ^1.65.0
+    '@pmmmwh/react-refresh-webpack-plugin': ^0.6.3
+    '@prometheus-io/client': ^0.16.1
+    '@protontech/account': ^6.0.0
+    '@protontech/autofill': 0.0.44559069
+    '@protontech/crypto': ^2.2.0
+    # Shared so that every workspace importing the Drive SDK resolves the same version.
+    '@protontech/drive-sdk': ^0.24.0
+    '@protontech/fetch': ^2.0.0
+    '@protontech/logger': ^1.1.0
+    '@protontech/mimemessage': ~v1.1.4
+    '@protontech/pass-rust-core': 2.3.4
+    '@protontech/proton-apps': ^1.1.0
+    '@protontech/timezone-support': 2.2.0
+    '@protontech/web-utils': ^0.1.0
+    '@reduxjs/toolkit': ^2.15.0
+    '@sentry/browser': ^7.120.4
+    '@sentry/electron': ^7.20.2
+    '@sentry/types': ^7.120.4
+    '@storybook/addon-docs': ^10.6.11
+    '@storybook/react-webpack5': ^10.6.11
+    '@tanstack/react-virtual': ^3.14.31
+    '@testing-library/dom': ^10.4.2
+    '@testing-library/jest-dom': ^8.0.0
+    '@testing-library/react': ^16.3.3
+    '@testing-library/user-event': ^14.6.15
+    '@tpe/quark-client': 1.25.0
+    '@types/chrome': ^0.3.10
+    '@types/fs-extra': ^11.0.4
+    '@types/history': ^4.7.11
+    '@types/jsdom': ^30.0.0
+    '@types/lodash': ^4.17.28
+    '@types/markdown-it': ^13.0.9
+    '@types/mustache': ^4.2.6
+    '@types/node': ^26.6.12
+    '@types/papaparse': ^5.5.3
+    '@types/react': ^18.3.33
+    '@types/react-dom': ^18.3.7
+    '@types/react-router': ^5.1.20
+    '@types/react-router-dom': ^5.3.3
+    '@types/react-virtualized': ^9.22.4
+    '@types/semver': ^7.8.0
+    '@types/tinycolor2': ^1.4.6
+    '@types/turndown': ^5.0.6
+    '@types/webextension-polyfill': ^0.12.6
+    '@types/webpack-env': ^1.18.8
+    '@typescript/native': npm:typescript@^7.0.2
+    '@unleash/proxy-client-react': ^6.0.1
+    '@vercel/webpack-asset-relocator-loader': 1.7.3
+    '@vitejs/plugin-react': ^6.3.1
+    '@vitest/browser-playwright': ^5.1.2
+    '@vitest/coverage-v8': ^5.1.2
+    '@vitest/ui': ^5.1.2
+    '@webgpu/types': ^0.1.74
+    '@xmldom/xmldom': ^0.9.12
+    astro: ^7.5.2
+    autoprefixer: ^10.7.1
+    axios: ^1.20.0
+    axios-retry: ^4.5.0
+    browserslist: ^4.29.6
+    chart.js: ^4.6.3
+    client-zip: ^2.6.0
+    clsx: ^2.1.1
+    comlink: ^4.4.2
+    commander: ^14.0.3
+    copy-webpack-plugin: ^14.0.0
+    core-js: ^3.51.0
+    cross-env: ^10.1.0
+    css-loader: ^7.1.5
+    date-fns: ^4.4.0
+    diff-dom: ^5.2.1
+    docx-preview: ^0.4.1
+    dompurify: ^3.5.1
+    dotenv: ^17.4.2
+    # Pass desktop. Inbox and Meet desktop are on `catalog:legacy`.
+    electron: 44.11.5
+    electron-log: ^5.4.4
+    electron-store: ^8.2.0
+    emoji-mart: ^5.1.0
+    esbuild: ^0.28.2
+    execa: ^8.0.1
+    exifreader: ^4.46.0
+    fake-indexeddb: ^6.2.9
+    fflate: ^0.8.4
+    fork-ts-checker-webpack-plugin: ^9.2.4
+    formik: ^2.4.9
+    fs-extra: ^11.4.1
+    glob: ^14.0.9
+    googleapis: ^131.0.0
+    happy-dom: ^21.0.4
+    harfbuzzjs: ^1.6.4
+    heic-to: ^1.6.7
+    history: ^4.10.1
+    html-webpack-plugin: ^5.6.8
+    # Keep Lumo and its export tests on the version targeted by the patch below.
+    html2canvas: 1.4.1
+    hyphenopoly: ^6.1.0
+    ibantools: 4.5.4
+    ical.js: ^1.5.0
+    idb: ^8.0.4
+    immer: 11.2.15
+    include-media: ^2.0.0
+    jsdom: ^31.3.0
+    json-schema-to-typescript: ^13.1.2
+    jsqr: ^1.4.0
+    jszip: ^3.10.2
+    lexical: 0.31.2
+    livekit-client: 2.25.0
+    lodash: ^4.18.1
+    lottie-react: ^2.4.2
+    loud-rejection: ^2.2.0
+    lucide-react: ^1.94.0
+    markdown-it: ^14.3.4
+    mediabunny: ^1.66.8
+    mini-css-extract-plugin: ^2.10.2
+    msw: 2.12.14
+    mustache: ^4.2.0
+    node-loader: ^2.1.0
+    onnxruntime-web: ^1.31.1
+    oxfmt: 0.83.0
+    oxlint: 1.98.0
+    oxlint-tsgolint: 7.0.2009
+    papaparse: ^5.7.2
+    path-browserify: ^1.0.1
+    playwright: ^1.65.0
+    postcss: ^8.5.35
+    pptx-svg: ^0.6.10
+    react: ^18.3.1
+    react-chartjs-2: ^5.3.1
+    react-dom: ^18.3.1
+    react-redux: ^9.3.1
+    react-router: ^5.3.4
+    react-router-dom: ^5.3.4
+    react-router-dom-v5-compat: ^6.30.6
+    react-virtualized: ^9.22.6
+    react-window: ^2.5.6
+    redux: ^5.0.1
+    redux-saga: ^1.6.0
+    redux-thunk: ^3.1.0
+    rimraf: ^6.1.5
+    sass: ^1.80.3
+    semver: ^7.8.6
+    storybook: ^10.6.11
+    style-loader: ^4.0.0
+    stylelint: ^15.11.0
+    stylelint-config-standard-scss: ^10.0.0
+    stylelint-use-logical-spec: ^5.0.1
+    tabbable: ^6.5.3
+    tailwindcss: ^3.4.19
+    terser-webpack-plugin: ^5.6.1
+    tinycolor2: ^1.6.0
+    tldts: ^7.6.9
+    ts-loader: ^9.6.2
+    ts-node: ^10.9.2
+    tsx: ^4.23.16
+    ttag: ^1.8.12
+    ttag-cli: ^1.12.0
+    turndown: ^7.2.5
+    # A few workspaces (including the root) still declare the real `typescript` package directly.
+    typescript: npm:@typescript/typescript6@^6.0.2
+    undici: ^8.14.1
+    unleash-proxy-client: ^3.8.3
+    update-electron-app: ^3.3.0
+    uuid: ^14.0.3
+    vite: ^8.4.4
+    vite-plugin-mkcert: ^1.17.12
+    vite-plugin-singlefile: ^2.3.4
+    vite-plugin-wasm: ^3.6.0
+    vitest: ^5.1.2
+    wait-on: ^9.5.1
+    webextension-polyfill: ^0.12.0
+    webpack: ^5.113.0
+    webpack-bundle-analyzer: ^5.4.3
+    webpack-cli: ^7.3.3
+    webpack-dev-server: ^6.4.1
+    y-protocols: ^1.0.6
+    yaml: ^2.9.1
+    yjs: ^13.6.15
+    zod: ^4.6.7
+    zustand: ^5.1.0
+
+catalogs:
+    # React 19, for the apps that have moved to it. They load one React, their own, through the helpers in
+    # packages/pack/webpack/react.ts and packages/vitest-config/src/react.ts, and type-check against it
+    # through tsconfig.react19.json; once every app is here, this becomes the default catalog.
+    react19:
+        '@types/react': ^19.3.4
+        '@types/react-dom': ^19.3.0
+        react: ^19.3.1
+        react-dom: ^19.3.1
+    # Docs' Lexical, at the version @proton-docs/docs-editor needs.
+    docs:
+        '@lexical/clipboard': 0.54.0
+        '@lexical/code': 0.54.0
+        '@lexical/code-prism': 0.54.0
+        '@lexical/dragon': 0.54.0
+        '@lexical/extension': 0.54.0
+        '@lexical/hashtag': 0.54.0
+        '@lexical/headless': 0.54.0
+        '@lexical/history': 0.54.0
+        '@lexical/html': 0.54.0
+        '@lexical/link': 0.54.0
+        '@lexical/list': 0.54.0
+        '@lexical/markdown': 0.54.0
+        '@lexical/overflow': 0.54.0
+        '@lexical/react': 0.54.0
+        '@lexical/rich-text': 0.54.0
+        '@lexical/selection': 0.54.0
+        '@lexical/table': 0.54.0
+        '@lexical/text': 0.54.0
+        '@lexical/utils': 0.54.0
+        '@lexical/yjs': 0.54.0
+        lexical: 0.54.0
+    # Previous majors, for the workspaces that have not upgraded to the default catalog's version yet.
+    # Remove an entry once its last workspace has moved to `catalog:`.
+    legacy:
+        # Inbox and Meet desktop. INWEB-1584 moves every desktop app to Electron 45.
+        electron: 43.8.12
+        # Drive. INWEB-1587 opens the Drive story for react-window 2.
+        react-window: ^1.8.11
+        # Drive, Admin and Docs. INWEB-1587 opens the Drive and Docs story for zustand 5.
+        zustand: ^4.5.7
+
+# Yarn resolved any range that a workspace satisfies to that workspace, including the `*` peer
+# dependencies between @proton packages.
+linkWorkspacePackages: true
+# Yarn never installs missing peer dependencies; pnpm does by default.
+autoInstallPeers: false
+# Fail the install on a cycle between workspace packages, through any dependency type.
+disallowWorkspaceCycles: true
+
+# pnpm's default. electron-forge refuses to package unless node-linker is hoisted or a hoist
+# pattern is set explicitly; the desktop apps package only the webpack output, not node_modules.
+hoistPattern:
+    - '*'
+    # React's types are declared at the root, at the default catalog's version, so libraries without their
+    # own @types/react find those instead of whichever version pnpm hoists, which apps on the `react19`
+    # catalog would make React 19's.
+    - '!@types/react'
+    - '!@types/react-dom'
+
+# @electron/rebuild pulls @electron/node-gyp from a GitHub commit, and pnpm has no per-package
+# exception for it. Yarn accepted every git dependency (approvedGitRepositories: '**').
+blockExoticSubdeps: false
+
+minimumReleaseAge: 4320
+minimumReleaseAgeExclude:
+    - '@proton/*'
+    - '@proton-meet/*'
+    - '@proton-docs/*'
+    - '@protontech/*'
+    - '@openpgp/*'
+    - '@tpe/*'
+
+allowBuilds:
+    '@parcel/watcher': true
+    '@sentry/cli': true
+    '@swc/core': true
+    electron: true
+    electron-winstaller: true
+    esbuild: true
+    # Builds the custom bundle configured in applications/wallet/package.json.
+    exifreader: true
+    fs-xattr: true
+    macos-alias: true
+    # Copies the service worker into the workerDirectory configured in applications/lumo/package.json.
+    msw: true
+    unix-dgram: true
+    unrs-resolver: true
+    # Only print notices or install shell completion.
+    core-js: false
+    core-js-pure: false
+    es5-ext: false
+    netlify-cli: false
+    protobufjs: false
+    ttag-cli: false
+
+# The Docs package sync job copies the Lexical patches from the matching @proton-docs/docs-editor release.
+patchedDependencies:
+    # A sublist made by indenting starts at 1, as before 0.42.0. Without it, it starts where its
+    # parent list does.
+    # Inline code with a style change in it, such as a colour, exports as one code span, as before
+    # 0.46.0. Without it, each part gets its own backticks, which Markdown reads back as one span with
+    # backticks in its text.
+    # A character typed while a divider is selected goes into a new paragraph after the paragraph or
+    # suggestion that holds the divider. Without it, Lexical from 0.54.0 puts that paragraph inside
+    # the paragraph or the suggestion. In a table cell typing there does nothing, as before 0.54.0
+    # (without it, the character goes into a new paragraph before the table).
+    # No direction inversion in right-to-left text, as before 0.34.0. Without it Left or Right
+    # selects an inline image, and only the next press moves the caret past it. A caret with no style
+    # of its own for a property, such as font size, takes the style of the text it ends, as before
+    # 0.43.0. Without it, the toolbar shows the default font size after a comment is posted on larger
+    # text.
+    '@lexical/selection@0.54.0': patches/@lexical__selection@0.54.0.patch
+    # A selection from one table into another covers both tables whole, as before 0.42.0. Without it,
+    # a copy of it leaves out the cells before its start and after its end. A pasted header cell
+    # without a scope is a row header, as before 0.43.0. Without it, the first cell of a pasted header
+    # row is also a column header, so it stays a header when the header row is turned off. In a table
+    # whose rows have different numbers of cells, as two people changing the table at once can leave
+    # it, it guards Shift+Arrow (without it, it throws on a selection at a missing cell) and aligns
+    # the whole table only when every cell is selected (without it, a selection across the first
+    # row's width does it, leaving out cells of a longer row). And it stops the scrolling of the
+    # document under cells dragged to the window's edge, new in 0.48.0, at the table's end. Without
+    # it, it goes on until the selected table is off screen.
+    # TabNodes written by Lexical before 0.32.1 can hold more than a tab character, and from 0.32.1
+    # TabNode.setTextContent throws on them, so the paragraph loaded empty. This restores 0.32.0's
+    # direct write; @proton-docs/docs-editor's FixBrokenTabNode then repairs the tab. It also ignores
+    # the direction Lexical before 0.30.0 stored for a block, which would otherwise stay whatever
+    # its text is now.
+    '@lexical/yjs@0.54.0': patches/@lexical__yjs@0.54.0.patch
+    '@mlc-ai/web-llm@0.2.32': patches/@mlc-ai__web-llm@0.2.32.patch
+    '@pdf-lib/standard-fonts@1.0.0': patches/@pdf-lib__standard-fonts@1.0.0.patch
+    # Meet: pause and resume messages for the DeepFilterNet worklet, so an overload pauses the model instead of
+    # rebuilding the worklet, which stalls the shared audio thread for about 90 ms. Remove once upstream ships them.
+    # LUMO-988: copy the full scaled iframe bitmap instead of its top-left quarter.
+    # Reassess on upgrades: remove only when the unpatched replacement passes
+    # tests/lumo/iframe-capture.test.ts in Chromium and WebKit at scales 1 and 2;
+    # otherwise update the patch for the replacement version.
+    # Docs: each list item keeps the direction of its own text, as before 0.35.0 (without it, it
+    # takes the direction of the first text in its list; from 0.45.0 Lexical itself does this for the
+    # blocks in a table cell). When an input method finishes
+    # composing, only the placeholder character Lexical added as composing began is removed (without
+    # it, Lexical from 0.41.0 removes every non-breaking space in the text in Firefox and in Safari
+    # on iOS, which can join words). An inline node directly in the document or in a table cell stays where
+    # it is, as before 0.46.0: Docs keeps a suggestion there, around a divider or a table cell's
+    # content (without it, Lexical moves each one into a new paragraph). Same as
+    # @proton-docs/docs-editor's.
+    lexical@0.54.0: patches/lexical@0.54.0.patch
+    # Preserve email autolinking without unsupported negative lookbehind on Safari <16.4.
+    # https://github.com/syntax-tree/mdast-util-gfm-autolink-literal/issues/10
+    rfc2047@2.0.1: patches/rfc2047@2.0.1.patch
+
+# Missing peer declarations. Without them, these packages resolve the dependency through pnpm's
+# hidden hoisting directory, which may hold a different version than the workspace uses.
+packageExtensions:
+    # Requires `electron`, which the desktop apps pin to different versions.
+    # electron-log gets no peer. With one, a desktop app on another electron version than
+    # @proton/shared bundles two copies of it and crashes on start.
+    electron-store@8:
+        peerDependencies:
+            electron: '*'
+        peerDependenciesMeta:
+            electron:
+                optional: true
+    # Declare @types/react as a dependency of any version, which pnpm resolves to the newest in the
+    # workspace: React 19's once an app is on the `react19` catalog. As a peer it follows the workspace.
+    '@types/react-router@5':
+        peerDependencies:
+            '@types/react': '*'
+    '@types/react-router-dom@5':
+        peerDependencies:
+            '@types/react': '*'
+    # Imports react without declaring it, so it took the newest React in the workspace: React 19's once an app is on
+    # the `react19` catalog, a second copy in the React 18 apps ("Invalid hook call" in UnleashToolbarFlagProvider).
+    # As a peer it uses the React of @proton/unleash, and the react19 apps alias it to theirs.
+    '@unleash/toolbar@1':
+        peerDependencies:
+            react: '*'
+    # An Excalidraw dependency that imports react without declaring it, so it took React 19's in Meet, which is on
+    # React 18: the whiteboard crashed on open with "Cannot read properties of null (reading 'useLayoutEffect')".
+    tunnel-rat@0:
+        peerDependencies:
+            react: '*'
+
+overrides:
+    # Origami lift: private-registry-only test tooling, stubbed locally.
+    '@tpe/loki-client': 'file:./stubs/loki-client'
+    '@tpe/measurement-sdk': 'file:./stubs/measurement-sdk'
+    '@tpe/minimum-test-set': 'file:./stubs/minimum-test-set'
+    '@tpe/quark-client': 'file:./stubs/quark-client'
+    '@protontech/account': 'file:./stubs/protontech-account'
+    '@protontech/fetch': 'file:./stubs/protontech-fetch'
+    '@protontech/web-utils': 'file:./stubs/protontech-web-utils'
+    '@protontech/mail-html-to-text-fast-wasm': 'file:./stubs/mail-html-to-text-fast-wasm'
+    '@proton/proton-foundation-search': 'file:./stubs/proton-foundation-search'
+    '@proton-docs/docs-editor': 'file:./stubs/docs-editor'
+    '@proton-docs/homepage': 'file:./stubs/docs-homepage'
+    '@proton-docs/realtime-sdk': 'file:./stubs/docs-realtime-sdk'
+    '@proton-docs/sheets-editor': 'file:./stubs/sheets-editor'
+    '@proton-meet/proton-meet-core': 'file:./stubs/proton-meet-core'
+    '@tpe/loki-client@0.2.1': 'file:./stubs/loki-client'
+    '@tpe/measurement-sdk@0.2.2': 'file:./stubs/measurement-sdk'
+    '@tpe/minimum-test-set@0.2.0': 'file:./stubs/minimum-test-set'
+    '@tpe/quark-client@1.25.0': 'file:./stubs/quark-client'
+    '@protontech/account@6.0.0': 'file:./stubs/protontech-account'
+    '@protontech/fetch@2.0.0': 'file:./stubs/protontech-fetch'
+    '@protontech/web-utils@0.1.0': 'file:./stubs/protontech-web-utils'
+    '@protontech/mail-html-to-text-fast-wasm@0.1.2': 'file:./stubs/mail-html-to-text-fast-wasm'
+    '@proton/proton-foundation-search@2.0.0-rc1': 'file:./stubs/proton-foundation-search'
+    '@proton-docs/docs-editor@0.49.2': 'file:./stubs/docs-editor'
+    '@proton-docs/homepage@1.1.0': 'file:./stubs/docs-homepage'
+    '@proton-docs/realtime-sdk@0.28.4': 'file:./stubs/docs-realtime-sdk'
+    '@proton-docs/sheets-editor@0.15.2': 'file:./stubs/sheets-editor'
+    '@proton-meet/proton-meet-core@1.4.3': 'file:./stubs/proton-meet-core'
+    '@babel/runtime-corejs3@^7.24.4': '7.29.14'
+    '@electron-internal/extract-zip@^1.0.1': '1.0.8'
+    '@humanfs/node@^0.16.6': '0.17.0'
+    '@pdf-lib/standard-fonts@^1.0.0': '1.0.0'
+    '@xhmikosr/downloader@^13.0.0': '16.3.1'
+    '@xmldom/xmldom@^0.8.3': '0.9.12'
+    '@xmldom/xmldom@^0.8.8': '0.9.12'
+    'ajv@6.12.3': '6.15.0'
+    'ajv@8.17.1': '8.20.0'
+    # get-uri@6 still requires ^5. 6.0.0 only disables separate PASV transfer hosts by default,
+    # which get-uri never uses.
+    basic-ftp: '6.2.6'
+    'brace-expansion@1.1.12': '1.1.22'
+    'brace-expansion@2.0.2': '2.1.8'
+    'brace-expansion@5.0.9': '5.1.6'
+    'brace-expansion@^1.1.7': '1.1.22'
+    'brace-expansion@^2.0.1': '2.1.8'
+    'compression@1.8.1': '1.8.2'
+    'cross-spawn@^6.0.0': '7.1.2'
+    'cross-spawn@^6.0.5': '7.1.2'
+    'cross-spawn@^7.0.0': '7.1.2'
+    'devalue@^5.8.1': '5.9.4'
+    electron-windows-msix: 'github:Swiip/electron-windows-msix#f1c1f4f46439c7d94569afdedd9561d09d4a1c54'
+    electron-winstaller: '^5.4.4'
+    'dompurify@3.4.16': '3.5.1'
+    'fast-uri@^2.0.0': '2.4.8'
+    'fast-uri@^2.1.0': '2.4.8'
+    'fast-uri@^3.0.1': '3.1.9'
+    'fastify@4.28.1': '4.29.1'
+    'follow-redirects@1.16.0': '1.16.3'
+    'form-data@~2.3.2': '2.5.7'
+    'http-proxy-middleware@2.0.7': '2.0.12'
+    'http-proxy-middleware@^3.0.5': '3.0.11'
+    'http-proxy-middleware@^4.1.1': '4.2.2'
+    'image-size@^0.7.4': 'npm:image-size-next@1.2.2'
+    'image-size@^1.2.1': '2.4.0'
+    immer: '11.2.15'
+    'immutable@^4.3.7': '4.3.9'
+    'immutable@^5.0.2': '5.2.1'
+    'ip-address@^9.0.5': '10.7.7'
+    'js-yaml@4.1.0': '4.3.3'
+    'js-yaml@4.3.1': '4.3.3'
+    'js-yaml@^3.13.1': '3.15.3'
+    'js-yaml@^4.0.0': '4.3.3'
+    json5: '^2.2.3'
+    'jws@^3.2.2': '4.0.1'
+    'jws@^4.0.0': '4.0.1'
+    'launch-editor@2.14.1': '2.14.2'
+    'lodash@4.17.21': '4.18.1'
+    'lodash-es@4.17.21': '4.18.1'
+    'markdown-it@14.3.2': '14.3.4'
+    'mdast-util-to-hast@^13.0.0': '13.2.2'
+    merge: '^2.1.1'
+    'minimatch@^5.0.1': '5.1.9'
+    'minimatch@^5.1.0': '5.1.9'
+    'minimatch@^9.0.0': '9.0.9'
+    'minimatch@^9.0.3': '9.0.9'
+    'minimatch@^9.0.4': '9.0.9'
+    'minimatch@^11.0.1': '11.0.13'
+    'minimatch@^11.0.5': '11.0.13'
+    'multiparty@4.2.3': '4.3.1'
+    # DMG maker on Node 24: 0.2.11 calls the removed util.isDate, nan 2.22.0 doesn't compile.
+    'macos-alias@~0.2.5': '0.2.12'
+    'macos-alias>nan': '2.30.0'
+    'nanoid@3.3.3': '3.3.20'
+    # No 4.x release fixes the advisories; 5.x keeps the same API.
+    'nanoid@4.0.2': '5.1.16'
+    'nanoid@^5.0.4': '5.1.16'
+    'nanoid@^5.1.2': '5.1.16'
+    'node-forge@^1': '1.4.5'
+    'node-forge@^1.3.1': '1.4.5'
+    node-gyp: '^11.5.0'
+    # @tpe/quark-client pins 9.0.5 and only imports nodemailer/lib/mail-composer, which 10.x still
+    # exports. 10.0.0 only raised the minimum Node.js version to 20.
+    'nodemailer@9.0.5': '10.6.7'
+    'path-to-regexp@0.1.12': '0.1.13'
+    'path-to-regexp@~0.1.12': '0.1.13'
+    'picomatch@^2.0.4': '2.3.2'
+    'picomatch@^2.2.1': '2.3.2'
+    'picomatch@^2.2.2': '2.3.2'
+    'picomatch@^2.3.1': '2.3.2'
+    'plist@3.1.0': '3.1.1'
+    'plist@^3.0.0': '3.1.1'
+    'plist@^3.0.5': '3.1.1'
+    'plist@^3.1.0': '3.1.1'
+    'protobufjs@^7.2.4': '7.6.6'
+    'protocol-buffers-schema@^3.3.1': '3.6.1'
+    'qs@6.15.3': '6.17.2'
+    'qs@^6.11.1': '6.17.2'
+    'qs@^6.14.0': '6.17.2'
+    'qs@^6.15.2': '6.17.2'
+    'qs@^6.4.0': '6.17.2'
+    'qs@^6.7.0': '6.17.2'
+    'qs@~6.15.1': '6.17.2'
+    'qs@~6.5.2': '6.17.2'
+    'rfc2047@^2.0.1': '2.0.1'
+    safe-buffer: '^5.2.1'
+    'semver@^6.0.0': '6.3.2'
+    'semver@^6.3.1': '6.3.2'
+    'sharp@^0.32.6': '0.35.6'
+    'sharp@^0.34.0': '0.35.6'
+    'sharp@^0.34.3': '0.35.6'
+    # @tpe/minimum-test-set declares simple-git but runs git through child_process instead.
+    'simple-git@^3.33.0': '4.3.0'
+    'svgo@^3.0.0': '3.3.5'
+    'svgo@^3.2.0': '3.3.5'
+    tar: '^7.5.24'
+    'tar-fs@^2.0.0': '2.1.6'
+    'tar-fs@^3.0.4': '3.1.4'
+    terser: '^5.51.4'
+    'tmp@^0.0.33': '0.2.7'
+    'toml@3.0.0': '4.3.0'
+    'toml@^3.0.0': '4.3.0'
+    'toml@4.3.0': '5.0.1'
+    'undici@6.21.1': '6.29.2'
+    'undici@^8.0.0': '8.14.1'
+    'webpack-dev-middleware@^6.1.2': '8.9.0'
+    'webpack-dev-middleware@^8.0.3': '8.9.0'
+    'webpack-dev-server@^4.0.0': '6.4.1'
+    'websocket-driver@>=0.5.1': '0.8.3'
+    'websocket-driver@^0.7.4': '0.8.3'
+    whatwg-url: '^14.2.0'
+    'ws@8.18.0': '8.23.3'
+    'ws@^5.2.0': '5.2.9'
+    'ws@^7.4.6': '7.5.15'
+    'xlsx@0.18.5': 'https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz'
+    'xlsx@^0.18.5': 'https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz'
+    'yaml@^1.7.2': '1.10.3'
+permissions:
+    dotenv:
+        skills: false

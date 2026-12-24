@@ -1,0 +1,43 @@
+{
+    "name": "@proton/nav",
+    "description": "Shared navigation definition builder",
+    "type": "module",
+    "exports": {
+        "./api/applyPrefix": "./src/api/applyPrefix.ts",
+        "./api/defineNavigation": "./src/api/defineNavigation.ts",
+        "./api/defineSearchOptions": "./src/api/defineSearchOptions.ts",
+        "./api/defineSidebar": "./src/api/defineSidebar.ts",
+        "./api/findNavItem": "./src/api/findNavItem.ts",
+        "./errors": "./src/errors/index.ts",
+        "./types/models": "./src/types/models.ts",
+        "./types/nav": "./src/types/nav.ts",
+        "./types/navIds": "./src/types/navIds.ts",
+        "./types/section": "./src/types/section.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "test": "TZ=UTC vitest",
+        "test:ci": "pnpm run test --run",
+        "test:ui": "pnpm run test --ui",
+        "test:watch": "pnpm run test --watch"
+    },
+    "dependencies": {
+        "@proton/components": "workspace:^",
+        "@proton/shared": "workspace:^"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "@vitest/coverage-v8": "catalog:",
+        "@vitest/ui": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    }
+}

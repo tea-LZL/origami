@@ -1,0 +1,293 @@
+import { serverTime } from '@protontech/crypto';
+import { importKey } from '@protontech/crypto/subtle/aesGcm.ts';
+
+import { pushForkSession } from '../../api/auth';
+import { getAppHref, getClientID } from '../../apps/helper';
+import type { APP_CLIENT_IDS, APP_NAMES } from '../../constants';
+import type { Api } from '../../interfaces/Api';
+import { SessionSource } from '../SessionInterface';
+import type { PushForkResponse } from '../interface';
+import type { ResumedSessionResult } from '../persistedSessionHelper';
+import { getReturnUrl } from '../returnUrl';
+import { getForkBlobData, getForkEncryptedBlob } from './blob';
+import type { ForkPayloadVersion, ForkType } from './constants';
+import { FORK_PATH, ForkSearchParameters } from './constants';
+import { type ForkDestination, getForkDestination, getForkUrlAtDestination } from './forkDestination';
+import {
+    getEmailSessionForkSearchParameter,
+    getLocalIDForkSearchParameter,
+    getValidatedApp,
+    getValidatedClientID,
+    getValidatedForkType,
+    getValidatedPayloadVersion,
+} from './validation';
+
+export interface ProduceForkPayload {
+    selector: string;
+    state: string;
+    key: string;
+    persistent: boolean;
+    trusted: boolean;
+    forkType: ForkType | undefined;
+    forkVersion: number;
+    source: SessionSource;
+    app: APP_NAMES;
+    encryptedPayload: { payloadVersion: ForkPayloadVersion; payloadType: 'offline' | 'default' };
+}
+
+interface ProduceForkArguments {
+    api: Api;
+    session: ResumedSessionResult;
+    forkParameters: ProduceForkParameters;
+}
+
+export const produceFork = async ({
+    api,
+    session: { keyPassword, offlineKey, persistedSession },
+    forkParameters: {
+        state,
+        app,
+        independent,
+        forkType,
+        forkVersion,
+        payloadType,
+        payloadVersion,
+        forkChallenge,
+        childClientID: maybeChildClientID,
+    },
+}: ProduceForkArguments): Promise<ProduceForkPayload> => {
+    const rawKey = crypto.getRandomValues(new Uint8Array(32));
+    const base64StringKey = rawKey.toBase64({ alphabet: 'base64url', omitPadding: true });
+    const encryptedPayload = await (async () => {
+        const forkData = getForkBlobData({ keyPassword, offlineKey, payloadType });
+        return {
+            blob: await getForkEncryptedBlob(await importKey(rawKey), forkData, payloadVersion),
+            payloadType: forkData.type,
+            payloadVersion,
+        };
+    })();
+
+    const childClientID = maybeChildClientID || getClientID(app);
+    const { Selector: selector } = await api<PushForkResponse>(
+        pushForkSession({
+            Payload: encryptedPayload.blob,
+            ChildClientID: childClientID,
+            Independent: independent ? 1 : 0,
+            ForkChallenge: forkChallenge,
+        })
+    );
+
+    return {
+        selector,
+        state,
+        key: base64StringKey,
+        persistent: persistedSession.persistent,
+        trusted: persistedSession.trusted,
+        forkType,
+        forkVersion,
+        source: persistedSession.source,
+        app,
+        encryptedPayload,
+    };
+};
+
+const produceForkConsumption = (
+    {
+        selector,
+        state,
+        key,
+        persistent,
+        trusted,
+        forkType,
+        forkVersion,
+        encryptedPayload,
+        app,
+        source,
+    }: ProduceForkPayload,
+    searchParameters?: URLSearchParams
+) => {
+    const fragmentSearchParams = new URLSearchParams();
+    fragmentSearchParams.append(ForkSearchParameters.Selector, selector);
+    fragmentSearchParams.append(ForkSearchParameters.Base64Key, key);
+    fragmentSearchParams.append(ForkSearchParameters.Version, `${forkVersion}`);
+    if (state) {
+        fragmentSearchParams.append(ForkSearchParameters.State, state);
+    }
+    if (persistent) {
+        fragmentSearchParams.append(ForkSearchParameters.Persistent, '1');
+    }
+    if (trusted) {
+        fragmentSearchParams.append(ForkSearchParameters.Trusted, '1');
+    }
+    if (forkType !== undefined) {
+        fragmentSearchParams.append(ForkSearchParameters.ForkType, forkType);
+    }
+    if (encryptedPayload.payloadVersion !== undefined) {
+        fragmentSearchParams.append(ForkSearchParameters.PayloadVersion, `${encryptedPayload.payloadVersion}`);
+    }
+    if (encryptedPayload.payloadType !== undefined) {
+        fragmentSearchParams.append(ForkSearchParameters.PayloadType, `${encryptedPayload.payloadType}`);
+    }
+    if (source !== undefined) {
+        fragmentSearchParams.append(ForkSearchParameters.Source, `${source}`);
+    }
+
+    const searchParamsString = searchParameters?.toString() || '';
+    const search = searchParamsString ? `?${searchParamsString}` : '';
+    const fragment = `#${fragmentSearchParams.toString()}`;
+
+    return getAppHref(`${FORK_PATH}${search}${fragment}`, app);
+};
+
+export const getProduceForkUrl = (
+    payload: ProduceForkPayload,
+    produceForkParameters: ProduceForkParametersFull,
+    searchParameters?: URLSearchParams
+) =>
+    getForkUrlAtDestination(
+        produceForkParameters.destination,
+        new URL(produceForkConsumption(payload, searchParameters))
+    );
+
+export interface ProduceForkParameters {
+    state: string;
+    app: APP_NAMES;
+    plan?: string;
+    /** The billing cycle in months the sign-up page selects with `plan`. The sign-up page validates it. */
+    cycle?: number;
+    independent: boolean;
+    forkType?: ForkType;
+    forkVersion: number;
+    forkChallenge: string | undefined;
+    prompt: 'login' | undefined;
+    promptType: 'offline-bypass' | 'offline' | 'default';
+    promptBypass: 'none' | 'sso';
+    payloadType: 'offline' | 'default';
+    payloadVersion: ForkPayloadVersion;
+    unauthenticatedReturnUrl: string;
+    /** Where the fork lands, from the `redirectUrl` and `returnUrl` parameters */
+    destination: ForkDestination;
+    email?: string;
+    partnerId?: string;
+    /**
+     * Overrides the client ID the fork is pushed to. Defaults to the client ID of the requested app.
+     */
+    childClientID?: APP_CLIENT_IDS;
+}
+
+export interface ProduceForkParametersFull extends ProduceForkParameters {
+    localID: number | undefined;
+}
+
+export const getProduceForkParameters = (
+    searchParams: URLSearchParams
+): Omit<ProduceForkParametersFull, 'localID' | 'app' | 'destination'> &
+    Partial<Pick<ProduceForkParametersFull, 'localID' | 'app' | 'destination'>> => {
+    const app = searchParams.get(ForkSearchParameters.App) || '';
+    const state = searchParams.get(ForkSearchParameters.State) || '';
+    const localID = getLocalIDForkSearchParameter(searchParams);
+    const forkType = searchParams.get(ForkSearchParameters.ForkType) || '';
+    const prompt = searchParams.get(ForkSearchParameters.Prompt) || '';
+    const plan = searchParams.get(ForkSearchParameters.Plan) || '';
+    const cycle = Number(searchParams.get(ForkSearchParameters.Cycle)) || undefined;
+    const partnerId = searchParams.get(ForkSearchParameters.PartnerId) || '';
+    const forkVersion = Number(searchParams.get(ForkSearchParameters.Version) || '1');
+    const forkChallenge = searchParams.get(ForkSearchParameters.ForkChallenge) || undefined;
+    const independent = searchParams.get(ForkSearchParameters.Independent) || '0';
+    const unauthenticatedReturnUrl = (() => {
+        const value = searchParams.get(ForkSearchParameters.UnauthenticatedReturnUrl) || '';
+        if (value) {
+            try {
+                const decodedValue = decodeURIComponent(value);
+                if (decodedValue.startsWith('/')) {
+                    return decodedValue;
+                }
+            } catch {}
+        }
+        return '';
+    })();
+    const validatedApp = getValidatedApp(app);
+    const destination =
+        validatedApp &&
+        getForkDestination({
+            app: validatedApp,
+            redirectUrl: searchParams.get('redirectUrl'),
+            returnUrl: getReturnUrl(searchParams),
+        });
+    const payloadType = (() => {
+        const value = searchParams.get(ForkSearchParameters.PayloadType) || '';
+        if (value === 'offline') {
+            return value;
+        }
+        return 'default';
+    })();
+    const payloadVersion = getValidatedPayloadVersion(searchParams.get(ForkSearchParameters.PayloadVersion));
+    const promptType = (() => {
+        const value = searchParams.get(ForkSearchParameters.PromptType) || '';
+        if (value === 'offline' || value === 'offline-bypass') {
+            return value;
+        }
+        return 'default';
+    })();
+    const promptBypass = (() => {
+        const value = searchParams.get(ForkSearchParameters.PromptBypass) || '';
+        if (value === 'none' || value === 'sso') {
+            return value;
+        }
+        // By default, re-auth prompts are disabled for SSO users due to bad UX.
+        // But it's still allowed in some flows, like exporting passwords.
+        return 'sso';
+    })();
+    const email = getEmailSessionForkSearchParameter(searchParams);
+    const childClientID =
+        validatedApp && getValidatedClientID(searchParams.get(ForkSearchParameters.ChildClientID) || '', validatedApp);
+
+    return {
+        childClientID,
+        state: state.slice(0, 100),
+        localID,
+        app: validatedApp,
+        forkType: getValidatedForkType(forkType),
+        prompt: prompt === 'login' ? 'login' : undefined,
+        promptType,
+        promptBypass,
+        plan,
+        cycle,
+        independent: independent === '1' || independent === 'true',
+        payloadType,
+        payloadVersion,
+        email,
+        forkVersion,
+        forkChallenge,
+        partnerId,
+        unauthenticatedReturnUrl,
+        destination,
+    };
+};
+
+export const getRequiredForkParameters = (
+    forkParameters: ReturnType<typeof getProduceForkParameters>
+): forkParameters is ProduceForkParametersFull => {
+    return Boolean(forkParameters.app && forkParameters.destination);
+};
+
+const BYPASS_SESSION_MIN_AGE = 30_000; // 30 seconds
+export const getShouldReAuth = (
+    forkParameters: Pick<ProduceForkParameters, 'prompt' | 'promptType' | 'promptBypass'>,
+    authSession: { data: ResumedSessionResult }
+) => {
+    if (forkParameters.prompt !== 'login') {
+        return false;
+    }
+    // OAuth sessions are only allowed for the VPN browser extension at the moment. They cannot reauth.
+    if (authSession.data.persistedSession.source === SessionSource.Oauth) {
+        return false;
+    }
+    if (forkParameters.promptType === 'offline-bypass' && authSession.data.offlineKey) {
+        /** `offline-bypass` is valid only if session was just persisted (<30seconds).
+         * This avoids triggering re-auth during a sign-up flow to pass. In any other
+         * scenario, we should avoid processing the by-pass and ask for password. */
+        return +serverTime() - authSession.data.persistedSession.persistedAt > BYPASS_SESSION_MIN_AGE;
+    }
+    return true;
+};

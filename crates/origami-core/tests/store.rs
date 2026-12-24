@@ -785,6 +785,49 @@ fn recent_uncached_messages_prefer_selected_folder_then_inbox() {
 }
 
 #[test]
+fn prefetch_progress_and_candidates_count_logical_label_copies_once() {
+    let (store, account, inbox) = setup();
+    let all_mail = store
+        .upsert_folder(&account, "[Gmail]/All Mail", MailboxRole::Archive)
+        .unwrap();
+    let mut primary = envelope(61, "label copy");
+    primary.received_at = Some(1_800_000_000);
+    let mut copy = envelope(62, "label copy");
+    copy.message_id = primary.message_id.clone();
+    copy.thread_id = primary.thread_id.clone();
+    copy.received_at = Some(1_800_000_000);
+    store.upsert_envelope(&inbox, &primary).unwrap();
+    store.upsert_envelope(&all_mail, &copy).unwrap();
+
+    let max_size = origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE;
+    assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (1, 1));
+    assert_eq!(
+        store.uncached_display_count(&account, 0, max_size).unwrap(),
+        1
+    );
+    let candidates = store
+        .recent_uncached_messages(&account, 0, 20, None)
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].envelope.server_uid, Some(61));
+
+    // Caching the INBOX copy satisfies the whole logical message, including
+    // the All Mail label copy.
+    store
+        .set_parsed_message(&inbox, 61, &ParsedMessage::default())
+        .unwrap();
+    assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (1, 0));
+    assert_eq!(
+        store.uncached_display_count(&account, 0, max_size).unwrap(),
+        0
+    );
+    assert!(store
+        .recent_uncached_messages(&account, 0, 20, None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn logical_cache_lookup_reuses_a_cached_copy_from_another_folder() {
     let (store, account, inbox) = setup();
     let archive = store

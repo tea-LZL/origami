@@ -1,0 +1,254 @@
+@use '~@proton/styles/scss/lib/config' as *;
+@use '~@proton/styles/scss/lib/rem' as *;
+@use '~@proton/styles/scss/lib/em' as *;
+@use '~@proton/styles/scss/lib/include-media' as *;
+@use '~@proton/styles/scss/lib/easing' as *;
+
+$tab-dot-ease: easing(ease-out-quint);
+
+// Icon-only tabs. The active tab keeps its label and its counter so the user can still tell where
+// they are, and the tab being dragged over keeps its label so they can tell where they are dropping.
+@mixin hide-tab-labels() {
+	.tab-container {
+		padding-inline-end: rem(14);
+
+		.tab-dragging-help {
+			display: none;
+		}
+
+		&:not([aria-selected='true']) {
+			.tab-badge {
+				display: none;
+			}
+		}
+
+		// Nothing is left but the icon, so it gets even padding on both sides and the empty label
+		// column stops holding the gap that used to separate it from the counter.
+		&:not([aria-selected='true'], .tab-drop-over) {
+			padding-inline-end: rem(16);
+
+			.tab-label {
+				display: none;
+			}
+
+			.tab-text,
+			.tab-label-ghost {
+				margin-inline-start: 0;
+			}
+
+			// Stays laid out at zero width so its `scrollWidth` keeps reporting the width the
+			// label would need, see `useCategoriesTabsDensity`.
+			.tab-label-ghost {
+				inline-size: 0;
+			}
+		}
+	}
+}
+
+.categories-tabs {
+	background-color: var(--toolbar-background-color);
+	border-block-start: 1px solid var(--border-weak);
+
+	// Hug the content but stay squeezable: never grow, shrink before the bar overflows.
+	.tab-wrapper {
+		flex: 0 1 auto;
+		min-inline-size: 0;
+	}
+
+	// The error fallbacks borrow the bar's height and inset, not the tab layout: they are not
+	// tabs, so they must not pick up the grid or the icon-only rules.
+	.tab-error {
+		block-size: rem(44);
+		padding-inline: rem(16);
+	}
+
+	.tab-container {
+		position: relative;
+
+		// Three tracks: icon | label + drop helper | counter. A grid (rather than a flex row)
+		// lets the label span into the counter track while dragging, see `.tab-drop-target`.
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		align-items: center;
+		block-size: rem(44);
+
+		// Only the block borders are drawn, they reserve the space the active tab needs.
+		// States that need a border on the whole tab use an overlay, see `.tab-drop-target`.
+		border-width: rem(3) 0;
+		padding-block: 0;
+		padding-inline: rem(16) 0;
+		transition: color 0.2s ease;
+
+		&:focus-visible {
+			outline: $focus-ring-size solid var(--cat-border);
+			outline-offset: -$focus-ring-size;
+			color: var(--cat-foreground);
+
+			[data-theme-mode='dark'] & {
+				outline-color: var(--cat-border-dark);
+				color: var(--cat-foreground-dark);
+			}
+		}
+
+		// Border drawn while the user drags an element: dashed on the tabs that can receive
+		// the drop, solid and colored on the tab currently dragged over.
+		&.tab-drop-target::after,
+		&.tab-drop-over::after {
+			content: '';
+			position: absolute;
+			inset-block: 0 rem(-3);
+			inset-inline: 0 rem(-1);
+			border: 1px dashed var(--border-weak);
+			border-radius: inherit;
+			pointer-events: none;
+		}
+
+		&.tab-drop-over::after {
+			border: rem(2) solid var(--cat-border);
+
+			[data-theme-mode='dark'] & {
+				border-color: var(--cat-border-dark);
+			}
+		}
+
+		// The top border reserves space but should be transparent on the active tab, which is
+		// the one drawing the colored bottom border. `!important` beats `.border-top`.
+		&[aria-selected='true'] {
+			border-block-start: rem(3) solid transparent !important;
+		}
+
+		// While dragging, the counter gives its room to the label and the drop helper. It keeps
+		// its grid track (`visibility` rather than `display`) so the tab does not resize, and
+		// the text spans both tracks to claim the freed space.
+		&.tab-drop-target,
+		&.tab-drop-over {
+			.tab-badge {
+				visibility: hidden;
+			}
+
+			.tab-text {
+				grid-column: 2 / span 2;
+			}
+		}
+
+		// Pin to the parent width so text-ellipsis clips the text instead of letting its
+		// min-content width overflow into the counter badge and past the tab
+		.tab-label {
+			inline-size: 100%;
+			transition: color 0.2s ease;
+		}
+
+		// Sized by the label column but contributing nothing to it, so the drop helper can be
+		// wider than the label without stretching the tab. It ellipsis instead.
+		.tab-dragging-help {
+			inline-size: 0;
+			min-inline-size: 100%;
+		}
+
+		// The ghost is the only thing measuring the label column, see the markup. `nowrap` matters
+		// twice over: it keeps the reserved width honest, and it keeps `scrollWidth` reporting the
+		// full label rather than the longest word.
+		.tab-label-ghost {
+			grid-area: 1 / 2;
+			block-size: 0;
+			overflow: hidden;
+			white-space: nowrap;
+			visibility: hidden;
+			pointer-events: none;
+		}
+
+		// Placement is explicit: auto-placement pushes the counter onto a second row as soon as
+		// the text is told to span two tracks while dragging.
+		.tab-icon {
+			grid-area: 1 / 1;
+		}
+
+		.tab-text {
+			grid-area: 1 / 2;
+		}
+
+		.tab-badge {
+			grid-area: 1 / 3;
+			border-radius: rem(6);
+			margin-block: rem(-2);
+		}
+
+		// Spacing lives on the items rather than on a grid `column-gap` so a tab without a
+		// counter (counters disabled) does not keep a trailing gap.
+		.tab-text,
+		.tab-label-ghost,
+		.tab-badge {
+			margin-inline-start: rem(8);
+		}
+
+		.tab-new-dot {
+			position: absolute;
+			inset-block-start: rem(-2);
+			inset-inline-end: rem(-2);
+			inline-size: rem(8);
+			block-size: rem(8);
+			border-radius: 50%;
+			background-color: currentcolor;
+			box-shadow: 0 0 0 rem(1.5) var(--toolbar-background-color);
+			transform-origin: center;
+			pointer-events: none;
+			animation: tab-new-dot-appear 0.42s $tab-dot-ease;
+			transition:
+				opacity 0.28s $tab-dot-ease,
+				transform 0.32s $tab-dot-ease;
+		}
+
+		&:hover,
+		&:focus {
+			.tab-icon,
+			.tab-label {
+				color: var(--text-norm);
+			}
+		}
+	}
+
+	// No viewport fallback on purpose: a rule pinning icon-only below a fixed width would beat the
+	// measured density in the cascade and put the two back out of step.
+	&.tabs-compact {
+		@include hide-tab-labels;
+	}
+
+	// Roomier spacing, applied only once the bar measures wide enough for it. On a `>=1024px` media
+	// query this dropped every label, costing more spacing than the wider viewport gave the bar.
+	&.tabs-roomy {
+		.tab-container {
+			padding-inline-end: rem(14);
+
+			.tab-text,
+			.tab-label-ghost,
+			.tab-badge {
+				margin-inline-start: rem(18);
+			}
+
+			.tab-label,
+			.tab-label-ghost {
+				font-size: rem(13);
+			}
+		}
+	}
+}
+
+// Below 680px the category bar sits under a truncated toolbar, so it keeps a
+// separating line; at and above 680px the line is dropped.
+@include media('>=#{em(680, 16)}') {
+	.categories-tabs {
+		border-block-start: none;
+	}
+}
+
+@keyframes tab-new-dot-appear {
+	from {
+		opacity: 0;
+		transform: scale(0.4);
+	}
+
+	to {
+		opacity: 1;
+		transform: scale(1);
+	}
+}

@@ -1,0 +1,6 @@
+{
+  "name": "@tpe/loki-client",
+  "version": "0.2.1",
+  "main": "index.js",
+  "private": true
+}

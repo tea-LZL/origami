@@ -1,0 +1,25 @@
+{
+    "extends": "../../tsconfig.base.json",
+    "exclude": [
+        "lib/rust/ui/__mocks__/proxy.ts",
+        "lib/rust/worker/__mocks__/proxy.ts",
+        "**/node_modules",
+        "**/dist",
+        "**/public",
+        "**/.*/",
+        "docs/starlight"
+    ],
+    "compilerOptions": {
+        "target": "esnext",
+        "lib": ["dom", "dom.iterable", "esnext", "WebWorker", "DOM.AsyncIterable"],
+        "types": [
+            "@proton/types",
+            "global-types-monorepo",
+            "webpack-env",
+            "vitest/globals",
+            "chrome",
+            "webextension-polyfill",
+            "./globals.d.ts"
+        ]
+    }
+}

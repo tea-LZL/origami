@@ -1,0 +1,499 @@
+fail-on-severity: 'high'
+ignore:
+    # Statuses
+    - fix-state: not-fixed
+    - fix-state: unknown
+    - fix-state: wont-fix
+
+    # Vulnerabilities
+    # How to fix them:
+    #  - remove the entry you aim to fix from the following list
+    #  - check in the CI that is failing
+    #  - patch/update the target dependency accordingly
+    #  - the CI should be green and that's it
+    #
+    # Keep npm accepted-risk GHSAs in sync with .proton/reviewbot/config.yaml (ignoreRules).
+
+    ## Go
+    # Safe to ignore: Go is not used in production. The only Go code in this repo is a
+    # change set generation script and is never shipped or executed in a production environment.
+    - package:
+          type: go-module
+
+    ## Npm
+    - vulnerability: GHSA-phwq-j96m-2c2q
+      package:
+          name: ejs
+          type: npm
+          version: 2.7.4
+    - vulnerability: GHSA-593f-38f6-jp5m
+      package:
+          name: koa
+          type: npm
+          version: 2.15.3
+    - vulnerability: GHSA-76p3-8jx3-jpfq
+      package:
+          name: loader-utils
+          type: npm
+          version: 0.2.17
+
+    ## react-router@6.30.6 (via react-router-dom-v5-compat in drive/docs)
+    # Accepted risk: fix requires React Router >=7.18.0; apps remain on RR5 + v5-compat layer.
+    # Client-side SPA only — no SSR hydration path; v6 is EOL with no backported patch.
+    - vulnerability: GHSA-337j-9hxr-rhxg
+      reason: >-
+          Accepted: RR5 + v5-compat SPA only; no SSR hydration. Patched only in RR >=7.18.0; full RR7 migration tracked separately.
+      package:
+          name: react-router
+          type: npm
+          version: 6.30.6
+    - vulnerability: GHSA-wrjc-x8rr-h8h6
+      reason: >-
+          Accepted: RR5 + v5-compat SPA only; no SSR hydration. Patched only in RR >=7.18.0; full RR7 migration tracked separately.
+      package:
+          name: react-router
+          type: npm
+          version: 6.30.6
+    - vulnerability: GHSA-x8j4-g9rr-8j87
+      reason: >-
+          Accepted: RR5 + v5-compat SPA only, matching the app's own route definitions. Patched only in RR >=7.18.3; full RR7 migration tracked separately.
+      package:
+          name: react-router
+          type: npm
+          version: 6.30.6
+    - vulnerability: GHSA-7m2v-44vx-v55w
+      reason: >-
+          Accepted: RR5 + v5-compat SPA only; the v5-compat layer has no data router, so redirect() is never called. Patched only in RR >=7.18.3; full RR7 migration tracked separately.
+      package:
+          name: react-router
+          type: npm
+          version: 6.30.6
+
+    ## @protontech/fathom legacy chain (pass-extension build tooling via jsdom@11)
+    # Accepted risk: internal pinned package (0.0.38040317) with no newer registry release.
+    # jsdom@11 → request/tough-cookie are test/build-time deps, not production runtime.
+    - vulnerability: GHSA-p8p7-x288-28g6
+      reason: >-
+          Accepted: transitive via @protontech/fathom → jsdom@11; pass-extension build/test tooling only; request is deprecated and not used in production bundles.
+      package:
+          name: request
+          type: npm
+          version: 2.88.2
+    - vulnerability: GHSA-72xf-g2v4-qvf3
+      reason: >-
+          Accepted: transitive via @protontech/fathom → jsdom@11; pass-extension build/test tooling only; not used in production bundles.
+      package:
+          name: tough-cookie
+          type: npm
+          version: 2.5.0
+
+    ## braces@3.0.3 (via micromatch and chokidar in webpack-dev-server, tailwindcss, stylelint, fast-glob)
+    # Accepted risk: 3.0.3 is the latest release and no patched version is published.
+    # Build tooling only — expands glob patterns from repository config, never user input.
+    - vulnerability: GHSA-vfj7-8cjw-p6xm
+      reason: >-
+          Accepted: build/dev tooling expanding repository glob patterns only; no patched release exists (3.0.3 is latest); revisit when braces publishes a fix.
+      package:
+          name: braces
+          type: npm
+          version: 3.0.3
+
+    ## node-forge@1.4.0 (via google-p12-pem in tests and listhen via netlify-cli in storybook)
+    # Accepted risk: 1.4.0 is the latest release and no patched version is published.
+    # Test and dev tooling only; neither parent verifies RSA PKCS#1 v1.5 signatures.
+    - vulnerability: GHSA-86w9-cpqp-85rv
+      reason: >-
+          Accepted: e2e test and Netlify dev tooling only, no RSA signature verification in use; no patched release exists (1.4.0 is latest); revisit when node-forge publishes a fix.
+      package:
+          name: node-forge
+          type: npm
+          version: 1.4.0
+
+    ## sprintf-js@1.0.3 / 1.1.3 (via argparse@1 in nyc coverage, roarr via @electron/get)
+    # Accepted risk: 1.1.3 is the latest release and no patched version is published.
+    # Coverage and desktop build tooling only, formatting static strings.
+    - vulnerability: GHSA-hp3w-g68c-fv3c
+      reason: >-
+          Accepted: coverage and desktop build tooling with static format strings; no patched release exists (1.1.3 is latest); revisit when sprintf-js publishes a fix.
+      package:
+          name: sprintf-js
+          type: npm
+          version: 1.0.3
+    - vulnerability: GHSA-hp3w-g68c-fv3c
+      reason: >-
+          Accepted: coverage and desktop build tooling with static format strings; no patched release exists (1.1.3 is latest); revisit when sprintf-js publishes a fix.
+      package:
+          name: sprintf-js
+          type: npm
+          version: 1.1.3
+
+    ## postcss-selector-parser@6.1.2 (via stylelint 15, tailwindcss 3, purgecss 7, postcss-nested 6)
+    # Accepted risk: patched only in 7.1.6; every parent still requires ^6 and the 7.x API is
+    # incompatible. Reaching it needs the stylelint 16 and tailwindcss 4 migrations.
+    # Build tooling only — parses the repository's own stylesheets.
+    - vulnerability: GHSA-rj75-hqrm-r3gf
+      reason: >-
+          Accepted: build-time CSS tooling parsing repository stylesheets; patched only in 7.1.6; blocked on stylelint 16 and tailwindcss 4 migrations.
+      package:
+          name: postcss-selector-parser
+          type: npm
+          version: 6.1.2
+
+    ## uuid@3.4.0 / 8.3.2 / 9.0.1 (via request, sockjs, istanbul-lib-processinfo,
+    ## socketcluster-client, gaxios and googleapis-common)
+    # Accepted risk: patched only in >=11.1.1; parents pin ^3, ^8 and ^9 (sockjs 0.3.24, the latest
+    # release, still requires ^8.3.2). The flaw needs a caller-supplied buffer to v3/v5/v6; every
+    # parent only calls v1/v4 without one.
+    - vulnerability: GHSA-w5hq-g745-h8pq
+      reason: >-
+          Accepted: parents only call v1/v4 without a buffer argument; patched only in >=11.1.1, which no parent release accepts.
+      package:
+          name: uuid
+          type: npm
+          version: 3.4.0
+    - vulnerability: GHSA-w5hq-g745-h8pq
+      reason: >-
+          Accepted: parents only call v1/v4 without a buffer argument; patched only in >=11.1.1, which no parent release accepts.
+      package:
+          name: uuid
+          type: npm
+          version: 8.3.2
+    - vulnerability: GHSA-w5hq-g745-h8pq
+      reason: >-
+          Accepted: parents only call v1/v4 without a buffer argument; patched only in >=11.1.1, which no parent release accepts.
+      package:
+          name: uuid
+          type: npm
+          version: 9.0.1
+
+    ## glob@10.5.0 / 13.0.0 / 13.0.6 (via test-exclude, rimraf 5/6, cacache, sucrase,
+    ## ttag-cli, netlify-cli's @fastify/static and @vercel/nft)
+    # Accepted risk: patched only in 14.0.2, a major that also moves matching to minimatch 11.
+    # Every parent, at its latest release, still requires ^10 or ^13 (ttag-cli 1.12.0 pins 13.0.0),
+    # so the fix is only reachable through an incompatible override. The workspace's own glob
+    # dependencies are on 14. The flaw is an aborted async walk that keeps reading directories;
+    # build, test and dev tooling only, walking repository paths with repository-defined patterns.
+    - vulnerability: GHSA-3g3m-2fjr-6pw4
+      reason: >-
+          Accepted: build, test and dev tooling walking repository paths; patched only in 14.0.2, which no parent release accepts yet.
+      package:
+          name: glob
+          type: npm
+          version: 10.5.0
+    - vulnerability: GHSA-3g3m-2fjr-6pw4
+      reason: >-
+          Accepted: build, test and dev tooling walking repository paths; patched only in 14.0.2, which no parent release accepts yet.
+      package:
+          name: glob
+          type: npm
+          version: 13.0.0
+    - vulnerability: GHSA-3g3m-2fjr-6pw4
+      reason: >-
+          Accepted: build, test and dev tooling walking repository paths; patched only in 14.0.2, which no parent release accepts yet.
+      package:
+          name: glob
+          type: npm
+          version: 13.0.6
+    # GHSA-qxr8-q827-836c (ignore patterns skip the braceExpandMax limit) is patched only in 14.0.6.
+    # 13.0.6 comes from @fastify/static and @vercel/nft, which netlify-cli 27.22.0 (latest) still pins
+    # to ^10 and 1.3.1, with ^13 glob ranges. Storybook's Netlify dev tooling only.
+    - vulnerability: GHSA-qxr8-q827-836c
+      reason: >-
+          Accepted: storybook Netlify dev tooling with repository-defined ignore patterns; patched only in 14.0.6, which no netlify-cli release accepts yet.
+      package:
+          name: glob
+          type: npm
+          version: 13.0.6
+
+    # GHSA-c6wh-w8c3-cv3g (absolute ignore pattern bypassed when root/cwd contains braces) is patched
+    # only in 14.0.6. 10.5.0 comes from cacache, test-exclude, rimraf and sucrase, which still require
+    # ^10. Build and test tooling walking repository paths, never a path containing braces.
+    - vulnerability: GHSA-c6wh-w8c3-cv3g
+      reason: >-
+          Accepted: build and test tooling walking repository paths; patched only in 14.0.6, which no parent release accepts yet.
+      package:
+          name: glob
+          type: npm
+          version: 10.5.0
+
+    ## minimatch@3.1.5 / 5.1.9 / 9.0.9 / 10.2.6 (via eslint 9/10 and its plugins, typescript-eslint,
+    ## glob, test-exclude, electron-builder and @electron/asar, netlify-cli, ts-morph, serve)
+    # Accepted risk: patched only in 11.0.1, a major that removes makeRe(), Minimatch#regexp and the
+    # callable CommonJS export that 3.x callers use. Every parent, at its latest release, still
+    # requires ^3, ^5, ^9 or ^10. The amplification is in the optimizationLevel >= 2 preprocessing,
+    # which 3.1.5 and 5.1.9 do not have; for 9.0.9 and 10.2.6 it needs an attacker-supplied pattern.
+    # Lint, test, build and dev tooling only, with patterns from repository configuration.
+    - vulnerability: GHSA-g3hv-75wg-m249
+      reason: >-
+          Accepted: lint, test and build tooling with repository-defined patterns; patched only in 11.0.1, which no parent release accepts yet.
+      package:
+          name: minimatch
+          type: npm
+          version: 3.1.5
+    - vulnerability: GHSA-g3hv-75wg-m249
+      reason: >-
+          Accepted: lint, test and build tooling with repository-defined patterns; patched only in 11.0.1, which no parent release accepts yet.
+      package:
+          name: minimatch
+          type: npm
+          version: 5.1.9
+    - vulnerability: GHSA-g3hv-75wg-m249
+      reason: >-
+          Accepted: lint, test and build tooling with repository-defined patterns; patched only in 11.0.1, which no parent release accepts yet.
+      package:
+          name: minimatch
+          type: npm
+          version: 9.0.9
+    - vulnerability: GHSA-g3hv-75wg-m249
+      reason: >-
+          Accepted: lint, test and build tooling with repository-defined patterns; patched only in 11.0.1, which no parent release accepts yet.
+      package:
+          name: minimatch
+          type: npm
+          version: 10.2.6
+    # GHSA-c859-jr93-m5j4 (minimatch.escape() output does not match the literal input) is patched
+    # only in 11.0.8, the same major as above, and only matters to callers of escape().
+    - vulnerability: GHSA-c859-jr93-m5j4
+      reason: >-
+          Accepted: lint, test and build tooling with repository-defined patterns; patched only in 11.0.8, which no parent release accepts yet.
+      package:
+          name: minimatch
+          type: npm
+          version: 9.0.9
+    - vulnerability: GHSA-c859-jr93-m5j4
+      reason: >-
+          Accepted: lint, test and build tooling with repository-defined patterns; patched only in 11.0.8, which no parent release accepts yet.
+      package:
+          name: minimatch
+          type: npm
+          version: 10.2.6
+
+    ## tar@7.5.24 (via node-gyp, cacache, @mapbox/node-pre-gyp, @netlify/edge-bundler)
+    # Accepted risk: patched only in 8.0.0 (8.0.2 for GHSA-7c32-79xj-j3jp), an ESM-only rewrite on web
+    # streams that needs Node.js 22 and drops the v7 callbacks, Node.js streams and sync option.
+    # @mapbox/node-pre-gyp 2.0.3 and @netlify/edge-bundler 16.2.0, both latest, still require ^7, so
+    # an override would break them. node-gyp moved to tar 8 only in 13.2.0, which needs Node.js
+    # ^22.22.2, while @electron/rebuild 4.2.1 (latest) still asks for node-gyp ^12.
+    # Every advisory needs a crafted archive. Build and dev tooling only (native module builds for
+    # Electron Forge, Netlify dev), extracting release archives downloaded from upstream; tar is
+    # never in a production bundle.
+    - vulnerability: GHSA-25mm-r35j-6hgm
+      reason: >-
+          Accepted: sync stream extraction hang; every parent extracts asynchronously, never through UnpackSync; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-mpg7-vg3p-wc3m
+      reason: >-
+          Accepted: PAX newline injection; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-jmj2-9c5q-vw73
+      reason: >-
+          Accepted: symlink linkpath ending in /.; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-4pf9-5fpx-xmr6
+      reason: >-
+          Accepted: in-archive symlink chain escape; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-gvrf-jx37-rjv5
+      reason: >-
+          Accepted: lexical .. after a symlink; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-hqgx-p3r3-2cfg
+      reason: >-
+          Accepted: backslash symlink separator differential; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-3wwj-8j6r-q339
+      reason: >-
+          Accepted: chained symlink containment bypass; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-6wwr-g865-f46r
+      reason: >-
+          Accepted: nested symlink target escape; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-mhqm-9wj8-w7r4
+      reason: >-
+          Accepted: nested symlink plus .. bypass; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-rgjp-p5j7-w36x
+      reason: >-
+          Accepted: PAX newline splitting and forged fields; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-72fp-85cc-g945
+      reason: >-
+          Accepted: zstd magic header crash without native zstd; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-9239-v992-p74f
+      reason: >-
+          Accepted: decompression ratio limit bypass leading to unbounded memory use; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-7c32-79xj-j3jp
+      reason: >-
+          Accepted: path-reservation memory or CPU exhaustion; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.2, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-wpwg-r92p-fjjh
+      reason: >-
+          Accepted: NUL-byte name truncation differential; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-qv2w-fc3h-pm27
+      reason: >-
+          Accepted: PAX size framing differential on meta entries; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-9hmx-4f52-v64x
+      reason: >-
+          Accepted: unbounded decompression buffering; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-98v3-7xjr-fg83
+      reason: >-
+          Accepted: async extraction deadlock on self-relative linkpath; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-xm6h-2993-3ch9
+      reason: >-
+          Accepted: quadratic memory in PathReservations.getDirs(); needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-ffhw-4r4q-5cwv
+      reason: >-
+          Accepted: global PAX header linkpath injection; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-p96f-8xj2-g85p
+      reason: >-
+          Accepted: PAX size reapplication file smuggling; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-5qxq-cgm8-6j7r
+      reason: >-
+          Accepted: heap exhaustion from a deep symlink linkpath in async extraction; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+    - vulnerability: GHSA-343g-5v7x-x325
+      reason: >-
+          Accepted: out-of-memory from an uncapped linkpath in async path reservation; needs a crafted archive, and build and dev tooling only extracts upstream release archives; patched only in 8.0.0, which no parent release accepts yet.
+      package:
+          name: tar
+          type: npm
+          version: 7.5.24
+
+    ## css-what@6.1.0 / 7.0.0 (via css-select 4 in renderkid → pretty-error → html-webpack-plugin,
+    ## and css-select 6 and svgo 4 in minimizer-webpack-plugin and astro)
+    # Accepted risk: patched only in 8.1.0, after 8.0.0 made css-what ESM-only. renderkid 3.0.0 and
+    # svgo 4.1.0, both latest, still require css-select ^4 / ^6 and css-what ^6 / ^7, and css-select 7
+    # (the first on css-what ^8) has no consumer release yet, so the fix is only reachable through an
+    # incompatible override. Build tooling only: svgo optimises the repository's own SVGs and
+    # renderkid formats webpack error output; neither parses selectors from user input.
+    - vulnerability: GHSA-2xp8-p559-r942
+      reason: >-
+          Accepted: parse() stack overflow on deeply nested selectors; build tooling parsing repository SVG and error-output selectors only; patched only in 8.1.0, which no svgo or renderkid release accepts yet.
+      package:
+          name: css-what
+          type: npm
+          version: 6.1.0
+    - vulnerability: GHSA-2xp8-p559-r942
+      reason: >-
+          Accepted: parse() stack overflow on deeply nested selectors; build tooling parsing repository SVG and error-output selectors only; patched only in 8.1.0, which no svgo or renderkid release accepts yet.
+      package:
+          name: css-what
+          type: npm
+          version: 7.0.0
+    - vulnerability: GHSA-4x64-245j-54h4
+      reason: >-
+          Accepted: raw CSS delimiters re-emitted by stringify(); build tooling with repository-defined selectors only, never re-emitted into a page; patched only in 8.1.0, which no svgo or renderkid release accepts yet.
+      package:
+          name: css-what
+          type: npm
+          version: 6.1.0
+    - vulnerability: GHSA-4x64-245j-54h4
+      reason: >-
+          Accepted: raw CSS delimiters re-emitted by stringify(); build tooling with repository-defined selectors only, never re-emitted into a page; patched only in 8.1.0, which no svgo or renderkid release accepts yet.
+      package:
+          name: css-what
+          type: npm
+          version: 7.0.0
+    - vulnerability: GHSA-9j36-46c5-8qff
+      reason: >-
+          Accepted: stringify() stack overflow on deeply nested ASTs; build tooling with repository-defined selectors only; patched only in 8.1.0, which no svgo or renderkid release accepts yet.
+      package:
+          name: css-what
+          type: npm
+          version: 6.1.0
+    - vulnerability: GHSA-9j36-46c5-8qff
+      reason: >-
+          Accepted: stringify() stack overflow on deeply nested ASTs; build tooling with repository-defined selectors only; patched only in 8.1.0, which no svgo or renderkid release accepts yet.
+      package:
+          name: css-what
+          type: npm
+          version: 7.0.0
+
+    ## Rust
+
+    ## glib@0.18.5 (via tauri 2.11 -> gtk-rs 0.18 stack in applications/authenticator)
+    # Accepted risk: patched only in glib >=0.20.0. glib reaches the lockfile through the GTK3
+    # bindings that Tauri needs on Linux (gtk, gdk, gio, pango, cairo-rs, webkit2gtk, soup3),
+    # pulled by tauri-runtime-wry, muda and libappindicator. The gtk crate's latest release is
+    # 0.19.0, which still builds on glib 0.19, so no GTK3 binding exists on a patched glib and
+    # `cargo update -p glib` resolves no newer version.
+    - vulnerability: GHSA-wrw7-89jp-8q8g
+      reason: >-
+          Accepted: Linux GTK3 dependency chain pulled in by Tauri; the flaw is unsoundness in the glib::VariantStrIter iterator impls, which the app never constructs. Patched only in glib >=0.20.0, for which no GTK3 binding crate exists; tracked against a future Tauri/GTK4 move.
+      package:
+          name: glib
+          type: rust-crate
+          version: 0.18.5

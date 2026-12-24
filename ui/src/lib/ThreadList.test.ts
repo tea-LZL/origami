@@ -1,8 +1,8 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  app: {
+const mocks = vi.hoisted(() => {
+  const app = {
     value: {
       density: "comfortable",
       fontScale: 100,
@@ -34,8 +34,29 @@ const mocks = vi.hoisted(() => ({
       selectingAll: false,
       activeComposerId: null,
     },
-  },
-  clearMessageSelection: vi.fn(),
+  };
+  return {
+    app,
+    getThreadCounts: () => {
+      const counts = new Map<string, number>();
+      for (
+        const item of app.value.envelopes as Array<{
+          id?: string;
+          threadId?: string;
+          subject?: string;
+          messageId?: string;
+        }>
+      ) {
+        const key = item.threadId
+          || (item.subject ?? "").trim().toLowerCase()
+          || item.messageId
+          || item.id
+          || "";
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      return counts;
+    },
+    clearMessageSelection: vi.fn(),
   clearIncomingPulse: vi.fn(),
   deleteSelectedPermanently: vi.fn(),
   emptyTrash: vi.fn(),
@@ -65,7 +86,8 @@ const mocks = vi.hoisted(() => ({
     viewport: vi.fn(),
     cancel: vi.fn(),
   },
-}));
+  };
+});
 
 vi.mock("./stores.svelte", () => mocks);
 vi.mock("./commands", () => ({
@@ -403,8 +425,10 @@ describe("ThreadList", () => {
     render(ThreadList);
 
     expect(document.querySelectorAll(".row")).toHaveLength(1);
+    expect(document.querySelector(".thread-count")).toHaveTextContent("+2");
     await fireEvent.click(document.querySelector(".thread-count")!);
     expect(document.querySelectorAll(".row")).toHaveLength(2);
+    expect(document.querySelector(".thread-count")).toHaveTextContent("−2");
     expect(mocks.selectEnvelopeExclusive).not.toHaveBeenCalled();
 
     await fireEvent.click(document.querySelector(".select-control")!);

@@ -1,0 +1,26 @@
+@use '~@proton/styles/scss/lib/config' as *;
+@use '~@proton/styles/scss/lib/rem' as *;
+
+.drawerAppSection {
+	&,
+	&:hover,
+	&:focus,
+	&:focus-within {
+		background-color: var(--background-elevated, var(--bg-norm));
+		min-block-size: rem(40);
+	}
+
+	:where(:root[data-ngc]) & {
+		&,
+		&:hover,
+		&:focus,
+		&:focus-within {
+			background-color: var(--drawerappsection-background-color);
+			border: 1px solid transparent;
+		}
+
+		& > :last-child {
+			border-block-end: 0;
+		}
+	}
+}

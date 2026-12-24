@@ -1,0 +1,64 @@
+import { expect, test } from "@playwright/test";
+import { installTauri } from "./tauri";
+import fs from "node:fs";
+
+const draft = (id: string, subject: string): StoredComposerDraft => ({
+  id,
+  draft: {
+    accountId: null,
+    draft: { to: "", cc: "", bcc: "", subject, html: "<p></p>" },
+    attachments: [],
+  },
+});
+
+test("compose geometry screenshots", async ({ page }) => {
+  fs.mkdirSync("/tmp/opencode/compose-fix", { recursive: true });
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await installTauri(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+  const pane = page.getByRole("region", { name: "Compose message" });
+  await expect(pane).toBeVisible();
+  await page.waitForTimeout(300);
+  console.log("default boxes", await page.evaluate(() => {
+    const q = (s: string) => { const e = document.querySelector(s); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
+    const btn = document.querySelector(".tab-button") as HTMLElement | null;
+    return { layer: q(".compose-layer"), pane: q(".compose-pane"), sheet: q(".compose-sheet"), toolbar: q(".toolbar"), footer: q(".compose-pane footer"), tabs: q(".compose-tabs"), tab: q(".tab"), btn: btn ? { sw: btn.scrollWidth, cw: btn.clientWidth, text: btn.textContent } : null };
+  }));
+  await page.screenshot({ path: "/tmp/opencode/compose-fix/01-default-open.png" });
+
+  await pane.getByRole("button", { name: "Maximize composer" }).click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: "/tmp/opencode/compose-fix/02-maximized.png" });
+  console.log("max boxes", await page.evaluate(() => {
+    const q = (s: string) => { const e = document.querySelector(s); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
+    return { layer: q(".compose-layer"), pane: q(".compose-pane"), sheet: q(".compose-sheet"), footer: q(".compose-pane footer"), tabs: q(".compose-tabs") };
+  }));
+
+  await pane.getByRole("button", { name: "Restore composer" }).click();
+  await page.waitForTimeout(200);
+  await pane.getByRole("button", { name: "Minimize composer" }).click();
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: "/tmp/opencode/compose-fix/03-minimized-single.png" });
+  console.log("min1 boxes", await page.evaluate(() => {
+    const q = (s: string) => { const e = document.querySelector(s); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
+    const btn = document.querySelector(".tab-button") as HTMLElement | null;
+    return { layer: q(".compose-layer"), tabs: q(".compose-tabs"), tab: q(".tab"), btn: btn ? { sw: btn.scrollWidth, cw: btn.clientWidth, text: btn.textContent } : null };
+  }));
+});
+
+test("minimized three tabs screenshot", async ({ page }) => {
+  fs.mkdirSync("/tmp/opencode/compose-fix", { recursive: true });
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await installTauri(page, {
+    composerDrafts: [draft("draft-1", "First draft"), draft("draft-2", "Second draft"), draft("draft-3", "Third draft")],
+  });
+  await page.goto("/");
+  await expect(page.locator(".compose-tabs")).toBeVisible();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: "/tmp/opencode/compose-fix/04-minimized-three.png" });
+  console.log("min3 boxes", await page.evaluate(() => {
+    const q = (s: string) => { const e = document.querySelector(s); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
+    return { layer: q(".compose-layer"), tabs: q(".compose-tabs") };
+  }));
+});

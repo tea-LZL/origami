@@ -1,0 +1,164 @@
+import { vi } from 'vitest';
+
+import { invokeInboxDesktopIPC } from '@proton/desktop/ipcHelpers';
+import { GOOGLE_OAUTH_PATH } from '@proton/shared/lib/api/activation';
+
+import { OAUTH_PROVIDER } from '../interface';
+import { openOAuthPopup } from './oAuthPopup';
+
+vi.mock('@proton/desktop/ipcHelpers', () => ({
+    invokeInboxDesktopIPC: vi.fn(),
+    hasInboxDesktopFeature: vi.fn(),
+}));
+vi.mock('@proton/shared/lib/helpers/uid', () => ({
+    generateProtonWebUID: vi.fn(() => 'mock-uid'),
+}));
+vi.mock('../hooks/useOAuthPopup.helpers', () => ({
+    getProviderNumber: vi.fn(() => 42),
+}));
+
+const mockOnError = vi.fn();
+
+const mockCallback = vi.fn();
+
+const setupWindowOpen = (override: Partial<Window> = {}) => {
+    const mockWindow: any = {
+        document: {
+            URL: '',
+        },
+        close: vi.fn(() => {
+            mockWindow.closed = true;
+        }),
+        focus: vi.fn(),
+        closed: false,
+        ...override,
+    };
+
+    window.open = vi.fn(() => mockWindow);
+    return mockWindow;
+};
+
+describe('openOAuthPopup', () => {
+    const redirectUri = 'https://account.proton.me/oauth/callback';
+    const authorizationUrl = `https://account.proton,me${GOOGLE_OAUTH_PATH}?proton_feature=byoe&redirect_uri=${encodeURIComponent(redirectUri)}`;
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.clearAllMocks();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('should open a popup with correct parameters', async () => {
+        const mockWindow = setupWindowOpen();
+
+        await openOAuthPopup({
+            provider: OAUTH_PROVIDER.GOOGLE,
+            authorizationUrl,
+            redirectUri,
+            onError: mockOnError,
+            callback: mockCallback,
+        });
+
+        expect(window.open).toHaveBeenCalledWith(
+            expect.stringContaining(`${authorizationUrl}&state=mock-uid`),
+            'oauthPopup',
+            expect.stringContaining('width=500')
+        );
+
+        expect(mockWindow.focus).toHaveBeenCalled();
+    });
+
+    it('it should trigger callback when oAuth flow has been completed', async () => {
+        const mockWindow = setupWindowOpen({
+            document: {
+                URL: `${redirectUri}?code=123&state=mock-uid`,
+            } as Document,
+        });
+
+        await openOAuthPopup({
+            provider: OAUTH_PROVIDER.GOOGLE,
+            authorizationUrl,
+            redirectUri,
+            onError: mockOnError,
+            callback: mockCallback,
+        });
+
+        vi.advanceTimersByTime(200);
+
+        expect(mockWindow.close).toHaveBeenCalled();
+        expect(mockCallback).toHaveBeenCalledWith({
+            Code: '123',
+            Provider: 42,
+            RedirectUri: redirectUri,
+        });
+    });
+
+    it('it should call onError when getting an error from oAuth flow', async () => {
+        setupWindowOpen({
+            document: {
+                URL: `${redirectUri}?error=access_denied&state=mock-uid`,
+            } as Document,
+        });
+
+        await openOAuthPopup({
+            provider: OAUTH_PROVIDER.GOOGLE,
+            authorizationUrl,
+            redirectUri,
+            onError: mockOnError,
+            callback: mockCallback,
+        });
+
+        vi.advanceTimersByTime(200);
+
+        expect(mockOnError).toHaveBeenCalledTimes(1);
+        expect(mockOnError).toHaveBeenCalledWith('cancelled');
+
+        expect(mockCallback).not.toHaveBeenCalled();
+    });
+
+    it('should call onError when state uid is different', async () => {
+        setupWindowOpen({
+            document: {
+                URL: `${redirectUri}?code=123&state=invalid-state`,
+            } as Document,
+        });
+
+        await openOAuthPopup({
+            provider: OAUTH_PROVIDER.GOOGLE,
+            authorizationUrl,
+            redirectUri,
+            onError: mockOnError,
+            callback: mockCallback,
+        });
+
+        vi.advanceTimersByTime(200);
+
+        expect(mockOnError).toHaveBeenCalledTimes(1);
+        expect(mockOnError).toHaveBeenCalledWith('state-mismatch');
+
+        expect(mockCallback).not.toHaveBeenCalled();
+    });
+
+    it('should clear interval when oAuth popup is closed', async () => {
+        const mockWindow = setupWindowOpen();
+
+        await openOAuthPopup({
+            provider: OAUTH_PROVIDER.GOOGLE,
+            authorizationUrl,
+            redirectUri,
+            onError: mockOnError,
+            callback: mockCallback,
+        });
+
+        mockWindow.closed = true;
+        vi.advanceTimersByTime(200);
+
+        expect(invokeInboxDesktopIPC).toHaveBeenCalledWith({
+            type: 'oauthPopupOpened',
+            payload: 'oauthPopupFinished',
+        });
+    });
+});

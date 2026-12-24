@@ -1,0 +1,51 @@
+import { expect, test } from "@playwright/test";
+import { installTauri } from "./tauri";
+
+test("reduced motion zeroes the motion tokens", async ({ page }) => {
+  await installTauri(page, {});
+  await page.addInitScript(() => localStorage.setItem("origami-preferences", JSON.stringify({ motion: "reduced" })));
+  await page.goto("/");
+  const med = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--transition-med").trim());
+  expect(med).toBe("0ms");
+});
+
+test("default surface duration is 150ms", async ({ page }) => {
+  await installTauri(page, {});
+  await page.goto("/");
+  // --transition-med is a composed duration + easing token (all its consumers
+  // use it inside `animation:` shorthands) and the built CSS minifies 150ms to
+  // .15s, so the token string itself never equals "150ms". Probe the effective
+  // duration of the surface animation instead.
+  const duration = await page.evaluate(() => {
+    const probe = document.createElement("div");
+    probe.style.animation = "surface-in var(--transition-med) both";
+    document.body.appendChild(probe);
+    const value = getComputedStyle(probe).animationDuration;
+    probe.remove();
+    return value;
+  });
+  expect(duration).toBe("0.15s");
+});
+
+test("reduced motion collapses the compose pane transition to 0 ms", async ({ page }) => {
+  await installTauri(page, {});
+  await page.addInitScript(() => localStorage.setItem("origami-preferences", JSON.stringify({ motion: "reduced" })));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+  const pane = page.getByRole("region", { name: "Compose message" });
+  await expect(pane).toBeVisible();
+  // Probe the settled open state, not the mount frame.
+  await expect(pane).toHaveClass(/\bopen\b/);
+  // app.css is the single reduced-motion switch and clamps every transition
+  // to a 0.01 ms guard rather than literally 0; the browser serializes that
+  // as "1e-05s", so compare in seconds and treat anything sub-millisecond
+  // as disabled.
+  const durations = await pane.evaluate((element) =>
+    getComputedStyle(element).transitionDuration.split(",").map((value) => {
+      const text = value.trim();
+      return text.endsWith("ms") ? parseFloat(text) / 1000 : parseFloat(text);
+    }),
+  );
+  expect(durations.length).toBeGreaterThan(0);
+  for (const duration of durations) expect(duration).toBeLessThanOrEqual(0.00001);
+});

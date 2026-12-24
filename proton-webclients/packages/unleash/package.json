@@ -1,0 +1,55 @@
+{
+    "name": "@proton/unleash",
+    "description": "Unleash feature flags",
+    "sideEffects": [
+        "**/*.css"
+    ],
+    "exports": {
+        "./useFlag": "./useFlag.ts",
+        "./useGetFlag": "./useGetFlag.ts",
+        "./useVariant": "./useVariant.ts",
+        "./UnleashClient": "./UnleashClient.ts",
+        "./getMaxContactsImportConfig": "./helpers/getMaxContactsImportConfig.ts",
+        "./getUnleashReadyPromise": "./readyPromise.ts",
+        "./standaloneClient": "./standaloneClient.ts",
+        "./UnleashFlagProvider": "./UnleashFlagProvider.tsx",
+        "./UnleashFlagProviderWithToolbar": "./UnleashFlagProviderWithToolbar.tsx",
+        "./UnleashFeatureFlagsVariants": "./UnleashFeatureFlagsVariants.ts",
+        "./Flags": "./UnleashFeatureFlags.ts",
+        "./UnleashCookiesProvider": "./storage/UnleashCookiesProvider.ts",
+        "./testing/mockUnleash": "./testing/mockUnleash.ts",
+        "./testing/mockUseFlag": "./testing/mockUseFlag.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "test": "vitest",
+        "test:ci": "pnpm run test --run"
+    },
+    "dependencies": {
+        "@proton/shared": "workspace:^",
+        "@unleash/proxy-client-react": "catalog:",
+        "@unleash/toolbar": "^1.2.2",
+        "date-fns": "catalog:",
+        "unleash-proxy-client": "catalog:"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "@proton/vitest-config": "workspace:^",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "happy-dom": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "react": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    },
+    "peerDependencies": {
+        "react": "^18.3.1 || ^19.0.0"
+    }
+}

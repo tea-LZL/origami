@@ -25,7 +25,7 @@ vi.mock("./api", () => ({
 }));
 
 import { api, onSyncEvent } from "./api";
-import { app, bootstrap, clearIncomingPulse } from "./stores.svelte";
+import { app, bootstrap, clearIncomingPulse, getThreadCounts } from "./stores.svelte";
 import type { Envelope, Mailbox } from "./types";
 
 type SyncHandler = (event: unknown) => void;
@@ -117,6 +117,31 @@ describe("incoming mail pulse", () => {
 
     clearIncomingPulse("arrived-1");
     expect(app.value.incomingPulseIds).toEqual([]);
+  });
+
+  it("updates thread counts when incoming mail flushes", () => {
+    const before = getThreadCounts();
+    expect(before.get("thread-arrived") ?? 0).toBe(0);
+    const first = {
+      ...envelope("arrived-a", 1, 300),
+      subject: "Arrived",
+      threadId: "thread-arrived",
+    };
+    const second = {
+      ...envelope("arrived-b", 2, 200),
+      subject: "Arrived",
+      threadId: "thread-arrived",
+    };
+
+    pushEnvelope(first);
+    vi.advanceTimersByTime(100);
+    const afterFirst = getThreadCounts();
+    expect(afterFirst).not.toBe(before);
+    expect(afterFirst.get("thread-arrived")).toBe(1);
+
+    pushEnvelope(second);
+    vi.advanceTimersByTime(100);
+    expect(getThreadCounts().get("thread-arrived")).toBe(2);
   });
 
   it("expires pulses the row never acknowledged", () => {

@@ -1,0 +1,13 @@
+@font-face {
+    font-family: 'Origami Display';
+    font-style: normal;
+    font-weight: 500;
+    font-display: swap;
+    src: url(~@proton/styles/assets/fonts/Syne-Medium.woff2) format('woff2');
+}
+
+.origami-logo-wordmark {
+    font-family: 'Origami Display', var(--font-family, 'Inter'), sans-serif;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+}

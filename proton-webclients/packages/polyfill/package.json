@@ -1,0 +1,20 @@
+{
+    "name": "@proton/polyfill",
+    "main": "index.js",
+    "module": "index.js",
+    "scripts": {
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet"
+    },
+    "dependencies": {
+        "core-js": "catalog:",
+        "regenerator-runtime": "^0.14.1",
+        "resize-observer": "^1.0.4"
+    },
+    "devDependencies": {
+        "@proton/oxlint-config": "workspace:^",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:"
+    }
+}

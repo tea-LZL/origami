@@ -1,0 +1,23 @@
+import { test } from "@playwright/test";
+import { installTauri } from "./tauri";
+
+test("visual probe: compose variants", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await installTauri(page, {});
+  await page.goto("/");
+  await page.getByRole("button", { name: "Compose" }).click();
+  await page.waitForTimeout(400);
+  const tabs = page.locator(".compose-tabs");
+  await tabs.evaluate((el) => {
+    (el as HTMLElement).style.justifyContent = "flex-end";
+  });
+  await page.screenshot({ path: "test-results/zz-variant-right.png" });
+  await tabs.evaluate((el) => {
+    (el as HTMLElement).style.borderRadius = "var(--radius-md) var(--radius-md) 0 0";
+  });
+  await page.screenshot({ path: "test-results/zz-variant-right-top.png" });
+  await page.locator(".compose-pane").evaluate((el) => {
+    (el as HTMLElement).style.borderBottom = "1px solid var(--border)";
+  });
+  await page.screenshot({ path: "test-results/zz-variant-right-top-pane-border.png" });
+});

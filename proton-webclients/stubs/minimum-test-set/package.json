@@ -1,0 +1,6 @@
+{
+  "name": "@tpe/minimum-test-set",
+  "version": "0.2.0",
+  "main": "index.js",
+  "private": true
+}

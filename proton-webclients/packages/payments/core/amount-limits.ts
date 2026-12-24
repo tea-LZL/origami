@@ -1,0 +1,33 @@
+import { getNaiveCurrencyRate } from './currencies';
+import type { Currency } from './interface';
+
+/** Credit counts, the same in every currency. */
+export const LUMO_CREDIT_TOP_UP = { minimum: 20, presets: [50, 100] };
+
+export function getMinCreditAmount(currency: Currency): number {
+    const minUsdAmount = 500;
+    const rate = getNaiveCurrencyRate(currency);
+    return minUsdAmount * rate;
+}
+
+export function getMaxCreditAmount(currency: Currency): number {
+    const maxUsdAmount = 4000000;
+    const rate = getNaiveCurrencyRate(currency);
+    return maxUsdAmount * rate;
+}
+
+export function getMinBitcoinAmount(currency: Currency): number {
+    const minUsdAmount = 499;
+    const rate = getNaiveCurrencyRate(currency);
+    return minUsdAmount * rate;
+}
+
+export function getMaxBitcoinAmount(currency: Currency): number {
+    return getMaxCreditAmount(currency);
+}
+
+export function getMinPaypalAmountChargebee(currency: Currency): number {
+    const minUsdAmount = 100;
+    const rate = getNaiveCurrencyRate(currency);
+    return minUsdAmount * rate;
+}

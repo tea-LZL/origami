@@ -1,0 +1,84 @@
+import { defaultESContext } from '@proton/encrypted-search/constants';
+import { getAppHref } from '@proton/shared/lib/apps/helper';
+import { APPS, DEFAULT_MAIL_PAGE_SIZE, MAILBOX_LABEL_IDS } from '@proton/shared/lib/constants';
+import { getKnowledgeBaseUrl } from '@proton/shared/lib/helpers/url';
+import { LABEL_IDS_TO_HUMAN } from '@proton/shared/lib/mail/constants';
+
+import type { ESDBStatusMail, EncryptedSearchFunctionsMail } from './models/encryptedSearch';
+
+export const ROUTE_MAIN = '/';
+export const ROUTE_LABEL = '/:labelID?';
+export const ROUTE_ELEMENT = '/:labelID?/:elementID?';
+// export const ROUTE_MESSAGE = '/:labelID?/:elementID?/:messageID?';
+
+export const MAIN_ROUTE_PATH = '/:labelID?/:elementID?/:messageID?';
+export const EXPIRATION_CHECK_FREQUENCY = 10000; // each 10 seconds
+export const DEFAULT_PLACEHOLDERS_COUNT = DEFAULT_MAIL_PAGE_SIZE;
+export const LOAD_RETRY_COUNT = 3;
+export const PREVENT_CANCEL_SEND_INTERVAL = 30000; // Prevent form cancelling a message about to be sent 30s before
+
+export const EXPIRATION_TIME_MAX_DAYS = 730; // 2 years
+
+export const MAIL_ACTION_DEFAULT_CHUNK_SIZE = 10;
+
+export const MAILTO_PROTOCOL_HANDLER_SEARCH_PARAM = `mailto`;
+// Path: /inbox/#mailto=%s
+export const MAILTO_PROTOCOL_HANDLER_PATH = `/${
+    LABEL_IDS_TO_HUMAN[MAILBOX_LABEL_IDS.INBOX]
+}/#${MAILTO_PROTOCOL_HANDLER_SEARCH_PARAM}=%s`;
+
+export const MAX_ELEMENT_LIST_LOAD_RETRIES = 3;
+
+// ES constants
+export const defaultESMailStatus: ESDBStatusMail = {
+    dropdownOpened: false,
+    temporaryToggleOff: false,
+    lastContentTime: 0,
+    isStartupSettled: false,
+};
+export const defaultESContextMail: EncryptedSearchFunctionsMail = {
+    ...defaultESContext,
+    openDropdown: () => {},
+    closeDropdown: () => {},
+    setTemporaryToggleOff: () => {},
+    esStatus: { ...defaultESContext.esStatus, ...defaultESMailStatus },
+    reportResultOpened: () => {},
+    reportResultAction: () => {},
+    startSearchSession: () => {},
+    endSearchSession: () => {},
+    providesOrderedResults: false,
+    isContentSearchV2Active: false,
+};
+export const MAIL_EVENTLOOP_NAME = 'core';
+
+export const MAIL_UPSELL_BANNERS_OPTIONS_URLS = {
+    plansSelection: '/upgrade',
+    protonBusiness: '/upgrade?business',
+    vpn: getAppHref('/vpn/vpn-apps', APPS.PROTONACCOUNT),
+    drive: getAppHref('/', APPS.PROTONDRIVE),
+    pass: getAppHref('/', APPS.PROTONPASS),
+    sentinel: '/security/sentinel',
+};
+
+export const restoringEncryptedMessagesURL = getKnowledgeBaseUrl('/recover-encrypted-messages-files');
+export const reActivateKeySettingsURL = '/encryption-keys';
+export const manageAddressKeysSettingsURL = '/encryption-keys#addresses';
+
+export const emailTrackerProtectionURL = getKnowledgeBaseUrl('/email-tracker-protection');
+
+// Used for main action such as "label as", "move to" and "mark as read/unread"
+export const SUCCESS_NOTIFICATION_EXPIRATION = 7500;
+
+export const EO_REDIRECT_PATH = '/eo';
+export const EO_MESSAGE_REDIRECT_PATH = `${EO_REDIRECT_PATH}/message`;
+export const EO_REPLY_REDIRECT_PATH = `${EO_REDIRECT_PATH}/reply`;
+
+export const EO_MAX_REPLIES_NUMBER = 5;
+
+// Keys used for secure session storage
+export const EO_TOKEN_KEY = 'proton:eo_token';
+export const EO_DECRYPTED_TOKEN_KEY = 'proton:eo_decrypted_token';
+export const EO_PASSWORD_KEY = 'proton:eo_password';
+
+export const MAX_ROW_ATTACHMENT_THUMBNAILS = 3;
+export const MAX_COLUMN_ATTACHMENT_THUMBNAILS = 2;

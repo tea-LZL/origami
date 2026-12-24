@@ -1,0 +1,17 @@
+import type { HTMLAttributes } from 'react';
+
+import { c } from 'ttag';
+
+import clsx from '@proton/utils/clsx';
+
+interface Props extends HTMLAttributes<HTMLSpanElement> {
+    className?: string;
+}
+
+export const EllipsisLoader = ({ className, ...rest }: Props) => {
+    return (
+        <span className={clsx(['ellipsis-loader', className])} {...rest}>
+            <span className="sr-only">{c('Info').t`Loading`}</span>
+        </span>
+    );
+};

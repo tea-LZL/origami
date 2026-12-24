@@ -1,0 +1,29 @@
+import { expect, test } from "@playwright/test";
+import { installTauri } from "./tauri";
+
+test("measure compose open timings", async ({ page }) => {
+  await installTauri(page, {});
+  await page.goto("/?perf");
+  await page.waitForTimeout(2500); // let idle preload fire
+  const result = await page.evaluate(async () => {
+    const t0 = performance.now();
+    const btn = document.querySelector<HTMLButtonElement>('.fab');
+    btn?.click();
+    const marks: Record<string, number> = {};
+    const pane = () => document.querySelector('[role="region"][aria-label="Compose message"]');
+    const editor = () => document.querySelector('.ProseMirror');
+    while (!pane() && performance.now() - t0 < 5000) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    marks.pane = performance.now() - t0;
+    while (!editor() && performance.now() - t0 < 5000) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    marks.editor = performance.now() - t0;
+    const measures = performance.getEntriesByType("measure").map((m) => `${m.name}=${Math.round(m.duration)}ms`);
+    const resources = performance.getEntriesByType("resource").filter((r) => r.name.includes("ComposePane")).map((r) => `${r.name.split("/").pop()}=${Math.round(r.duration)}ms`);
+    return { marks, measures, resources };
+  });
+  console.log("PERFOPEN", JSON.stringify(result));
+  expect(result.marks.pane).toBeLessThan(5000);
+});

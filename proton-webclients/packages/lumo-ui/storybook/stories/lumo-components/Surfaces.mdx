@@ -1,0 +1,18 @@
+import { Meta } from '@storybook/addon-docs/blocks';
+
+import { ComponentGallery } from '../ComponentGallery';
+import { Page } from '../Page';
+
+<Meta title="Components/Lumo components/Surfaces" />
+
+<Page
+    eyebrow="Lumo components"
+    title="Surfaces"
+    description="Small and large cards and inline notices in light and dark themes."
+>
+    <p className="mt-4">
+        Ordinary cards use <code>lumo-bg-panel</code> over the <code>lumo-bg-page</code> canvas. Informational banners
+        use <code>--lumo-notice</code>. Warning and danger banners use their signal colors.
+    </p>
+    <ComponentGallery group="Surfaces" />
+</Page>

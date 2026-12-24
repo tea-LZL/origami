@@ -1,0 +1,6 @@
+{
+  "name": "@tpe/measurement-sdk",
+  "version": "0.2.2",
+  "main": "index.js",
+  "private": true
+}

@@ -1,0 +1,86 @@
+import { type ReactNode, useMemo } from 'react';
+
+import { ButtonLike } from '@proton/atoms/Button/ButtonLike';
+import googlePayGreySvg from '@proton/styles/assets/img/bank-icons/dark-gpay.svg';
+import clsx from '@proton/utils/clsx';
+
+import { ChargebeeIframe } from './ChargebeeIframe';
+import type { PaymentMethodButtonProps } from './PayButton';
+
+import './GooglePayButton.scss';
+
+const FakeGooglePayButton = ({
+    className,
+    loading,
+    disabled,
+}: {
+    className?: string;
+    loading?: boolean;
+    disabled?: boolean;
+}) => {
+    const googlePayButtonClassName = clsx([
+        'google-pay-button google-pay-button-black',
+        disabled && 'google-pay-button--disabled',
+        className,
+    ]);
+
+    return (
+        <ButtonLike
+            className={googlePayButtonClassName}
+            color="norm"
+            loading={loading}
+            disabled={disabled}
+            data-testid="fake-google-pay-button"
+        >
+            <img src={googlePayGreySvg} alt="Google Pay" style={{ marginTop: '-6px' }} width="43" />
+        </ButtonLike>
+    );
+};
+
+export const GooglePayButton = ({
+    paymentFacade,
+    formInvalid,
+    loading,
+    onClick,
+    width,
+    ...props
+}: PaymentMethodButtonProps) => {
+    const initializing = paymentFacade.googlePay.initializing;
+    const disabled = props.disabled;
+
+    const renderFakeButton = initializing || disabled || formInvalid || loading;
+    const fakeGooglePayButton = useMemo(() => {
+        const sharedProps = {
+            className: clsx('w-full', props.className),
+            onClick: () => onClick?.({ source: 'fake-button', type: 'google-pay' }),
+        };
+
+        let button: ReactNode;
+        if (disabled) {
+            button = <FakeGooglePayButton {...sharedProps} disabled={true} />;
+        } else if (initializing || loading) {
+            button = <FakeGooglePayButton {...sharedProps} loading={true} />;
+        } else {
+            button = <FakeGooglePayButton {...sharedProps} />;
+        }
+
+        if (renderFakeButton) {
+            return <div className="w-full">{button}</div>;
+        }
+    }, [initializing, disabled, renderFakeButton]);
+
+    return (
+        <div className="relative" style={{ width }}>
+            {fakeGooglePayButton}
+            <div className={clsx('flex flex-column', renderFakeButton && 'visibility-hidden absolute')}>
+                <ChargebeeIframe
+                    type="google-pay"
+                    processor={paymentFacade.googlePay}
+                    iframeHandles={paymentFacade.iframeHandles}
+                    {...props}
+                    onClick={() => onClick?.({ source: 'real-button', type: 'google-pay' })}
+                />
+            </div>
+        </div>
+    );
+};

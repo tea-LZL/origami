@@ -1,0 +1,212 @@
+@use '~@proton/styles/scss/lib/config' as *;
+@use '~@proton/styles/scss/lib/rem' as *;
+@use '~@proton/styles/scss/lib/easing' as *;
+
+.message-attachments {
+	font-size: rem(14);
+}
+
+.message-attachmentList {
+	display: grid;
+	gap: var(--space-2);
+	grid-template-columns: repeat(auto-fill, minmax(max(#{rem(190)}, 20%), 1fr));
+}
+
+.message-attachmentPrimaryAction {
+	border-start-end-radius: 0;
+	border-end-end-radius: 0;
+
+	&::after {
+		border-start-end-radius: var(--border-radius-md) !important;
+		border-end-end-radius: var(--border-radius-md) !important;
+	}
+}
+
+.message-attachmentSecondaryAction {
+	transition:
+		0.15s easing(ease-out-quint),
+		background-position 0s;
+	background-color: transparent;
+	min-inline-size: rem(36);
+	align-content: flex-end;
+
+	svg[aria-busy='true'] {
+		background-size: 16px;
+	}
+
+	&::after {
+		background-color: transparent !important;
+	}
+
+	&-download {
+		position: absolute;
+		inset-block: 0;
+		inset-inline-end: 0;
+		inline-size: rem(36);
+		visibility: hidden; // transition to work
+		border-start-end-radius: var(--border-radius-md);
+		border-end-end-radius: var(--border-radius-md);
+	}
+
+	&-size {
+		padding-block-end: rem(0.6);
+	}
+
+	&:hover,
+	&:focus,
+	&:focus-within,
+	&[aria-busy='true'],
+	&--spotlight,
+	&--saved {
+		background-color: transparent;
+
+		.message-attachmentSecondaryAction-size {
+			visibility: hidden;
+		}
+
+		.message-attachmentSecondaryAction-download {
+			visibility: visible;
+			background-color: var(--interaction-default-hover);
+		}
+	}
+}
+
+// Save to Drive and the secondary action as two buttons in the same right-hand zone
+.message-attachmentSecondaryAction--with-save {
+	min-inline-size: rem(72);
+
+	.message-attachmentSecondaryAction-buttons {
+		position: absolute;
+		inset-block: 0;
+		inset-inline-end: 0;
+	}
+
+	.message-attachmentSecondaryAction-button {
+		inline-size: rem(36);
+		background-color: transparent;
+
+		&::after {
+			background-color: transparent !important;
+		}
+
+		&:not(:last-child) .message-attachmentSecondaryAction-download {
+			border-radius: 0;
+		}
+	}
+
+	// The zone reveals both icons, but only the hovered, focused or busy button gets the grey square
+	&:hover,
+	&:focus-within,
+	&[aria-busy='true'],
+	&.message-attachmentSecondaryAction--spotlight,
+	&.message-attachmentSecondaryAction--saved {
+		.message-attachmentSecondaryAction-download {
+			background-color: transparent;
+		}
+	}
+
+	.message-attachmentSecondaryAction-button:hover,
+	.message-attachmentSecondaryAction-button:focus-visible,
+	.message-attachmentSecondaryAction-button[aria-busy='true'] {
+		.message-attachmentSecondaryAction-download {
+			background-color: var(--interaction-default-hover);
+		}
+	}
+}
+
+.save-to-drive-ring .progress-ring-arc {
+	animation: none;
+}
+
+.save-all-to-drive-logo--saving {
+	animation: anime-save-all-to-drive-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes anime-save-all-to-drive-pulse {
+	0%,
+	100% {
+		opacity: 0.45;
+	}
+
+	50% {
+		opacity: 1;
+	}
+}
+
+.save-all-to-drive-tick {
+	position: absolute;
+	inset-block-end: rem(-4);
+	inset-inline-end: rem(-5);
+	border-radius: 50%;
+	background-color: var(--background-norm);
+	box-shadow: 0 0 0 1px var(--background-norm);
+}
+
+.message-attachment {
+	line-height: 1.3;
+	padding: 0;
+}
+
+.message-attachmentList-item-container {
+	inline-size: 100%;
+
+	&:only-child {
+		grid-column-end: 2 span;
+		inline-size: fit-content;
+		max-inline-size: 100%;
+
+		&:has(> .message-attachmentDriveSaveRow) {
+			min-inline-size: min(#{rem(260)}, 100%);
+		}
+	}
+}
+
+.message-attachmentDriveSaveRow {
+	padding-inline: calc(1px + var(--space-2));
+	min-block-size: rem(24);
+	inline-size: 0;
+	min-inline-size: 100%;
+
+	&-icon {
+		inline-size: rem(20);
+	}
+}
+
+.message-attachmentList-item {
+	background-color: var(--background-norm);
+
+	&--uploadInProgress {
+		background-color: var(--background-weak);
+
+		.message-attachmentSecondaryAction {
+			border: 0;
+		}
+	}
+
+	&--loading {
+		background-color: var(--background-weak);
+	}
+
+	&--uploading {
+		.message-attachmentSecondaryAction-size {
+			visibility: hidden;
+		}
+
+		.message-attachmentSecondaryAction-download {
+			visibility: visible;
+		}
+	}
+}
+
+$message-attachment-icon-width: 2.6em !default;
+
+.message-attachmentIcon {
+	inline-size: $message-attachment-icon-width;
+}
+
+.message-attachmentInfo {
+	border-inline-start: 1px solid var(--border-norm);
+	padding-block: 0.3em;
+	padding-inline: 0.7em;
+	max-inline-size: calc(100% - #{$message-attachment-icon-width});
+}

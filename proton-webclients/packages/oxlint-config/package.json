@@ -1,0 +1,41 @@
+{
+    "name": "@proton/oxlint-config",
+    "version": "0.1.0",
+    "description": "Shared oxlint config, Proton's oxlint rules, and the restriction lists workspaces build their own configs from",
+    "type": "module",
+    "exports": {
+        "./brandNames": "./src/brandNames.ts",
+        "./compat": "./src/compat.js",
+        "./createOxlintConfig": "./src/createOxlintConfig.ts",
+        "./custom-rules": "./src/custom-rules/index.js",
+        "./extraneousDependencies": "./src/extraneousDependencies.ts",
+        "./globs": "./src/globs.ts",
+        "./namingConvention": "./src/namingConvention.ts",
+        "./plugin": "./src/plugin/index.ts",
+        "./react19": "./src/react19.ts",
+        "./refObjectNull": "./src/refObjectNull.ts",
+        "./restrictedImports": "./src/restrictedImports.ts"
+    },
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "rename-disable-comments": "node scripts/renameDisableComments.ts",
+        "test": "vitest",
+        "test:ci": "pnpm run test --run"
+    },
+    "dependencies": {
+        "@oxlint/plugins": "catalog:",
+        "eslint-plugin-compat": "^7.0.2",
+        "ignore": "^7.0.18",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:"
+    },
+    "devDependencies": {
+        "@types/node": "catalog:",
+        "@typescript/native": "catalog:",
+        "typescript": "catalog:",
+        "vitest": "catalog:"
+    }
+}

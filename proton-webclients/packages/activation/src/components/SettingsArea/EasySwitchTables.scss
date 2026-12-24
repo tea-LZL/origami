@@ -1,0 +1,26 @@
+// Below this container width, the columns drop their fixed widths
+$easy-switch-table-container-bp: 40rem;
+
+.easy-switch-table {
+	&-size {
+		inline-size: 6rem;
+
+		// The card tables have roomier cells, so keep sizes like "366.21 MB" on one line
+		white-space: nowrap;
+	}
+
+	&-status {
+		inline-size: 10rem;
+	}
+
+	&-actions {
+		inline-size: 16rem;
+	}
+	@container (max-width: #{$easy-switch-table-container-bp}) {
+		&-size,
+		&-status,
+		&-actions {
+			inline-size: auto;
+		}
+	}
+}

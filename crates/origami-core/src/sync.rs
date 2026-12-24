@@ -944,6 +944,58 @@ impl SyncEngine {
         });
     }
 
+    /// Warm the display cache for an explicit list of folder/UID pairs using
+    /// one already-connected backend. Used for the visible mail list and row
+    /// hover so the first click on an older message is a cache hit. Skips
+    /// already-cached messages, oversized messages and locked accounts.
+    pub async fn prefetch_message_sources(
+        &self,
+        backend: &ImapBackend,
+        account_config_id: &str,
+        requests: &[(String, u32)],
+    ) -> Result<u32> {
+        if requests.is_empty() || self.is_removed(account_config_id) {
+            return Ok(0);
+        }
+        let lock = self.prefetch_lock(account_config_id);
+        let Ok(_guard) = lock.try_lock() else {
+            tracing::debug!(account = %account_config_id, "message prefetch skipped: prefetch busy");
+            return Ok(0);
+        };
+        let mut candidates = Vec::new();
+        for (folder_id, server_uid) in requests {
+            if self
+                .store
+                .parsed_message_for_logical_message(folder_id, *server_uid)?
+                .is_some()
+            {
+                continue;
+            }
+            let Some(mut envelope) = self.store.get_envelope(folder_id, *server_uid)? else {
+                continue;
+            };
+            let Some((_account_db_id, mailbox)) = self.store.folder_account_and_name(folder_id)?
+            else {
+                continue;
+            };
+            let sources = self
+                .store
+                .logical_sources_for_message(folder_id, *server_uid)?;
+            if sources.is_empty() {
+                continue;
+            }
+            envelope.server_uid = Some(*server_uid);
+            envelope.sources = sources;
+            candidates.push(PrefetchCandidate { envelope, mailbox });
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        Ok(self
+            .fetch_display_candidates(backend, account_config_id, candidates)
+            .await)
+    }
+
     /// Fetch and cache display-only MIME data without downloading attachment
     /// bytes or remote resources. Failed candidates remain uncached and are
     /// retried on the next successful synchronization pass.

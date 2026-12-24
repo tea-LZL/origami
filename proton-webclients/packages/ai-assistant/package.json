@@ -1,0 +1,30 @@
+{
+    "name": "@proton/ai-assistant",
+    "version": "0.0.0",
+    "private": true,
+    "exports": {},
+    "scripts": {
+        "check:types": "tsc --checkers 1",
+        "dev": "vite",
+        "format:check": "oxfmt --check",
+        "format:write": "oxfmt --write",
+        "lint": "oxlint --quiet",
+        "preview": "vite preview"
+    },
+    "dependencies": {
+        "@proton/llm": "workspace:^"
+    },
+    "devDependencies": {
+        "@proton/components": "workspace:^",
+        "@proton/oxlint-config": "workspace:^",
+        "@types/node": "catalog:",
+        "@types/webpack-env": "catalog:",
+        "@typescript/native": "catalog:",
+        "oxlint": "catalog:",
+        "oxlint-tsgolint": "catalog:",
+        "typescript": "catalog:",
+        "vite": "catalog:",
+        "vite-plugin-mkcert": "catalog:",
+        "vite-plugin-singlefile": "catalog:"
+    }
+}

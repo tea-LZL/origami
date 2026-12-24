@@ -1,0 +1,292 @@
+import { useEffect, useRef, useState } from 'react';
+
+import { useWelcomeFlags } from '@proton/account/welcomeFlags';
+import { ONBOARDING_THEMES } from '@proton/components/containers/onboarding/constants';
+import { TelemetryMailOnboardingEvents, TelemetryMeasurementGroups } from '@proton/shared/lib/api/telemetry';
+import { getItem, removeItem, setItem } from '@proton/shared/lib/helpers/sessionStorage';
+import { defineEvent } from '@proton/telemetry-tracker/lib/defineEvent';
+import { allowed, duration, number } from '@proton/telemetry-tracker/lib/dimensions';
+import { defineTimer } from '@proton/telemetry-tracker/lib/timers';
+import { tracker } from '@proton/telemetry-tracker/lib/tracker';
+import { MailFeatureFlag } from '@proton/unleash/Flags';
+import { useFlag } from '@proton/unleash/useFlag';
+
+import { mailContext } from './context';
+import { isFromWebSignup } from './signupOrigin';
+
+type OnboardingThemeLabel = (typeof ONBOARDING_THEMES)[number]['label'];
+
+export enum ONBOARDING_STEPS {
+    displayName = 'display_name',
+    partner = 'partner',
+    organization = 'organization',
+    discoverApps = 'discover_apps',
+    premiumFeatures = 'premium_features',
+    welcome = 'welcome',
+    desktopApp = 'get_desktop_app',
+    mobileApp = 'get_mobile_app',
+    themeSelection = 'theme',
+    // One step per survey question, so the drop-off of each one can be told apart
+    surveyHeardFrom = 'survey_hear_about',
+    surveyPlannedUse = 'survey_usage',
+    surveyJoinReasons = 'survey_join_reason',
+    surveyPreviousProviders = 'survey_previous_email',
+}
+
+export enum ONBOARDING_ACTIONS {
+    downloadApp = 'download_app',
+    openAppStore = 'open_app_store',
+    openPlayStore = 'open_play_store',
+    selectTheme = 'select_theme',
+    startOrgSetup = 'start_org_setup',
+    back = 'back',
+    toggleSetting = 'toggle_setting',
+}
+
+/** Settings a user can switch on or off during the onboarding, sent as the `setting` dimension */
+export enum ONBOARDING_SETTINGS {
+    shortDomain = 'short_domain',
+    darkWebMonitoring = 'dark_web_monitoring',
+    autoDelete = 'auto_delete',
+}
+
+const baseDimensions = {
+    flow: allowed(['onboarding']),
+    step: allowed(Object.values(ONBOARDING_STEPS)),
+    /** Filled by the tracker from `mailContext`, see there */
+    plan: mailContext.dimension('plan'),
+};
+
+/** Time the user spent in the onboarding, sent as `activeMs` on every event */
+const onboardingTimer = defineTimer('mailOnboarding');
+
+const baseValues = {
+    activeMs: duration(),
+    timestampMs: number(),
+};
+
+const baseEvent = {
+    target: 'telemetry',
+    group: TelemetryMeasurementGroups.mailOnboarding,
+    values: baseValues,
+} as const;
+
+const flowShown = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.flowShown,
+    dimensions: {
+        flow: baseDimensions.flow,
+        signupOrigin: allowed(['mail_web_signup', 'unknown']),
+    },
+    values: { timestampMs: number() },
+    // Like the foreground ping, keep this signal even if the user closes the tab immediately.
+    delay: false,
+});
+
+const stepLoad = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.stepLoad,
+    dimensions: baseDimensions,
+});
+
+const stepInteracted = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.stepInteracted,
+    dimensions: {
+        ...baseDimensions,
+        action: allowed(Object.values(ONBOARDING_ACTIONS)),
+    },
+});
+
+/** Same event as `stepInteracted`, for the `toggle_setting` action: which setting, and whether it ends up on */
+const settingToggled = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.stepInteracted,
+    dimensions: {
+        ...baseDimensions,
+        action: allowed([ONBOARDING_ACTIONS.toggleSetting]),
+        setting: allowed(Object.values(ONBOARDING_SETTINGS)),
+        enabled: allowed(['true', 'false']),
+    },
+});
+
+const stepCompleted = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.stepCompleted,
+    dimensions: baseDimensions,
+});
+
+/** Same event as `stepCompleted`, the theme step also says which theme the user ends up with */
+const themeStepCompleted = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.stepCompleted,
+    dimensions: {
+        ...baseDimensions,
+        theme: allowed(ONBOARDING_THEMES.map(({ label }) => label)),
+    },
+});
+
+const flowFinished = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.flowFinished,
+    dimensions: { flow: baseDimensions.flow, plan: baseDimensions.plan },
+});
+
+/** Same funnel as the other events, sent when the user closes the onboarding (Esc, close button) before the end */
+const flowDismissed = defineEvent({
+    ...baseEvent,
+    event: TelemetryMailOnboardingEvents.flowDismissed,
+    dimensions: baseDimensions,
+});
+
+/**
+ * Last step displayed, so a dismissal says where the user dropped off.
+ * Removed when the flow ends (finished or dismissed): no key means there is nothing left to drop off from.
+ */
+const LAST_STEP_KEY = 'mail-onboarding-last-step';
+
+const getLastLoadedStep = () => {
+    const stored = getItem(LAST_STEP_KEY);
+    return Object.values(ONBOARDING_STEPS).find((step) => step === stored);
+};
+
+/** Idempotent: the first event of the onboarding starts the timer */
+const withTiming = () => {
+    tracker.startTimer(onboardingTimer);
+    return { values: { timestampMs: Date.now() } };
+};
+
+const timing = { durationFrom: onboardingTimer };
+
+const trackStepLoaded = (step: ONBOARDING_STEPS) => {
+    tracker.emit(stepLoad, { dimensions: { flow: 'onboarding', step }, ...withTiming() }, timing);
+};
+
+const trackStepInteracted = (step: ONBOARDING_STEPS, action: ONBOARDING_ACTIONS) => {
+    tracker.emit(stepInteracted, { dimensions: { flow: 'onboarding', step, action }, ...withTiming() }, timing);
+};
+
+const trackStepCompleted = (step: ONBOARDING_STEPS) => {
+    tracker.emit(stepCompleted, { dimensions: { flow: 'onboarding', step }, ...withTiming() }, timing);
+};
+
+const trackThemeStepCompleted = (theme: OnboardingThemeLabel) => {
+    tracker.emit(
+        themeStepCompleted,
+        {
+            dimensions: {
+                flow: 'onboarding',
+                step: ONBOARDING_STEPS.themeSelection,
+                theme,
+            },
+            ...withTiming(),
+        },
+        timing
+    );
+};
+
+const trackSettingToggled = (step: ONBOARDING_STEPS, setting: ONBOARDING_SETTINGS, enabled: boolean) => {
+    tracker.emit(
+        settingToggled,
+        {
+            dimensions: {
+                flow: 'onboarding',
+                step,
+                action: ONBOARDING_ACTIONS.toggleSetting,
+                setting,
+                enabled: enabled ? 'true' : 'false',
+            },
+            ...withTiming(),
+        },
+        timing
+    );
+};
+
+const trackFlowDismissed = (step: ONBOARDING_STEPS) => {
+    tracker.emit(
+        flowDismissed,
+        { dimensions: { flow: 'onboarding', step }, ...withTiming() },
+        { ...timing, stopTimer: true }
+    );
+};
+
+const trackFlowFinished = () => {
+    tracker.emit(flowFinished, { dimensions: { flow: 'onboarding' }, ...withTiming() }, { ...timing, stopTimer: true });
+};
+
+/** The open modal and the signup marker are separate signals. A missing marker doesn't tell us the signup origin. */
+export const useTrackOnboardingShown = (open: boolean, isReplay: boolean) => {
+    const [isReplayOnMount] = useState(isReplay);
+    const reported = useRef(false);
+
+    useEffect(() => {
+        if (!open || isReplayOnMount || reported.current) {
+            return;
+        }
+
+        reported.current = true;
+        tracker.emit(
+            flowShown,
+            {
+                dimensions: { flow: 'onboarding', signupOrigin: isFromWebSignup() ? 'mail_web_signup' : 'unknown' },
+                values: { timestampMs: Date.now() },
+            },
+            { flushImmediately: true }
+        );
+    }, [open, isReplayOnMount]);
+};
+
+/** Detailed onboarding events require the Mail web signup marker unless the rollout flag is enabled. */
+export const useOnboardingTracking = () => {
+    const { welcomeFlags } = useWelcomeFlags();
+    const allowWithoutSignupMarker = useFlag(MailFeatureFlag.MailOnboardingTelemetryWithoutSignupMarker);
+    const [{ isReplay, hasSignupMarker }] = useState(() => ({
+        isReplay: welcomeFlags.isReplay,
+        hasSignupMarker: isFromWebSignup(),
+    }));
+    const isTracked = !isReplay && (hasSignupMarker || allowWithoutSignupMarker);
+
+    return {
+        trackStepLoaded: (step: ONBOARDING_STEPS) => {
+            if (isTracked) {
+                setItem(LAST_STEP_KEY, step);
+                trackStepLoaded(step);
+            }
+        },
+        trackStepInteracted: (step: ONBOARDING_STEPS, action: ONBOARDING_ACTIONS) => {
+            if (isTracked) {
+                trackStepInteracted(step, action);
+            }
+        },
+        trackStepCompleted: (step: ONBOARDING_STEPS) => {
+            if (isTracked) {
+                trackStepCompleted(step);
+            }
+        },
+        trackThemeStepCompleted: (theme: OnboardingThemeLabel) => {
+            if (isTracked) {
+                trackThemeStepCompleted(theme);
+            }
+        },
+        trackSettingToggled: (step: ONBOARDING_STEPS, setting: ONBOARDING_SETTINGS, enabled: boolean) => {
+            if (isTracked) {
+                trackSettingToggled(step, setting, enabled);
+            }
+        },
+        /** Only sent when the user leaves before the end, and after at least one step was displayed */
+        trackFlowDismissed: () => {
+            const lastLoadedStep = getLastLoadedStep();
+
+            if (isTracked && lastLoadedStep) {
+                removeItem(LAST_STEP_KEY);
+                trackFlowDismissed(lastLoadedStep);
+            }
+        },
+        trackFlowFinished: () => {
+            if (isTracked) {
+                removeItem(LAST_STEP_KEY);
+                trackFlowFinished();
+            }
+        },
+    };
+};

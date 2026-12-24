@@ -1,0 +1,45 @@
+@use '../lib/config' as *;
+@use '../lib/rem' as *;
+@use '../lib/include-media' as im;
+im.$breakpoints: $breakpoints-product;
+im.$media-expressions: $media-expressions;
+
+.sub-settings-section {
+	// Sections are scrolled to the top of the settings scroller, so leave a gap above
+	// rather than landing the title flush against the edge.
+	scroll-margin-block-start: rem(24);
+
+	&-anchor {
+		inset-inline-start: rem(-22);
+		padding-inline-end: rem(6); // Cover the title to avoid it disappearing and reappearing when hovering
+
+		@at-root {
+			.settings-cards & {
+				inset-block-start: rem(3);
+
+				@include im.media('<=medium') {
+					inset-inline-start: rem(-16);
+					inset-block-start: rem(2);
+					padding-inline-end: rem(4);
+
+					svg {
+						scale: 0.8;
+					}
+				}
+			}
+		}
+	}
+}
+
+.settings-cards {
+	// A table at the end of a card would add its default bottom margin to the card padding
+	.DashboardCard-content .simple-table-wrapper:last-child > .simple-table {
+		margin-block-end: 0;
+	}
+
+	&.bg-lowered {
+		.ui-standard.main-area-rounded--left {
+			background-color: var(--background-lowered);
+		}
+	}
+}

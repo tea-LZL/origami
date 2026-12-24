@@ -8,4 +8,4 @@ Terminal=false
 Categories=Network;Email;
 Keywords=email;mail;imap;
 MimeType=x-scheme-handler/mailto;
-StartupWMClass=dev.origami.mail
+StartupWMClass=origami

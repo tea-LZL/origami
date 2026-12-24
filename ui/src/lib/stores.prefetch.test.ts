@@ -4,6 +4,7 @@ vi.mock("./api", () => ({
   api: {
     getCachedMessage: vi.fn(),
     getMessage: vi.fn(),
+    getMessageAny: vi.fn(),
     prefetchDisplay: vi.fn().mockResolvedValue(undefined),
     storeFlags: vi.fn().mockResolvedValue(undefined),
   },
@@ -14,7 +15,7 @@ import { api } from "./api";
 import { app, prefetcher, selectEnvelope } from "./stores.svelte";
 import type { Envelope } from "./types";
 
-const cached = vi.mocked(api.getCachedMessage);
+const getAny = vi.mocked(api.getMessageAny);
 const prefetch = vi.mocked(api.prefetchDisplay);
 
 function envelope(id: string, serverUid: number): Envelope {
@@ -42,7 +43,7 @@ describe("prefetch cancellation on selection change", () => {
     vi.useFakeTimers();
     prefetch.mockClear();
     prefetch.mockResolvedValue(undefined);
-    cached.mockReset();
+    getAny.mockReset();
     app.value.selectedEnvelope = null;
     app.value.message = null;
   });
@@ -51,7 +52,7 @@ describe("prefetch cancellation on selection change", () => {
     const rowA = envelope("a", 1);
     const rowB = envelope("b", 2);
 
-    cached.mockImplementation(async () => ({
+    getAny.mockImplementation(async () => ({
       envelope: rowB,
       text: "body",
       html: null,
@@ -80,13 +81,13 @@ describe("prefetch cancellation on selection change", () => {
     expect(requested.every((r) => r.serverUid !== 1)).toBe(true);
   });
 
-  it("probes_every_physical_source_until_a_cached_body_is_found", async () => {
+  it("resolves_every_physical_source_in_one_hop", async () => {
     const row = envelope("multi", 1);
     row.sources = [
       { mailboxId: "folder-1", serverUid: 1 },
       { mailboxId: "folder-2", serverUid: 2 },
     ];
-    cached.mockImplementation(async (folderId) => folderId === "folder-2" ? {
+    getAny.mockResolvedValue({
       envelope: { ...row, mailboxId: "folder-2", serverUid: 2 },
       text: "body",
       html: null,
@@ -103,21 +104,25 @@ describe("prefetch cancellation on selection change", () => {
       attachments: [],
       parts: [],
       parseWarnings: [],
-    } as never : null as never);
+    } as never);
 
     await selectEnvelope(row);
 
-    expect(cached).toHaveBeenCalledTimes(2);
+    expect(getAny).toHaveBeenCalledTimes(1);
+    expect(getAny).toHaveBeenCalledWith([
+      { mailboxId: "folder-1", serverUid: 1 },
+      { mailboxId: "folder-2", serverUid: 2 },
+    ]);
     expect(app.value.message?.text).toBe("body");
   });
 
-  it("stops_probing_once_the_primary_source_is_cached", async () => {
+  it("keeps_the_primary_source_first_in_one_hop", async () => {
     const row = envelope("multi", 1);
     row.sources = [
-      { mailboxId: "folder-1", serverUid: 1 },
       { mailboxId: "folder-2", serverUid: 2 },
+      { mailboxId: "folder-1", serverUid: 1 },
     ];
-    cached.mockResolvedValue({
+    getAny.mockResolvedValue({
       envelope: { ...row, mailboxId: "folder-1", serverUid: 1 },
       text: "cached",
       html: null,
@@ -138,7 +143,11 @@ describe("prefetch cancellation on selection change", () => {
 
     await selectEnvelope(row);
 
-    expect(cached).toHaveBeenCalledTimes(1);
+    expect(getAny).toHaveBeenCalledTimes(1);
+    expect(getAny).toHaveBeenCalledWith([
+      { mailboxId: "folder-1", serverUid: 1 },
+      { mailboxId: "folder-2", serverUid: 2 },
+    ]);
     expect(app.value.message?.text).toBe("cached");
   });
 });

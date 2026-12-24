@@ -7,15 +7,23 @@ and [docs/PLAN.md](docs/PLAN.md) for the long-term plan.
 
 ## Develop
 
+The default UI is the lifted Proton Mail frontend running in the Electron shell
+with the Rust core as a JSON-lines sidecar.
+
 ```sh
-npm --prefix ui install   # once
-cargo tauri dev           # run dev build with hot reload
+bash shell/build-frontend.sh
+cargo build --release -p origami-app --bin origami-sidecar
+cd shell && npm ci && npm start
 ```
 
 ## Build
 
+GitHub Actions builds the lifted frontend, the Rust sidecar, and the Arch
+package on version tags. To build the package locally:
+
 ```sh
-cargo tauri build
+cd packaging/arch
+makepkg --cleanbuild --force --noconfirm
 ```
 
 ## Install (Arch)
@@ -32,15 +40,13 @@ sudo pacman -U ./origami-<version>-<pkgrel>-x86_64.pkg.tar.zst
 Package dependencies come from the official Arch repositories. A signed pacman
 repository is deferred until the application is more mature.
 
-Version tags also publish an unsigned Windows NSIS installer (`*-setup.exe`) in
-the same Release. That artifact is **not a supported Windows release** — it is
-unsigned and SmartScreen warns on first run.
-
 ## Layout
 
 - `crates/origami-core` — backend abstraction, sync engine, local store (UI-agnostic)
-- `crates/origami-app` — Tauri shell (window, commands, events)
+- `crates/origami-app` — Rust core shell/commands and the `origami-sidecar` binary
 - `crates/origami-cli` — debug CLI
-- `ui/` — Svelte 5 + Vite + TypeScript frontend
+- `shell/` — Electron shell serving the lifted frontend
+- `proton-webclients/` — vendored Proton Mail frontend with the Origami adapter
+- `ui/` — legacy Svelte 5 frontend (dormant during the Proton lift)
 - `docs/` — plan and ADRs
 - `packaging/arch` — Arch PKGBUILD used by GitHub Actions
