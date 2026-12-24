@@ -435,6 +435,7 @@ pub async fn list_envelopes_impl(
     .map_err(err)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn list_label_envelopes_impl(
     state: &AppState,
     folder_ids: Vec<String>,
@@ -468,6 +469,7 @@ pub async fn list_label_envelopes_impl(
     .map_err(err)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn count_label_envelopes_impl(
     state: &AppState,
     folder_ids: Vec<String>,
@@ -512,9 +514,7 @@ pub struct CategoryOverrideEntryDto {
     pub conversation_id: Option<String>,
 }
 
-pub fn category_overrides_impl(
-    state: &AppState,
-) -> CmdResult<Vec<(String, String, String)>> {
+pub fn category_overrides_impl(state: &AppState) -> CmdResult<Vec<(String, String, String)>> {
     state.store.list_category_overrides().map_err(err)
 }
 
@@ -768,7 +768,7 @@ pub fn get_cached_message_impl(
     let Some(parsed) = loaded else {
         return Ok(None);
     };
-    message_dto(&state, &folder_id, server_uid, parsed).map(Some)
+    message_dto(state, &folder_id, server_uid, parsed).map(Some)
 }
 
 async fn fetch_parsed_via_backend(
@@ -922,7 +922,7 @@ pub async fn get_message_any_impl(
     if let Some((index, parsed)) = resolve_local_sources(&state.display_lru, &state.store, &sources)
     {
         let source = &sources[index];
-        match message_dto(&state, &source.mailbox_id, source.server_uid, parsed) {
+        match message_dto(state, &source.mailbox_id, source.server_uid, parsed) {
             Ok(dto) => return Ok(Some(dto)),
             Err(error) => {
                 tracing::debug!(
@@ -1561,7 +1561,7 @@ pub async fn move_messages_impl(
         .delete_messages_by_uids(&folder_id, &server_uids)
         .map_err(err)?;
     for uid in server_uids {
-        invalidate_display_lru(&state, &folder_id, uid);
+        invalidate_display_lru(state, &folder_id, uid);
     }
     Ok(())
 }
@@ -1614,7 +1614,7 @@ pub async fn delete_messages_impl(
         .delete_messages_by_uids(&folder_id, &server_uids)
         .map_err(err)?;
     for uid in server_uids {
-        invalidate_display_lru(&state, &folder_id, uid);
+        invalidate_display_lru(state, &folder_id, uid);
     }
     Ok(())
 }
@@ -1785,7 +1785,6 @@ pub fn oauth_client_id(
 /// (the in-memory `AppState.config` is stale until the next restart).
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub async fn add_account(
     state: State<'_, AppState>,
     account_id: String,
@@ -2476,7 +2475,6 @@ pub fn get_account_settings_impl(
 /// replace the config entry, and start a fresh loop.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub async fn update_account(
     state: State<'_, AppState>,
     account_id: String,
@@ -2814,9 +2812,7 @@ pub struct DownloadProgressDto {
 }
 
 #[tauri::command]
-pub async fn download_progress(
-    state: State<'_, AppState>,
-) -> CmdResult<DownloadProgressDto> {
+pub async fn download_progress(state: State<'_, AppState>) -> CmdResult<DownloadProgressDto> {
     download_progress_impl(state.inner()).await
 }
 
@@ -2981,7 +2977,10 @@ pub fn search_count_category_impl(
 ) -> CmdResult<u32> {
     let category = origami_core::store::EnvelopeCategory::from_id(&category)
         .ok_or_else(|| format!("unknown category `{category}`"))?;
-    state.store.search_count_category(&query, category).map_err(err)
+    state
+        .store
+        .search_count_category(&query, category)
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -3177,10 +3176,7 @@ pub async fn run_rules_now(
     run_rules_now_impl(state.inner(), account_id).await
 }
 
-pub async fn run_rules_now_impl(
-    state: &AppState,
-    account_id: Option<String>,
-) -> CmdResult<u32> {
+pub async fn run_rules_now_impl(state: &AppState, account_id: Option<String>) -> CmdResult<u32> {
     let config = state.read_config();
     let targets: Vec<(String, AccountConfig)> = match account_id {
         Some(id) => {
@@ -3623,10 +3619,16 @@ fn normalize_proxy_url(raw: &str) -> Option<url::Url> {
     None
 }
 
-async fn fetch_image_bytes(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>), String> {
+async fn fetch_image_bytes(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(String, Vec<u8>), String> {
     let response = client
         .get(url)
-        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .header(
+            "Accept",
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        )
         .send()
         .await
         .map_err(|error| format!("image fetch failed: {error}"))?;
@@ -3669,10 +3671,7 @@ async fn fetch_image_bytes(client: &reqwest::Client, url: &str) -> Result<(Strin
 /// no referrer. If the sender's site blocks local/datacenter fetches
 /// (e.g. a Cloudflare challenge), retry once through DuckDuckGo's public
 /// image proxy — trackers are classified above and never sent there.
-pub async fn proxy_remote_image_impl(
-    url: String,
-    dry_run: bool,
-) -> CmdResult<ProxyImageDto> {
+pub async fn proxy_remote_image_impl(url: String, dry_run: bool) -> CmdResult<ProxyImageDto> {
     let parsed = normalize_proxy_url(&url);
     let tracker = parsed
         .as_ref()

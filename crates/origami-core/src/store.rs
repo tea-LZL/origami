@@ -431,7 +431,7 @@ fn prune_old_backups(path: &Path) -> Result<()> {
             .unwrap_or(std::time::UNIX_EPOCH);
         backups.push((modified, entry.path()));
     }
-    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    backups.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, older) in backups.into_iter().skip(1) {
         match std::fs::remove_file(&older) {
             Ok(()) => tracing::info!(backup = ?older, "pruned old database backup"),
@@ -460,11 +460,7 @@ fn compact_database_if_needed(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("VACUUM;")?;
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-        tracing::info!(
-            free_bytes,
-            page_count,
-            "compacted local mail database"
-        );
+        tracing::info!(free_bytes, page_count, "compacted local mail database");
     } else if auto_vacuum == 2 && freelist > 512 {
         conn.execute_batch("PRAGMA incremental_vacuum(1024);")?;
     }
@@ -1283,12 +1279,11 @@ impl Store {
     /// All persisted category overrides as `(scope, key, category_id)`.
     pub fn list_category_overrides(&self) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn()?;
-        let mut stmt =
-            conn.prepare("SELECT scope, key, category FROM category_overrides ORDER BY scope, key")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        let mut stmt = conn
+            .prepare("SELECT scope, key, category FROM category_overrides ORDER BY scope, key")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Persist a user category move for the given physical messages. Also
@@ -4096,22 +4091,18 @@ impl Store {
                )
               WHERE any_cached = 0"
         );
-        let count: i64 = self.conn()?.query_row(
-            &sql,
-            params![account_id, since, max_size as i64],
-            |row| row.get(0),
-        )?;
+        let count: i64 =
+            self.conn()?
+                .query_row(&sql, params![account_id, since, max_size as i64], |row| {
+                    row.get(0)
+                })?;
         u32::try_from(count).map_err(|_| Error::Backend("uncached count exceeds u32".into()))
     }
 
     /// `(total_logical, remaining_logical)` downloadable messages for one
     /// account. Mirrors `recent_uncached_messages` so progress totals cannot
     /// get stuck on messages the prefetch worker always skips.
-    pub fn downloadable_counts(
-        &self,
-        account_id: &str,
-        max_size: u32,
-    ) -> Result<(u32, u32)> {
+    pub fn downloadable_counts(&self, account_id: &str, max_size: u32) -> Result<(u32, u32)> {
         let conn = self.conn()?;
         let sql = format!(
             "SELECT COUNT(*),
@@ -4528,19 +4519,12 @@ impl CategoryOverrides {
         category_for_text(from_json, subject)
     }
 
-    fn resolve_envelope(
-        &self,
-        account_id: &str,
-        envelope: &Envelope,
-    ) -> EnvelopeCategory {
-        if let Some(category) = self
-            .messages
-            .get(&logical_key(
-                account_id,
-                &envelope.id,
-                envelope.message_id.as_deref(),
-            ))
-        {
+    fn resolve_envelope(&self, account_id: &str, envelope: &Envelope) -> EnvelopeCategory {
+        if let Some(category) = self.messages.get(&logical_key(
+            account_id,
+            &envelope.id,
+            envelope.message_id.as_deref(),
+        )) {
             return *category;
         }
         if let Some(thread_id) = envelope.thread_id.as_deref() {
@@ -4716,7 +4700,9 @@ pub fn category_where(category: EnvelopeCategory) -> String {
             format!("NOT ({social}) AND ({newsletter})")
         }
         EnvelopeCategory::Promotions => {
-            format!("NOT ({social}) AND NOT ({newsletter}) AND NOT ({transactional}) AND ({promotion})")
+            format!(
+                "NOT ({social}) AND NOT ({newsletter}) AND NOT ({transactional}) AND ({promotion})"
+            )
         }
         EnvelopeCategory::Primary => {
             format!(
@@ -5404,8 +5390,12 @@ mod tests {
     #[test]
     fn security_stats_upsert_per_message_and_group_by_account() {
         let store = Store::open_in_memory().unwrap();
-        let alice = store.upsert_account("alice", "Alice", "alice@example.org").unwrap();
-        let bob = store.upsert_account("bob", "Bob", "bob@example.org").unwrap();
+        let alice = store
+            .upsert_account("alice", "Alice", "alice@example.org")
+            .unwrap();
+        let bob = store
+            .upsert_account("bob", "Bob", "bob@example.org")
+            .unwrap();
 
         let first = MessageSecurityAnalysis {
             trackers_blocked: 2,
@@ -5448,11 +5438,21 @@ mod tests {
     #[test]
     fn mail_date_counts_and_range_filter_by_inbox_and_account() {
         let store = Store::open_in_memory().unwrap();
-        let alice = store.upsert_account("alice", "Alice", "alice@example.org").unwrap();
-        let bob = store.upsert_account("bob", "Bob", "bob@example.org").unwrap();
-        let inbox = store.upsert_folder(&alice, "INBOX", MailboxRole::Inbox).unwrap();
-        let sent = store.upsert_folder(&alice, "Sent", MailboxRole::Sent).unwrap();
-        let bob_inbox = store.upsert_folder(&bob, "INBOX", MailboxRole::Inbox).unwrap();
+        let alice = store
+            .upsert_account("alice", "Alice", "alice@example.org")
+            .unwrap();
+        let bob = store
+            .upsert_account("bob", "Bob", "bob@example.org")
+            .unwrap();
+        let inbox = store
+            .upsert_folder(&alice, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        let sent = store
+            .upsert_folder(&alice, "Sent", MailboxRole::Sent)
+            .unwrap();
+        let bob_inbox = store
+            .upsert_folder(&bob, "INBOX", MailboxRole::Inbox)
+            .unwrap();
 
         let mut e1 = make_envelope(1, "alice day");
         e1.mailbox_id = inbox.clone();
@@ -5484,19 +5484,38 @@ mod tests {
         assert_eq!(counts.iter().find(|(id, _, _)| id == &bob).unwrap().2, 1);
 
         let page = store
-            .list_envelopes_in_folders_range(&[inbox.clone()], 1, 50, false, Some(900), Some(1500))
+            .list_envelopes_in_folders_range(
+                std::slice::from_ref(&inbox),
+                1,
+                50,
+                false,
+                Some(900),
+                Some(1500),
+            )
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].subject, "alice day");
         assert_eq!(
             store
-                .count_envelopes_in_folders_range(&[inbox.clone()], Some(900), Some(1500), false)
+                .count_envelopes_in_folders_range(
+                    std::slice::from_ref(&inbox),
+                    Some(900),
+                    Some(1500),
+                    false
+                )
                 .unwrap(),
             1
         );
 
         let unread = store
-            .list_envelopes_in_folders_range(&[inbox.clone()], 1, 50, true, Some(900), Some(1500))
+            .list_envelopes_in_folders_range(
+                std::slice::from_ref(&inbox),
+                1,
+                50,
+                true,
+                Some(900),
+                Some(1500),
+            )
             .unwrap();
         assert_eq!(unread.len(), 1);
 
@@ -5506,7 +5525,14 @@ mod tests {
         store.upsert_envelope(&inbox, &seen).unwrap();
         assert_eq!(store.mail_date_counts(900, 1500, true).unwrap().len(), 1); // bob only
         let unread = store
-            .list_envelopes_in_folders_range(&[inbox.clone()], 1, 50, true, Some(900), Some(1500))
+            .list_envelopes_in_folders_range(
+                std::slice::from_ref(&inbox),
+                1,
+                50,
+                true,
+                Some(900),
+                Some(1500),
+            )
             .unwrap();
         assert!(unread.is_empty());
     }
@@ -5514,8 +5540,12 @@ mod tests {
     #[test]
     fn envelope_filters_match_count_and_paginate() {
         let store = Store::open_in_memory().unwrap();
-        let account = store.upsert_account("alice", "Alice", "alice@example.org").unwrap();
-        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+        let account = store
+            .upsert_account("alice", "Alice", "alice@example.org")
+            .unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
 
         let mut with_file = make_envelope(1, "with file");
         with_file.mailbox_id = inbox.clone();
@@ -5544,13 +5574,13 @@ mod tests {
             ..EnvelopeFilter::default()
         };
         let page = store
-            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 1, base)
+            .list_envelopes_in_folders_filtered(std::slice::from_ref(&inbox), 1, 1, base)
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].subject, "with file");
         assert_eq!(
             store
-                .count_envelopes_in_folders_filtered(&[inbox.clone()], base)
+                .count_envelopes_in_folders_filtered(std::slice::from_ref(&inbox), base)
                 .unwrap(),
             2
         );
@@ -5561,7 +5591,12 @@ mod tests {
             ..EnvelopeFilter::default()
         };
         let page = store
-            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 50, flagged_and_file)
+            .list_envelopes_in_folders_filtered(
+                std::slice::from_ref(&inbox),
+                1,
+                50,
+                flagged_and_file,
+            )
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].subject, "flagged file");
@@ -5571,12 +5606,12 @@ mod tests {
             ..EnvelopeFilter::default()
         };
         let page = store
-            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 50, read)
+            .list_envelopes_in_folders_filtered(std::slice::from_ref(&inbox), 1, 50, read)
             .unwrap();
         assert_eq!(page.len(), 2);
         assert_eq!(
             store
-                .count_envelopes_in_folders_filtered(&[inbox.clone()], read)
+                .count_envelopes_in_folders_filtered(std::slice::from_ref(&inbox), read)
                 .unwrap(),
             2
         );
@@ -5586,7 +5621,7 @@ mod tests {
             ..EnvelopeFilter::default()
         };
         let page = store
-            .list_envelopes_in_folders_filtered(&[inbox.clone()], 1, 50, unread)
+            .list_envelopes_in_folders_filtered(std::slice::from_ref(&inbox), 1, 50, unread)
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].subject, "with file");
@@ -5596,7 +5631,9 @@ mod tests {
     fn category_filter_and_counts_match_each_inbox_message() {
         let store = Store::open_in_memory().unwrap();
         let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
-        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
 
         let cases = [
             (1u32, "Your friend posted", "notifications@linkedin.com"),
@@ -5626,7 +5663,7 @@ mod tests {
         for (category, subject) in expected {
             let page = store
                 .list_envelopes_in_folders_filtered(
-                    &[inbox.clone()],
+                    std::slice::from_ref(&inbox),
                     1,
                     50,
                     EnvelopeFilter {
@@ -5640,7 +5677,7 @@ mod tests {
             assert_eq!(
                 store
                     .count_envelopes_in_folders_filtered(
-                        &[inbox.clone()],
+                        std::slice::from_ref(&inbox),
                         EnvelopeFilter {
                             category: Some(category),
                             ..EnvelopeFilter::default()
@@ -5651,22 +5688,34 @@ mod tests {
             );
         }
 
-        let counts = store.category_counts(&[inbox.clone()]).unwrap();
+        let counts = store.category_counts(std::slice::from_ref(&inbox)).unwrap();
         assert_eq!(counts.len(), 4);
         let find = |id: &str| counts.iter().find(|(value, _, _)| value == id).unwrap();
         assert_eq!((find("24").1, find("24").2), (1, 0));
         assert_eq!((find("20").1, find("20").2), (1, 1));
         assert_eq!((find("21").1, find("21").2), (1, 1));
         assert_eq!((find("25").1, find("25").2), (1, 1));
-        assert_eq!(store.search_count_category("Invoice", EnvelopeCategory::Primary).unwrap(), 1);
-        assert_eq!(store.search_count_category("Invoice", EnvelopeCategory::Social).unwrap(), 0);
+        assert_eq!(
+            store
+                .search_count_category("Invoice", EnvelopeCategory::Primary)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_count_category("Invoice", EnvelopeCategory::Social)
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
     fn retail_order_delivery_stays_primary_while_sale_is_promotion() {
         let store = Store::open_in_memory().unwrap();
         let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
-        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
         let cases = [
             (1u32, "Order Delivery", "orders@takealot.com"),
             (2, "Your order has shipped", "marketing@takealot.com"),
@@ -5684,7 +5733,7 @@ mod tests {
         let list = |category| {
             store
                 .list_envelopes_in_folders_filtered(
-                    &[inbox.clone()],
+                    std::slice::from_ref(&inbox),
                     1,
                     50,
                     EnvelopeFilter {
@@ -5700,14 +5749,19 @@ mod tests {
         let primary = list(EnvelopeCategory::Primary);
         assert!(primary.contains(&"Order Delivery".to_string()));
         assert!(primary.contains(&"Your order has shipped".to_string()));
-        assert_eq!(list(EnvelopeCategory::Promotions), vec!["Black Friday sale: 50% off"]);
+        assert_eq!(
+            list(EnvelopeCategory::Promotions),
+            vec!["Black Friday sale: 50% off"]
+        );
     }
 
     #[test]
     fn category_overrides_persist_move_and_learn_sender_rule() {
         let store = Store::open_in_memory().unwrap();
         let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
-        let inbox = store.upsert_folder(&account, "INBOX", MailboxRole::Inbox).unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
         let mut first = make_envelope(1, "Try Grok Bot for $1");
         first.mailbox_id = inbox.clone();
         first.from = vec![Address {
@@ -5719,7 +5773,7 @@ mod tests {
         let list_promotions = || {
             store
                 .list_envelopes_in_folders_filtered(
-                    &[inbox.clone()],
+                    std::slice::from_ref(&inbox),
                     1,
                     50,
                     EnvelopeFilter {
@@ -5732,10 +5786,7 @@ mod tests {
         assert!(list_promotions().is_empty());
 
         let updated = store
-            .set_category_overrides(
-                &[(inbox.clone(), 1, None)],
-                EnvelopeCategory::Promotions,
-            )
+            .set_category_overrides(&[(inbox.clone(), 1, None)], EnvelopeCategory::Promotions)
             .unwrap();
         assert_eq!(updated, 1);
         assert_eq!(list_promotions().len(), 1);
@@ -5790,8 +5841,14 @@ mod tests {
             .execute("UPDATE messages SET received_at = 1000", [])
             .unwrap();
 
-        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (3, 3));
-        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 3);
+        assert_eq!(
+            store.downloadable_counts(&account, max_size).unwrap(),
+            (3, 3)
+        );
+        assert_eq!(
+            store.uncached_display_count(&account, 0, max_size).unwrap(),
+            3
+        );
 
         store
             .conn()
@@ -5810,8 +5867,14 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (3, 1));
-        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 1);
+        assert_eq!(
+            store.downloadable_counts(&account, max_size).unwrap(),
+            (3, 1)
+        );
+        assert_eq!(
+            store.uncached_display_count(&account, 0, max_size).unwrap(),
+            1
+        );
 
         store
             .conn()
@@ -5821,14 +5884,26 @@ mod tests {
                 params![max_size as i64 + 1],
             )
             .unwrap();
-        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (2, 0));
-        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 0);
+        assert_eq!(
+            store.downloadable_counts(&account, max_size).unwrap(),
+            (2, 0)
+        );
+        assert_eq!(
+            store.uncached_display_count(&account, 0, max_size).unwrap(),
+            0
+        );
 
         let mut undated = make_envelope(4, "undated");
         undated.mailbox_id = folder.clone();
         store.upsert_envelope(&folder, &undated).unwrap();
-        assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (2, 0));
-        assert_eq!(store.uncached_display_count(&account, 0, max_size).unwrap(), 0);
+        assert_eq!(
+            store.downloadable_counts(&account, max_size).unwrap(),
+            (2, 0)
+        );
+        assert_eq!(
+            store.uncached_display_count(&account, 0, max_size).unwrap(),
+            0
+        );
     }
 
     #[test]

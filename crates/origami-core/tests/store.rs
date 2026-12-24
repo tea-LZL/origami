@@ -800,7 +800,10 @@ fn prefetch_progress_and_candidates_count_logical_label_copies_once() {
     store.upsert_envelope(&all_mail, &copy).unwrap();
 
     let max_size = origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE;
-    assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (1, 1));
+    assert_eq!(
+        store.downloadable_counts(&account, max_size).unwrap(),
+        (1, 1)
+    );
     assert_eq!(
         store.uncached_display_count(&account, 0, max_size).unwrap(),
         1
@@ -816,7 +819,10 @@ fn prefetch_progress_and_candidates_count_logical_label_copies_once() {
     store
         .set_parsed_message(&inbox, 61, &ParsedMessage::default())
         .unwrap();
-    assert_eq!(store.downloadable_counts(&account, max_size).unwrap(), (1, 0));
+    assert_eq!(
+        store.downloadable_counts(&account, max_size).unwrap(),
+        (1, 0)
+    );
     assert_eq!(
         store.uncached_display_count(&account, 0, max_size).unwrap(),
         0

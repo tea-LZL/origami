@@ -34,26 +34,6 @@ fn encode_response(response: &Value) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn response_line_escapes_unicode_line_separators() {
-        let response = json!({
-            "id": 7,
-            "ok": true,
-            "result": {"html": "before\u{2028}middle\u{2029}after"}
-        });
-        let line = encode_response(&response);
-        assert!(!line.contains('\u{2028}'));
-        assert!(!line.contains('\u{2029}'));
-        assert!(!line.contains('\n'));
-        let parsed: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["result"]["html"], "before\u{2028}middle\u{2029}after");
-    }
-}
-
 fn req<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T, String> {
     let v = args
         .get(key)
@@ -68,7 +48,7 @@ fn opt<T: DeserializeOwned>(args: &Value, key: &str) -> Option<T> {
 }
 
 fn ok<T: serde::Serialize>(r: commands::CmdResult<T>) -> DispatchResult {
-    let v = r.map_err(|e| e)?;
+    let v = r?;
     Ok(serde_json::to_value(v).unwrap_or(Value::Null))
 }
 
@@ -76,35 +56,28 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
     match cmd {
         "app_info" => Ok(serde_json::to_value(commands::app_info()).unwrap_or(Value::Null)),
         "list_accounts" => ok(commands::list_accounts_impl(state)),
-        "list_folders" => ok(commands::list_folders_impl(
+        "list_folders" => ok(commands::list_folders_impl(state, opt(args, "accountDbId"))),
+        "list_unified_inbox" => ok(commands::list_unified_inbox_impl(
             state,
-            opt(args, "accountDbId"),
-        )),
-        "list_unified_inbox" => {
-            ok(commands::list_unified_inbox_impl(
-                state,
-                opt(args, "page").unwrap_or(1),
-                opt(args, "pageSize").unwrap_or(50),
-                opt(args, "unreadOnly"),
-            )
-            .await)
-        }
-        "list_label_envelopes" => {
-            ok(commands::list_label_envelopes_impl(
-                state,
-                req(args, "folderIds")?,
-                opt(args, "page").unwrap_or(1),
-                opt(args, "pageSize").unwrap_or(50),
-                opt(args, "unreadOnly"),
-                opt(args, "begin"),
-                opt(args, "end"),
-                opt(args, "attachmentsOnly"),
-                opt(args, "starredOnly"),
-                opt(args, "readOnly"),
-                opt(args, "category"),
-            )
-            .await)
-        }
+            opt(args, "page").unwrap_or(1),
+            opt(args, "pageSize").unwrap_or(50),
+            opt(args, "unreadOnly"),
+        )
+        .await),
+        "list_label_envelopes" => ok(commands::list_label_envelopes_impl(
+            state,
+            req(args, "folderIds")?,
+            opt(args, "page").unwrap_or(1),
+            opt(args, "pageSize").unwrap_or(50),
+            opt(args, "unreadOnly"),
+            opt(args, "begin"),
+            opt(args, "end"),
+            opt(args, "attachmentsOnly"),
+            opt(args, "starredOnly"),
+            opt(args, "readOnly"),
+            opt(args, "category"),
+        )
+        .await),
         "count_label_envelopes" => ok(commands::count_label_envelopes_impl(
             state,
             req(args, "folderIds")?,
@@ -132,16 +105,14 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             req(args, "end")?,
             opt(args, "unreadOnly"),
         )),
-        "list_envelopes" => {
-            ok(commands::list_envelopes_impl(
-                state,
-                req(args, "folderId")?,
-                opt(args, "page").unwrap_or(1),
-                opt(args, "pageSize").unwrap_or(50),
-                opt(args, "unreadOnly"),
-            )
-            .await)
-        }
+        "list_envelopes" => ok(commands::list_envelopes_impl(
+            state,
+            req(args, "folderId")?,
+            opt(args, "page").unwrap_or(1),
+            opt(args, "pageSize").unwrap_or(50),
+            opt(args, "unreadOnly"),
+        )
+        .await),
         "thread_envelopes" => ok(commands::thread_envelopes_impl(
             state,
             req(args, "folderId")?,
@@ -153,12 +124,12 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             req(args, "serverUid")?,
         )),
         "get_message" => {
-            ok(commands::get_message_impl(state, req(args, "folderId")?, req(args, "serverUid")?)
-                .await)
+            ok(
+                commands::get_message_impl(state, req(args, "folderId")?, req(args, "serverUid")?)
+                    .await,
+            )
         }
-        "get_message_any" => {
-            ok(commands::get_message_any_impl(state, req(args, "sources")?).await)
-        }
+        "get_message_any" => ok(commands::get_message_any_impl(state, req(args, "sources")?).await),
         "search" => ok(commands::search_impl(
             state,
             req(args, "query")?,
@@ -192,149 +163,133 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             ok(commands::delete_composer_draft_impl(state, req(args, "id")?).await)
         }
         "send_message" => ok(commands::send_message_impl(state, req(args, "draft")?).await),
-        "store_flags" => {
-            ok(commands::store_flags_impl(
-                state,
-                req(args, "folderId")?,
-                req(args, "serverUid")?,
-                req(args, "flags")?,
-            )
-            .await)
-        }
-        "move_messages" => {
-            ok(commands::move_messages_impl(
-                state,
-                req(args, "folderId")?,
-                req(args, "destinationFolderId")?,
-                req(args, "serverUids")?,
-            )
-            .await)
-        }
-        "delete_messages" => {
-            ok(commands::delete_messages_impl(
-                state,
-                req(args, "folderId")?,
-                req(args, "serverUids")?,
-            )
-            .await)
-        }
+        "store_flags" => ok(commands::store_flags_impl(
+            state,
+            req(args, "folderId")?,
+            req(args, "serverUid")?,
+            req(args, "flags")?,
+        )
+        .await),
+        "move_messages" => ok(commands::move_messages_impl(
+            state,
+            req(args, "folderId")?,
+            req(args, "destinationFolderId")?,
+            req(args, "serverUids")?,
+        )
+        .await),
+        "delete_messages" => ok(commands::delete_messages_impl(
+            state,
+            req(args, "folderId")?,
+            req(args, "serverUids")?,
+        )
+        .await),
         "list_correspondents" => {
             ok(commands::list_correspondents_impl(state, opt(args, "limit")).await)
         }
         "account_statuses" => ok(commands::account_statuses_impl(state).await),
         "get_notification_settings" => ok(commands::get_notification_settings_impl(state)),
-        "update_notification_settings" => {
-            ok(commands::update_notification_settings_impl(state, req(args, "settings")?))
+        "update_notification_settings" => ok(commands::update_notification_settings_impl(
+            state,
+            req(args, "settings")?,
+        )),
+        "startup_notice" => {
+            Ok(serde_json::to_value(commands::startup_notice_impl(state)).unwrap_or(Value::Null))
         }
-        "startup_notice" => Ok(serde_json::to_value(commands::startup_notice_impl(state))
-            .unwrap_or(Value::Null)),
-        "storage_usage" => Ok(serde_json::to_value(commands::storage_usage_impl())
-            .unwrap_or(Value::Null)),
-        "get_attachment" => {
-            ok(commands::get_attachment_impl(
-                state,
-                req(args, "folderId")?,
-                req(args, "serverUid")?,
-                req(args, "index")?,
-            )
-            .await)
+        "storage_usage" => {
+            Ok(serde_json::to_value(commands::storage_usage_impl()).unwrap_or(Value::Null))
         }
+        "get_attachment" => ok(commands::get_attachment_impl(
+            state,
+            req(args, "folderId")?,
+            req(args, "serverUid")?,
+            req(args, "index")?,
+        )
+        .await),
         "prefetch_messages" => {
             ok(commands::prefetch_messages_impl(state, req(args, "requests")?).await)
         }
         "download_progress" => ok(commands::download_progress_impl(state).await),
-        "prefetch_history" => {
-            ok(commands::prefetch_history_impl(state, opt(args, "limit")).await)
-        }
-        "proxy_remote_image" => {
-            ok(commands::proxy_remote_image_impl(
-                req(args, "url")?,
-                opt(args, "dryRun").unwrap_or(false),
-            )
-            .await)
-        }
-        "record_message_security" => {
-            ok(commands::record_message_security_impl(
-                state,
-                req(args, "accountDbId")?,
-                req(args, "messageId")?,
-                req(args, "html")?,
-            ))
-        }
-        "delete_message_security" => {
-            ok(commands::delete_message_security_impl(
-                state,
-                req(args, "accountDbId")?,
-                req(args, "messageId")?,
-            ))
-        }
+        "prefetch_history" => ok(commands::prefetch_history_impl(state, opt(args, "limit")).await),
+        "proxy_remote_image" => ok(commands::proxy_remote_image_impl(
+            req(args, "url")?,
+            opt(args, "dryRun").unwrap_or(false),
+        )
+        .await),
+        "record_message_security" => ok(commands::record_message_security_impl(
+            state,
+            req(args, "accountDbId")?,
+            req(args, "messageId")?,
+            req(args, "html")?,
+        )),
+        "delete_message_security" => ok(commands::delete_message_security_impl(
+            state,
+            req(args, "accountDbId")?,
+            req(args, "messageId")?,
+        )),
         "security_stats" => ok(commands::security_stats_impl(state)),
-        "add_account" => {
-            ok(commands::add_account_impl(
-                state,
-                req(args, "accountId")?,
-                req(args, "name")?,
-                req(args, "email")?,
-                opt(args, "imapHost"),
-                opt(args, "imapPort"),
-                opt(args, "smtpHost"),
-                opt(args, "smtpPort"),
-                req(args, "auth")?,
-                req(args, "username")?,
-                opt(args, "password"),
-                opt(args, "oauthAccessToken"),
-                opt(args, "oauthRefreshToken"),
-            )
-            .await)
-        }
-        "remove_account" => {
-            ok(commands::remove_account_impl(state, req(args, "accountId")?).await)
-        }
-        "update_account" => {
-            ok(commands::update_account_impl(
-                state,
-                req(args, "accountId")?,
-                opt(args, "name"),
-                opt(args, "email"),
-                opt(args, "imapHost"),
-                opt(args, "imapPort"),
-                opt(args, "smtpHost"),
-                opt(args, "smtpPort"),
-                opt(args, "auth"),
-                opt(args, "username"),
-                opt(args, "password"),
-                opt(args, "oauthAccessToken"),
-                opt(args, "oauthRefreshToken"),
-                opt(args, "signature"),
-            )
-            .await)
-        }
-        "get_account_settings" => {
-            ok(commands::get_account_settings_impl(state, req(args, "accountId")?))
-        }
+        "add_account" => ok(commands::add_account_impl(
+            state,
+            req(args, "accountId")?,
+            req(args, "name")?,
+            req(args, "email")?,
+            opt(args, "imapHost"),
+            opt(args, "imapPort"),
+            opt(args, "smtpHost"),
+            opt(args, "smtpPort"),
+            req(args, "auth")?,
+            req(args, "username")?,
+            opt(args, "password"),
+            opt(args, "oauthAccessToken"),
+            opt(args, "oauthRefreshToken"),
+        )
+        .await),
+        "remove_account" => ok(commands::remove_account_impl(state, req(args, "accountId")?).await),
+        "update_account" => ok(commands::update_account_impl(
+            state,
+            req(args, "accountId")?,
+            opt(args, "name"),
+            opt(args, "email"),
+            opt(args, "imapHost"),
+            opt(args, "imapPort"),
+            opt(args, "smtpHost"),
+            opt(args, "smtpPort"),
+            opt(args, "auth"),
+            opt(args, "username"),
+            opt(args, "password"),
+            opt(args, "oauthAccessToken"),
+            opt(args, "oauthRefreshToken"),
+            opt(args, "signature"),
+        )
+        .await),
+        "get_account_settings" => ok(commands::get_account_settings_impl(
+            state,
+            req(args, "accountId")?,
+        )),
         "sync_now" => ok(commands::sync_now_impl(state, opt(args, "accountId")).await),
-        "retry_outbox" => {
-            ok(commands::retry_outbox_impl(state, req(args, "accountId")?).await)
-        }
+        "retry_outbox" => ok(commands::retry_outbox_impl(state, req(args, "accountId")?).await),
         "create_folder" => {
-            ok(commands::create_folder_impl(state, req(args, "accountId")?, req(args, "name")?).await)
+            ok(
+                commands::create_folder_impl(state, req(args, "accountId")?, req(args, "name")?)
+                    .await,
+            )
         }
         "rename_folder" => {
-            ok(commands::rename_folder_impl(state, req(args, "folderId")?, req(args, "name")?).await)
-        }
-        "delete_folder" => {
-            ok(commands::delete_folder_impl(state, req(args, "folderId")?).await)
-        }
-        "set_folder_subscribed" => {
-            ok(commands::set_folder_subscribed_impl(
-                state,
-                req(args, "folderId")?,
-                req(args, "subscribed")?,
+            ok(
+                commands::rename_folder_impl(state, req(args, "folderId")?, req(args, "name")?)
+                    .await,
             )
-            .await)
         }
-        "provider_hints" => Ok(serde_json::to_value(commands::provider_hints_impl(req(args, "email")?))
-            .unwrap_or(Value::Null)),
+        "delete_folder" => ok(commands::delete_folder_impl(state, req(args, "folderId")?).await),
+        "set_folder_subscribed" => ok(commands::set_folder_subscribed_impl(
+            state,
+            req(args, "folderId")?,
+            req(args, "subscribed")?,
+        )
+        .await),
+        "provider_hints" => Ok(serde_json::to_value(commands::provider_hints_impl(req(
+            args, "email",
+        )?))
+        .unwrap_or(Value::Null)),
         "list_rules" => ok(commands::list_rules_impl(state)),
         "run_rules_now" => ok(commands::run_rules_now_impl(state, opt(args, "accountId")).await),
         _ => Err(format!("unknown command `{cmd}`")),
@@ -394,4 +349,27 @@ async fn main() {
         });
     }
     state.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_line_escapes_unicode_line_separators() {
+        let response = json!({
+            "id": 7,
+            "ok": true,
+            "result": {"html": "before\u{2028}middle\u{2029}after"}
+        });
+        let line = encode_response(&response);
+        assert!(!line.contains('\u{2028}'));
+        assert!(!line.contains('\u{2029}'));
+        assert!(!line.contains('\n'));
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            parsed["result"]["html"],
+            "before\u{2028}middle\u{2029}after"
+        );
+    }
 }

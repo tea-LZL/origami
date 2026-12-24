@@ -134,18 +134,13 @@ pub fn classify_tracker_url(raw: &str) -> Option<String> {
 fn path_has_marker(path: &str, marker: &str) -> bool {
     path.match_indices(marker).any(|(index, _)| {
         let end = index + marker.len();
-        match path[end..].chars().next() {
-            None | Some('/') | Some('.') => true,
-            _ => false,
-        }
+        matches!(path[end..].chars().next(), None | Some('/') | Some('.'))
     })
 }
 
 fn is_remote_url(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("//")
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
 }
 
 fn normalize_url(raw: &str) -> String {
@@ -234,11 +229,12 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 fn dimension_is_pixel(value: &str) -> bool {
-    let first = value.trim().split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("");
-    first
-        .parse::<f32>()
-        .map(|n| n <= 1.0)
-        .unwrap_or(false)
+    let first = value
+        .trim()
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .unwrap_or("");
+    first.parse::<f32>().map(|n| n <= 1.0).unwrap_or(false)
 }
 
 fn style_looks_hidden(style: &str) -> bool {
@@ -254,9 +250,15 @@ fn style_looks_hidden(style: &str) -> bool {
 }
 
 fn is_hidden_image(attrs: &[(String, String)]) -> bool {
-    let width_pixel = attr(attrs, "width").map(dimension_is_pixel).unwrap_or(false);
-    let height_pixel = attr(attrs, "height").map(dimension_is_pixel).unwrap_or(false);
-    let style_hidden = attr(attrs, "style").map(style_looks_hidden).unwrap_or(false);
+    let width_pixel = attr(attrs, "width")
+        .map(dimension_is_pixel)
+        .unwrap_or(false);
+    let height_pixel = attr(attrs, "height")
+        .map(dimension_is_pixel)
+        .unwrap_or(false);
+    let style_hidden = attr(attrs, "style")
+        .map(style_looks_hidden)
+        .unwrap_or(false);
     style_hidden || (width_pixel && height_pixel)
 }
 
@@ -514,7 +516,8 @@ mod tests {
             Some("Tracking pixel")
         );
         assert_eq!(
-            classify_tracker_url("https://www.neteasegamer.com/api/external/track/mail?p=x").as_deref(),
+            classify_tracker_url("https://www.neteasegamer.com/api/external/track/mail?p=x")
+                .as_deref(),
             Some("Tracking pixel")
         );
         assert_eq!(classify_tracker_url("cid:inline"), None);
@@ -552,7 +555,10 @@ mod tests {
             Some("https://example.com/a#frag".to_string())
         );
         assert_eq!(clean_tracking_url("https://example.com/a?id=7"), None);
-        assert_eq!(clean_tracking_url("mailto:user@example.com?utm_source=x"), None);
+        assert_eq!(
+            clean_tracking_url("mailto:user@example.com?utm_source=x"),
+            None
+        );
     }
 
     #[test]

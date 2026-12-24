@@ -14,7 +14,7 @@ depends=(
   'dbus'
   'xdg-utils'
 )
-makedepends=('cargo' 'nodejs' 'npm' 'pnpm' 'git' 'rsync')
+makedepends=('cargo' 'nodejs' 'npm' 'git' 'rsync')
 source=()
 sha256sums=()
 # Rust release profile already enables fat LTO; extra makepkg C LTO breaks
