@@ -1,9 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { conversationCountsThunk } from '@proton/mail/store/counts/conversationCountsSlice';
-import { messageCountsThunk } from '@proton/mail/store/counts/messageCountsSlice';
 import useDrawer from '@proton/components/hooks/drawer/useDrawer';
-import { CacheType } from '@proton/redux-utilities/interface';
 import { APPS } from '@proton/shared/lib/constants';
 import { getInitials } from '@proton/shared/lib/helpers/string';
 
@@ -17,7 +14,7 @@ import {
     setOrigamiDateFilter,
 } from '../adapter';
 import { getAccountAccentColor, ORIGAMI_ACCOUNTS_CHANGED_EVENT } from '../accountsManager';
-import { reset } from '../../store/elements/elementsActions';
+import { refreshOrigamiMailbox } from '../mailboxRefresh';
 import { selectLabelID } from '../../store/elements/elementsSelectors';
 import { useMailDispatch, useMailSelector } from '../../store/hooks';
 
@@ -136,9 +133,7 @@ const OrigamiCalendarPanel = () => {
     }, [range.startKey, range.endKey, refreshTick]);
 
     const refreshMailList = () => {
-        dispatch(reset({ params: { labelID: currentLabelID } }));
-        void dispatch(conversationCountsThunk({ cache: CacheType.None }));
-        void dispatch(messageCountsThunk({ cache: CacheType.None }));
+        refreshOrigamiMailbox(dispatch);
     };
 
     const applyDateFilter = (nextRange = rangeRef.current) => {

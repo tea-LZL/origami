@@ -41,10 +41,6 @@ import MailSidebarListActions from './MailSidebarListActions';
 import MailSidebarSystemFolders from './MailSidebarSystemFolders';
 import SidebarFolders from './SidebarFolders';
 import SidebarLabels from './SidebarLabels';
-import { conversationCountsThunk } from '@proton/mail/store/counts/conversationCountsSlice';
-import { messageCountsThunk } from '@proton/mail/store/counts/messageCountsSlice';
-import { CacheType } from '@proton/redux-utilities/interface';
-
 import {
     getIdentityImage,
     getOrigamiAccountFilter,
@@ -56,9 +52,8 @@ import {
     openOrigamiAccountsManager,
     ORIGAMI_ACCOUNTS_CHANGED_EVENT,
 } from '../../origami/accountsManager';
-import { reset } from '../../store/elements/elementsActions';
-import { selectLabelID } from '../../store/elements/elementsSelectors';
-import { useMailDispatch, useMailSelector } from '../../store/hooks';
+import { refreshOrigamiMailbox } from '../../origami/mailboxRefresh';
+import { useMailDispatch } from '../../store/hooks';
 
 interface Props {
     postItems: ReactNode;
@@ -78,7 +73,6 @@ const MailSidebarList = ({ postItems, collapsed = false, onClickExpandNav }: Pro
     const sidebarRef = useRef<HTMLDivElement>(null);
     const [focusedItem, setFocusedItem] = useState<string | null>(null);
     const dispatch = useMailDispatch();
-    const currentLabelID = useMailSelector(selectLabelID);
     const [accounts, setAccounts] = useState<{ id: string; dbId: string; name: string; email: string }[]>([]);
     const [, setAccountsVersion] = useState(0);
     const {
@@ -112,9 +106,7 @@ const MailSidebarList = ({ postItems, collapsed = false, onClickExpandNav }: Pro
     const handleAccountFilter = (dbId: string) => {
         setAccountFilter(dbId);
         setOrigamiAccountFilter(dbId || null);
-        dispatch(reset({ params: { labelID: currentLabelID } }));
-        void dispatch(conversationCountsThunk({ cache: CacheType.None }));
-        void dispatch(messageCountsThunk({ cache: CacheType.None }));
+        refreshOrigamiMailbox(dispatch);
     };
     const chooseAccount = (dbId: string) => {
         handleAccountFilter(dbId);
@@ -131,10 +123,9 @@ const MailSidebarList = ({ postItems, collapsed = false, onClickExpandNav }: Pro
         ? getInitials(selectedAccount.name || selectedAccount.email)
         : 'A';
     // Live refresh: the adapter's events endpoint stays empty, so poll
-    // folder totals and reset the list element when they change (new
-    // mail synced into the local store by the core engine).
-    const labelIDRef = useRef(currentLabelID);
-    labelIDRef.current = currentLabelID;
+    // folder totals and invalidate the current list when they change (new
+    // mail synced into the local store by the core engine). Invalidation
+    // reloads the list while preserving category, filters, page and open message.
     const fingerprintRef = useRef<string | null>(null);
     useEffect(() => {
         let alive = true;
@@ -149,9 +140,7 @@ const MailSidebarList = ({ postItems, collapsed = false, onClickExpandNav }: Pro
                 }
                 if (fp !== fingerprintRef.current) {
                     fingerprintRef.current = fp;
-                    dispatch(reset({ params: { labelID: labelIDRef.current } }));
-                    void dispatch(conversationCountsThunk({ cache: CacheType.None }));
-                    void dispatch(messageCountsThunk({ cache: CacheType.None }));
+                    refreshOrigamiMailbox(dispatch);
                 }
             } catch {
                 // sidecar unavailable (fixture mode); retry next tick

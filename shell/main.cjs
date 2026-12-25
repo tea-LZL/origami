@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, protocol, net, session, clipboard, shell, nativeTheme, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, protocol, net, session, clipboard, shell, nativeTheme, nativeImage } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -244,6 +244,8 @@ async function fetchSenderLogo(address, size) {
 const E2E = process.argv.includes('--e2e');
 
 let winRef = null;
+let trayRef = null;
+let isQuitting = false;
 
 // ------------------------------------------------------------ desktop icon
 // Two transparent Origami bird variants: light desktop backgrounds use the
@@ -373,6 +375,37 @@ async function runE2E(win) {
     app.quit();
 }
 
+function showMainWindow() {
+    if (!winRef || winRef.isDestroyed()) {
+        createWindow();
+    }
+    if (!winRef) return;
+    if (winRef.isMinimized()) winRef.restore();
+    winRef.show();
+    winRef.focus();
+}
+
+function quitApp() {
+    isQuitting = true;
+    app.quit();
+}
+
+function createTray() {
+    if (trayRef) return trayRef;
+    const tray = new Tray(resolveDesktopIconPath(getDesktopIconMode()));
+    tray.setToolTip('Origami');
+    tray.setContextMenu(
+        Menu.buildFromTemplate([
+            { label: 'Open Origami', click: () => showMainWindow() },
+            { type: 'separator' },
+            { label: 'Quit Origami', click: () => quitApp() },
+        ]),
+    );
+    tray.on('click', () => showMainWindow());
+    trayRef = tray;
+    return tray;
+}
+
 function createWindow() {
     const win = new BrowserWindow({
         width: 1600,
@@ -392,6 +425,13 @@ function createWindow() {
         },
     });
     winRef = win;
+    // Closing the window keeps Origami syncing in the background; quit from
+    // the tray menu (or app.quit) to stop the sidecar and exit.
+    win.on('close', (event) => {
+        if (isQuitting) return;
+        event.preventDefault();
+        win.hide();
+    });
     // Remote message content must only load through the local privacy
     // proxy in the sidecar. Block direct http(s) requests from the app
     // window while leaving main-process net.fetch (sender logos) alone.
@@ -565,11 +605,17 @@ app.whenReady().then(() => {
             }
         }, 120);
     });
+    createTray();
     createWindow();
     applyDesktopIcon(getDesktopIconMode());
 });
 
+app.on('activate', () => showMainWindow());
 app.on('before-quit', () => {
+    isQuitting = true;
     if (child) child.kill();
 });
-app.on('window-all-closed', () => app.quit());
+app.on('window-all-closed', () => {
+    // Tray app: closing the last window must not exit; quit via the tray
+    // menu or an explicit app.quit().
+});

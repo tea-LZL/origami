@@ -98,6 +98,7 @@ jobs:
           bash -n shell/build-frontend.sh
           node --check shell/main.cjs
           node --check shell/preload.cjs
+          node shell/check-tray.cjs
 
       - name: Get pnpm store directory
         id: pnpm-store
