@@ -82,7 +82,7 @@ jobs:
       - name: Install Arch packages
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git curl file openssl rsync xz
+            base-devel git curl file openssl rsync xz libatomic
 
       - uses: actions/checkout@v4
 
@@ -142,7 +142,7 @@ jobs:
       - name: Install Arch packages
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel rust nodejs npm git curl file openssl rsync xz \
+            base-devel rust nodejs npm git curl file openssl rsync xz libatomic \
             webkit2gtk-4.1 gtk3 librsvg libsoup3 libsecret \
             libayatana-appindicator dbus xdg-utils desktop-file-utils \
             electron
