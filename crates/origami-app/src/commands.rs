@@ -1295,7 +1295,17 @@ pub async fn open_attachment(
     let root = app.path().app_cache_dir().map_err(err)?.join("attachments");
     let path = write_attachment_file(&root, &loaded.name, &loaded.mime, index, &loaded.bytes)
         .map_err(err)?;
-    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(err)
+    open::that_detached(&path).map_err(err)
+}
+
+/// Hand a validated external link to the system handler.
+#[tauri::command]
+pub fn open_external_url(url: String) -> CmdResult<()> {
+    let parsed = url::Url::parse(&url).map_err(err)?;
+    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
+        return Err(format!("Unsupported link type: {}", parsed.scheme()));
+    }
+    open::that_detached(parsed.as_str()).map_err(err)
 }
 
 /// Replace a message's flags; immediate when online, queued otherwise.

@@ -250,6 +250,7 @@ export const api = {
     invoke<string>("get_attachment", { folderId, serverUid, index }),
   openAttachment: (folderId: string, serverUid: number, index: number) =>
     invoke<void>("open_attachment", { folderId, serverUid, index }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   storeFlags: (folderId: string, serverUid: number, flags: Flag[]) =>
     invoke<void>("store_flags", { folderId, serverUid, flags }),
   storeFlagsBatch: (

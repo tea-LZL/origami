@@ -1,5 +1,4 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -56,13 +55,14 @@ const mocks = vi.hoisted(() => ({
   setEnvelopeFlag: vi.fn(),
   getAttachment: vi.fn(),
   openAttachment: vi.fn(),
+  openExternalUrl: vi.fn(),
 }));
 
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("./api", () => ({
   api: {
     getAttachment: mocks.getAttachment,
     openAttachment: mocks.openAttachment,
+    openExternalUrl: mocks.openExternalUrl,
   },
 }));
 vi.mock("./stores.svelte", () => mocks);
@@ -332,7 +332,7 @@ describe("MessageView", () => {
   });
 
   it("opens a clicked mail link through the system handler", async () => {
-    vi.mocked(openUrl).mockResolvedValue(undefined);
+    mocks.openExternalUrl.mockResolvedValue(undefined);
     render(MessageView);
     const frame = screen.getByTitle("Email HTML body") as HTMLIFrameElement;
 
@@ -346,7 +346,7 @@ describe("MessageView", () => {
 
     await fireEvent.click(link);
 
-    expect(vi.mocked(openUrl)).toHaveBeenCalledWith("https://example.org/read");
+    expect(mocks.openExternalUrl).toHaveBeenCalledWith("https://example.org/read");
     expect(mocks.app.value.lastError).toBeNull();
   });
 

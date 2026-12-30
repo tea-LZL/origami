@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     app,
     adoptServerDraft,
@@ -396,7 +395,7 @@
     // document's own CSP (`script-src 'none'`) still blocks mail scripts.
     event.preventDefault();
     try {
-      openUrl(normalized).catch((error) => {
+      api.openExternalUrl(normalized).catch((error) => {
         app.value.lastError = `Could not open link: ${String(error)}`;
       });
     } catch (error) {

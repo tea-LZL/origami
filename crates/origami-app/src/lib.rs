@@ -2,11 +2,12 @@ pub mod commands;
 pub mod display_lru;
 mod notifications;
 mod oauth_flow;
+#[cfg(desktop)]
+mod single_instance;
 pub mod state;
 
 use origami_core::model::Flag;
 use tauri::Manager;
-use tauri_plugin_opener::OpenerExt;
 
 #[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -39,11 +40,8 @@ fn is_external_link(url: &url::Url) -> bool {
 }
 
 /// Hand an external link to the system handler; the app webview stays put.
-fn open_external_link<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &url::Url) {
-    match app
-        .opener()
-        .open_url(url.as_str().to_owned(), None::<String>)
-    {
+fn open_external_link(url: &url::Url) {
+    match open::that_detached(url.as_str()) {
         Ok(()) => tracing::info!(%url, "opened external link"),
         Err(error) => tracing::warn!("cannot open external link {url}: {error}"),
     }
@@ -83,14 +81,7 @@ pub fn run() {
         )
         .init();
 
-    let mut builder = tauri::Builder::default();
-
-    #[cfg(desktop)]
-    {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app)
-        }));
-    }
+    let builder = tauri::Builder::default();
 
     builder
         .plugin(
@@ -107,14 +98,16 @@ pub fn run() {
                     // handler, then refuse the navigation so the webview keeps
                     // showing the message.
                     if is_external_link(url) {
-                        open_external_link(webview.app_handle(), url);
+                        open_external_link(url);
                     }
                     false
                 })
                 .build(),
         )
-        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            single_instance::init(app, |app, _args, _cwd| show_main_window(app));
+
             let app_state = state::AppState::new().map_err(|error| {
                 std::io::Error::other(format!("cannot initialize Origami state: {error}"))
             })?;
@@ -371,6 +364,7 @@ pub fn run() {
             commands::adopt_server_draft,
             commands::get_attachment,
             commands::open_attachment,
+            commands::open_external_url,
             commands::store_flags,
             commands::store_flags_batch,
             commands::mark_folder_read,
@@ -426,6 +420,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Origami")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(desktop)]
+                single_instance::destroy(app);
+            }
             // Cover every exit path, not just tray quit: Tauri ends the process
             // with std::process::exit, so this is the last chance to checkpoint.
             if matches!(

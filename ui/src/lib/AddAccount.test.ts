@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
-  openUrl: vi.fn(),
   listFolders: vi.fn(),
   pollAccountErrors: vi.fn(),
   reconnectAccount: vi.fn(),
@@ -18,7 +17,6 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: mocks.openUrl }));
 vi.mock("./stores.svelte", () => ({
   app: mocks.app,
   selectFolder: mocks.selectFolder,
@@ -74,7 +72,6 @@ const microsoftHints = {
 describe("Add account wizard", () => {
   beforeEach(() => {
     mocks.invoke.mockReset();
-    mocks.openUrl.mockReset();
     mocks.selectFolder.mockReset();
     mocks.listFolders.mockReset();
     mocks.pollAccountErrors.mockReset();

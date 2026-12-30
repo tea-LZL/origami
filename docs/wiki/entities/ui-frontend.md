@@ -2,7 +2,7 @@
 title: ui frontend
 type: entity
 status: current
-updated: 2026-09-27
+updated: 2026-12-31
 sources:
   - ui/package.json
   - ui/src/App.svelte
@@ -16,7 +16,8 @@ system in `ui/src/app.css` (this contradicts an older plan tree — see [[known-
 
 ## Dependencies
 
-Runtime: `@tauri-apps/api`, `@tauri-apps/plugin-opener`, `dompurify`.
+Runtime: `@tauri-apps/api`, `dompurify`. External links go through the app's own
+`open_external_url` Tauri command rather than a separate opener plugin.
 Rich text: TipTap (`@tiptap/core`, `@tiptap/pm`, `@tiptap/starter-kit`, currently declared
 under devDependencies).
 Tooling: `vite`, `svelte-check`, `typescript`, `vitest` + Testing Library + jsdom, and

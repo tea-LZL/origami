@@ -2,7 +2,7 @@
 title: UI state and rendering
 type: architecture
 status: current
-updated: 2026-12-13
+updated: 2026-12-31
 sources:
   - ui/src/lib/ComposePane.svelte
   - ui/src/lib/ComposeTabs.svelte
@@ -173,11 +173,11 @@ with **DOMPurify** (a production dependency) and rendered under a restrictive CS
   `allow-scripts` because WebKitGTK drops JS listeners on a script-disabled document;
   the email document keeps its own CSP with `script-src 'none'`, so a mail script still
   cannot run while `MessageView` binds its click interceptor (`allowedLinkHref` then
-  `openUrl`) on the frame document. The Tauri navigation guard is the backstop: `http`,
-  `https`, and `mailto` navigations (keyboard activation, modifier clicks, anything the
-  interceptor misses) are handed to the opener plugin and denied. The sanitizer drops hrefs
-  that are not absolute http/https/mailto so a relative mail link cannot resolve against
-  the app origin;
+  `api.openExternalUrl`, backed by the `open_external_url` command) on the frame document.
+  The Tauri navigation guard is the backstop: `http`, `https`, and `mailto` navigations
+  (keyboard activation, modifier clicks, anything the interceptor misses) are handed to
+  the same system opener helper and denied. The sanitizer drops hrefs that are not absolute
+  http/https/mailto so a relative mail link cannot resolve against the app origin;
 - serve `cid:` through a Tauri custom protocol scoped per message.
 
 Sanitized output is cached per message id and remote-content policy (bounded entry and

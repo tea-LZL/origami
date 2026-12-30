@@ -1,6 +1,5 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import { app, pollAccountErrors, reconnectAccount, selectFolder } from "./stores.svelte";
   import { api } from "./api";
   import OrigamiArtwork from "./OrigamiArtwork.svelte";
@@ -275,7 +274,7 @@
               <button
                 type="button"
                 class="link"
-                onclick={() => openUrl("https://myaccount.google.com/apppasswords")}
+                onclick={() => api.openExternalUrl("https://myaccount.google.com/apppasswords")}
               >
                 myaccount.google.com/apppasswords
               </button>.
