@@ -79,11 +79,15 @@ class FakeTray extends EventEmitter {
     setContextMenu(menu) {
         this.contextMenu = menu;
     }
+    setImage(icon) {
+        this.icon = icon;
+    }
 }
 
 const app = new EventEmitter();
 app.setName = () => {};
 app.getVersion = () => '0.12.2';
+app.getAppPath = () => path.join(__dirname, '..');
 app.getPath = (name) => {
     const dir = path.join(tempHome, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -100,6 +104,9 @@ app.relaunch = () => {
 app.exit = (code) => {
     exitCode = code;
 };
+
+const nativeTheme = new EventEmitter();
+nativeTheme.shouldUseDarkColors = false;
 
 const electronMock = {
     app,
@@ -139,7 +146,7 @@ const electronMock = {
     },
     clipboard: { readText: () => '', writeText() {} },
     shell: { openExternal: () => Promise.resolve() },
-    nativeTheme: { shouldUseDarkColors: false },
+    nativeTheme,
     nativeImage: {
         createFromBuffer: () => ({ isEmpty: () => true }),
         createFromBitmap: () => ({ toPNG: () => Buffer.alloc(0) }),
@@ -217,7 +224,32 @@ async function run() {
 
     assert.strictEqual(trays.length, 1, 'expected one tray icon');
     const tray = trays[0];
+    const desktopEntry = path.join(
+        app.getPath('home'),
+        '.local',
+        'share',
+        'applications',
+        'origami.desktop',
+    );
+    const desktopIconPath = (mode) =>
+        path.join(app.getPath('home'), '.local', 'share', 'origami', 'desktop-icons', `origami-${mode}.png`);
     assert.ok(fs.existsSync(tray.icon), `tray icon must exist: ${tray.icon}`);
+    assert.strictEqual(path.basename(tray.icon), 'origami-icon-light.png');
+    assert.ok(fs.existsSync(desktopEntry), 'startup must create a desktop entry');
+    assert.match(fs.readFileSync(desktopEntry, 'utf8'), new RegExp(`^Icon=${desktopIconPath('light')}$`, 'm'));
+
+    nativeTheme.shouldUseDarkColors = true;
+    nativeTheme.emit('updated');
+    assert.strictEqual(path.basename(tray.icon), 'origami-icon-dark.png');
+    assert.match(fs.readFileSync(desktopEntry, 'utf8'), new RegExp(`^Icon=${desktopIconPath('dark')}$`, 'm'));
+
+    await ipcHandlers.get('origami:set-desktop-icon')({}, 'light');
+    assert.strictEqual(path.basename(tray.icon), 'origami-icon-light.png');
+    assert.match(fs.readFileSync(desktopEntry, 'utf8'), new RegExp(`^Icon=${desktopIconPath('light')}$`, 'm'));
+    nativeTheme.shouldUseDarkColors = false;
+    nativeTheme.emit('updated');
+    assert.strictEqual(path.basename(tray.icon), 'origami-icon-light.png', 'saved icon choice must win over theme');
+
     assert.strictEqual(tray.tooltip, 'Origami');
     assert.ok(tray.contextMenu, 'tray needs a context menu');
     const items = tray.contextMenu.template;

@@ -15,6 +15,8 @@ import {
   type StoredComposerDraft,
 } from "./api";
 import { withUnreadToken } from "./searchHighlight";
+import { parseRecipientList } from "./recipients";
+import { isValidImapKeyword, normalizeKeyword } from "./keywords";
 import { mergeThreadMembers, threadKey } from "./threads";
 import { createPrefetcher } from "./prefetch";
 import { perfMark, perfMeasure } from "./perf";
@@ -1683,9 +1685,19 @@ export async function markFolderAsRead(folder: Mailbox) {
 }
 
 export async function setSelectedKeyword(rawKeyword: string, enabled: boolean) {
-  const keyword = rawKeyword.trim().replaceAll(/\s+/g, "-");
+  // Removing an existing server/legacy tag must target the exact stored
+  // keyword even if it predates the stricter atom validation.
+  const keyword = enabled ? normalizeKeyword(rawKeyword) : rawKeyword.trim();
+  if (!keyword) return;
+  if (enabled && !isValidImapKeyword(keyword)) {
+    patch({
+      lastError:
+        "Tag names may only use ASCII letters, numbers, and punctuation without spaces, parentheses, %, *, ], quotes, or backslashes.",
+    });
+    return;
+  }
   const selected = new Set(app.value.selectedMessageIds);
-  if (!keyword || selected.size === 0) return;
+  if (selected.size === 0) return;
   const targets = selectedTargets();
   const nextKeywords = (envelope: Envelope): string[] => enabled
     ? Array.from(new Set([...envelope.keywords, keyword]))
@@ -2300,10 +2312,16 @@ export async function restoreComposerSessions(): Promise<void> {
   });
 }
 
+function accountIdForMailbox(mailboxId: string | null | undefined): string | null {
+  if (!mailboxId) return null;
+  return app.value.folders.find((item) => item.id === mailboxId)?.accountId ?? null;
+}
+
 export function openComposer(
   draft?: Partial<ComposerSession["draft"]>,
   threading?: Partial<ComposerSession["threading"]>,
   attachments: ComposerAttachment[] = [],
+  accountDbId: string | null = null,
 ) {
   if (app.value.accounts.length === 0) {
     patch({ lastNotice: "Add an account before composing a message." });
@@ -2314,7 +2332,10 @@ export function openComposer(
     return;
   }
   const folder = app.value.folders.find((item) => item.id === app.value.selectedFolderId);
-  const account = app.value.accounts.find((item) => item.dbId === folder?.accountId)
+  const account = (accountDbId
+    ? app.value.accounts.find((item) => item.dbId === accountDbId)
+    : undefined)
+    ?? app.value.accounts.find((item) => item.dbId === folder?.accountId)
     ?? app.value.accounts[0];
   const restored = { ...blankDraft(), ...(draft ?? {}) };
   const signature = account?.signature ?? null;
@@ -2512,7 +2533,7 @@ export async function openReplyComposer(mode: "reply" | "replyAll") {
     inReplyTo: message.headers.messageId,
     references: [...message.headers.references, ...(message.headers.messageId ? [message.headers.messageId] : [])],
     answered: origin,
-  });
+  }, [], accountIdForMailbox(message.envelope.mailboxId));
   if (quote.skipped > 0) {
     patch({
       lastNotice: `${quote.skipped} inline part${quote.skipped === 1 ? "" : "s"} could not be quoted`,
@@ -2545,7 +2566,12 @@ export async function forwardMessage(): Promise<void> {
       flags: [...message.envelope.flags],
       keywords: [...message.envelope.keywords],
     }));
-    openComposer({ subject, html }, { forwarded: origin }, attachments as ForwardAttachment[]);
+    openComposer(
+      { subject, html },
+      { forwarded: origin },
+      attachments as ForwardAttachment[],
+      accountIdForMailbox(message.envelope.mailboxId),
+    );
     if (skipped > 0) {
       patch({
         lastNotice: `${skipped} part${skipped === 1 ? "" : "s"} could not be included in the forward`,
@@ -2580,7 +2606,12 @@ export async function forwardAsAttachment(envelope?: Envelope): Promise<void> {
       size: base64ByteLength(dataBase64),
       dataBase64,
     };
-    openComposer({ subject }, { forwarded: origin }, [attachment]);
+    openComposer(
+      { subject },
+      { forwarded: origin },
+      [attachment],
+      accountIdForMailbox(target.mailboxId),
+    );
   } catch (error) {
     patch({ lastError: `Could not attach the message: ${String(error)}` });
   }
@@ -2649,7 +2680,16 @@ export async function flushComposerSave(id: string): Promise<void> {
     return;
   }
   if (composerIsBlank(session)) {
+    const syncTimer = composerSyncTimers.get(id);
+    if (syncTimer !== undefined) {
+      clearTimeout(syncTimer);
+      composerSyncTimers.delete(id);
+    }
     session.saveState = "idle";
+    session.syncState = "local";
+    session.lastSavedAt = null;
+    session.lastSyncedHash = null;
+    await api.deleteComposerDraft(id).catch(() => {});
     return;
   }
   // No pending timer and nothing new since the last save: calling flush from
@@ -2759,13 +2799,15 @@ function clearHeldSend(id: string) {
 function composerRecipients(
   session: ComposerSession,
 ): { to: string[]; cc: string[]; bcc: string[] } | string {
-  const parse = (value: string) => value.split(/[,\s]+/).filter(Boolean);
-  const to = parse(session.draft.to);
-  const cc = parse(session.draft.cc);
-  const bcc = parse(session.draft.bcc);
-  const invalid = [...to, ...cc, ...bcc]
-    .find((address) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address));
-  if (invalid) return `invalid recipient: ${invalid}`;
+  const parse = (value: string) => parseRecipientList(value);
+  const toEntries = parse(session.draft.to);
+  const ccEntries = parse(session.draft.cc);
+  const bccEntries = parse(session.draft.bcc);
+  const invalid = [...toEntries, ...ccEntries, ...bccEntries].find((entry) => !entry.valid);
+  if (invalid) return `invalid recipient: ${invalid.raw}`;
+  const to = toEntries.map((entry) => entry.addr);
+  const cc = ccEntries.map((entry) => entry.addr);
+  const bcc = bccEntries.map((entry) => entry.addr);
   if (to.length === 0 && cc.length === 0 && bcc.length === 0) {
     return "add at least one recipient";
   }

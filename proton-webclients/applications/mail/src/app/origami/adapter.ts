@@ -1140,7 +1140,7 @@ function filterByAccount(state: BridgeState, envs: OrigamiEnvelope[]): OrigamiEn
 interface CategoryOverrides {
     messages: Map<string, CategoryLabelId>;
     threads: Map<string, CategoryLabelId>;
-    senders: Map<string, CategoryLabelId>;
+    subjects: Map<string, CategoryLabelId>;
 }
 
 interface BridgeState {
@@ -1183,6 +1183,12 @@ const SYSTEM_LABELS: Record<string, { id: string; name: string; role: string }> 
 const ALL_DRAFTS_ID = '1';
 const ALL_SENT_ID = '2';
 const ALL_MAIL_ID = '5';
+const ALL_MAIL_MEMBER_LABELS = [
+    SYSTEM_LABELS.Inbox.id,
+    SYSTEM_LABELS.Archive.id,
+    SYSTEM_LABELS.Sent.id,
+    SYSTEM_LABELS.Drafts.id,
+];
 const STARRED_ID = '10';
 
 const CATEGORY_PRIMARY_ID = '24';
@@ -1322,7 +1328,18 @@ const CATEGORY_TRANSACTIONAL_PATTERNS = [
 ];
 
 function emptyCategoryOverrides(): CategoryOverrides {
-    return { messages: new Map(), threads: new Map(), senders: new Map() };
+    return { messages: new Map(), threads: new Map(), subjects: new Map() };
+}
+
+function normalizeCategorySubject(subject: string): string {
+    return subject.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function categorySubjectRuleKey(accountId: string, sender: string, subject: string): string | null {
+    const senderAddr = sender.trim().toLowerCase();
+    const normalizedSubject = normalizeCategorySubject(subject);
+    if (!senderAddr || !normalizedSubject) return null;
+    return `${accountId}:${senderAddr}|${normalizedSubject}`;
 }
 
 function parseCategoryOverrides(rows: any[]): CategoryOverrides {
@@ -1340,7 +1357,7 @@ function parseCategoryOverrides(rows: any[]): CategoryOverrides {
         if (!category) continue;
         if (scope === 'message') overrides.messages.set(String(key), category);
         else if (scope === 'thread') overrides.threads.set(String(key), category);
-        else if (scope === 'sender') overrides.senders.set(String(key).toLowerCase(), category);
+        else if (scope === 'subject') overrides.subjects.set(String(key), category);
     }
     return overrides;
 }
@@ -1348,6 +1365,22 @@ function parseCategoryOverrides(rows: any[]): CategoryOverrides {
 async function refreshCategoryOverrides(state: BridgeState) {
     const rows: any[] = (await invoke('category_overrides').catch(() => [])) ?? [];
     state.categoryOverrides = parseCategoryOverrides(rows);
+}
+
+export const ORIGAMI_CATEGORY_OVERRIDES_EVENT = 'origami:category-overrides-changed';
+
+export function notifyOrigamiCategoryOverridesChanged() {
+    try {
+        window.dispatchEvent(new Event(ORIGAMI_CATEGORY_OVERRIDES_EVENT));
+    } catch {
+        // window unavailable (should not happen in renderer)
+    }
+}
+
+export async function refreshOrigamiCategoryOverrides() {
+    const state = await loadState();
+    await refreshCategoryOverrides(state);
+    notifyOrigamiCategoryOverridesChanged();
 }
 
 function categoryForEnvelope(state: BridgeState, env: OrigamiEnvelope): CategoryLabelId {
@@ -1365,12 +1398,15 @@ function categoryForEnvelope(state: BridgeState, env: OrigamiEnvelope): Category
             const threadOverride = state.categoryOverrides.threads.get(`${accountId}:${env.threadId}`);
             if (threadOverride) return threadOverride;
         }
-    }
-    if (state.categoryOverrides.senders.size > 0) {
-        const senderAddr = env.from[0]?.addr?.toLowerCase();
-        if (senderAddr) {
-            const senderOverride = state.categoryOverrides.senders.get(senderAddr);
-            if (senderOverride) return senderOverride;
+        if (state.categoryOverrides.subjects.size > 0) {
+            const senderAddr = env.from[0]?.addr;
+            if (senderAddr) {
+                const subjectKey = categorySubjectRuleKey(accountId, senderAddr, env.subject);
+                const subjectOverride = subjectKey
+                    ? state.categoryOverrides.subjects.get(subjectKey)
+                    : undefined;
+                if (subjectOverride) return subjectOverride;
+            }
         }
     }
     const text = `${env.from.map((f) => `${f.name ?? ''} ${f.addr}`).join(' ')} ${env.subject}`.toLowerCase();
@@ -1550,6 +1586,9 @@ function labelsForEnvelope(state: BridgeState, env: OrigamiEnvelope) {
     for (const source of env.sources) {
         const labelId = state.labelByMailboxId.get(source.mailboxId);
         if (labelId) ids.add(labelId);
+    }
+    if (ALL_MAIL_MEMBER_LABELS.some((labelId) => ids.has(labelId))) {
+        ids.add(ALL_MAIL_ID);
     }
     if (env.flags.includes('Flagged')) ids.add(STARRED_ID);
     if (ids.size === 0) {
@@ -1805,8 +1844,11 @@ function totalForLabel(state: BridgeState, labelId: string, unreadOnly: boolean)
 }
 
 function folderIdsForListLabel(state: BridgeState, labelId: string): string[] {
-    const resolvedLabel = labelId === ALL_MAIL_ID ? '0' : labelId;
-    return (state.mailboxByLabelId.get(resolvedLabel) ?? []).filter((folderId) => {
+    const resolvedLabels = labelId === ALL_MAIL_ID ? ALL_MAIL_MEMBER_LABELS : [labelId];
+    const folderIds = new Set(
+        resolvedLabels.flatMap((resolvedLabel) => state.mailboxByLabelId.get(resolvedLabel) ?? [])
+    );
+    return [...folderIds].filter((folderId) => {
         if (!accountFilterDbId) return true;
         return state.folders.some((folder) => folder.id === folderId && folder.accountId === accountFilterDbId);
     });
@@ -1880,6 +1922,7 @@ async function totalForListLabel(
     filters: ListFilters,
 ): Promise<number> {
     if (
+        labelId !== ALL_MAIL_ID &&
         !dateFilter &&
         !filters.unreadOnly &&
         !filters.readOnly &&
@@ -2023,14 +2066,26 @@ function countsFor(state: BridgeState) {
 async function countsWithCategories(state: BridgeState) {
     const base = countsFor(state).filter((row) => !CATEGORY_LABEL_ID_SET.has(row.LabelID));
     const folderIds = folderIdsForListLabel(state, SYSTEM_LABELS.Inbox.id);
-    const rows = (await invoke('category_counts', { folderIds }).catch(() => [])) ?? [];
-    for (const row of rows) {
+    const allMailFolderIds = folderIdsForListLabel(state, ALL_MAIL_ID);
+    const [rows, allMailTotal, allMailUnread] = await Promise.all([
+        invoke('category_counts', { folderIds }).catch(() => []),
+        invoke('count_label_envelopes', { folderIds: allMailFolderIds }).catch(() => null),
+        invoke('count_label_envelopes', { folderIds: allMailFolderIds, unreadOnly: true }).catch(() => null),
+    ]);
+    for (const row of (rows ?? []) as any[]) {
         if (!Array.isArray(row)) continue;
         base.push({
             LabelID: String(row[0]),
             Total: Number(row[1]) || 0,
             Unread: Number(row[2]) || 0,
         });
+    }
+    if (typeof allMailTotal === 'number') {
+        const allMail = base.find((row) => row.LabelID === ALL_MAIL_ID);
+        if (allMail) {
+            allMail.Total = allMailTotal;
+            allMail.Unread = typeof allMailUnread === 'number' ? allMailUnread : allMail.Unread;
+        }
     }
     return base;
 }
@@ -2044,6 +2099,114 @@ function logRoute(route: string) {
     // Counts poll constantly and would drown out real errors.
     if (route.includes('/count')) return;
     if (requestLog.length < 600) requestLog.push(route);
+}
+
+const undoRegistry = new Map<string, () => Promise<void>>();
+let undoSequence = 0;
+
+function registerUndo(undo: () => Promise<void>): string {
+    const token = `origami-undo-${Date.now()}-${++undoSequence}`;
+    undoRegistry.set(token, undo);
+    if (undoRegistry.size > 500) {
+        const oldest = undoRegistry.keys().next().value;
+        if (oldest) undoRegistry.delete(oldest);
+    }
+    return token;
+}
+
+interface EnvelopeSnapshot {
+    id: string;
+    mailboxId: string;
+    sources: OrigamiSource[];
+    flags: string[];
+}
+
+function snapshotEnvelopes(envs: OrigamiEnvelope[]): EnvelopeSnapshot[] {
+    return envs.map((env) => ({
+        id: env.id,
+        mailboxId: env.mailboxId,
+        sources: env.sources.map((source) => ({ ...source })),
+        flags: [...env.flags],
+    }));
+}
+
+async function restoreEnvelopeSnapshots(state: BridgeState, snapshots: EnvelopeSnapshot[]) {
+    const moveRoutes = new Map<
+        string,
+        { from: string; to: string; items: { snapshot: EnvelopeSnapshot; uid: number }[] }
+    >();
+    for (const snapshot of snapshots) {
+        const env = state.envelopeById.get(snapshot.id);
+        const target = snapshot.sources[0];
+        if (!env || !target) continue;
+        const current = env.sources[0];
+        if (!current || current.mailboxId === target.mailboxId) continue;
+        const key = `${current.mailboxId}\u0000${target.mailboxId}`;
+        const route = moveRoutes.get(key) ?? {
+            from: current.mailboxId,
+            to: target.mailboxId,
+            items: [],
+        };
+        route.items.push({ snapshot, uid: current.serverUid });
+        moveRoutes.set(key, route);
+    }
+
+    const restoredUids = new Map<string, number>();
+    for (const route of moveRoutes.values()) {
+        const serverUids = route.items.map((item) => item.uid);
+        let mapping: any = null;
+        try {
+            mapping = await invoke('move_messages', {
+                folderId: route.from,
+                destinationFolderId: route.to,
+                serverUids,
+            });
+        } catch (error) {
+            logRoute(`undo move_messages failed ${route.from} -> ${route.to}: ${String(error)}`);
+        }
+        const uidMap = new Map<number, number>();
+        if (Array.isArray(mapping)) {
+            for (const pair of mapping) {
+                if (Array.isArray(pair) && pair.length >= 2) {
+                    uidMap.set(Number(pair[0]), Number(pair[1]));
+                }
+            }
+        }
+        route.items.forEach((item, index) => {
+            const nextUid = uidMap.get(serverUids[index]);
+            if (nextUid) restoredUids.set(item.snapshot.id, nextUid);
+        });
+    }
+
+    for (const snapshot of snapshots) {
+        const env = state.envelopeById.get(snapshot.id);
+        if (!env) continue;
+        const flagsChanged =
+            env.flags.length !== snapshot.flags.length ||
+            env.flags.some((flag) => !snapshot.flags.includes(flag)) ||
+            snapshot.flags.some((flag) => !env.flags.includes(flag));
+        const restoredUid = restoredUids.get(snapshot.id);
+        env.sources = snapshot.sources.map((source, index) => ({
+            mailboxId: source.mailboxId,
+            serverUid: index === 0 && restoredUid ? restoredUid : source.serverUid,
+        }));
+        env.mailboxId = snapshot.mailboxId;
+        env.flags = [...snapshot.flags];
+        if (flagsChanged) {
+            for (const source of env.sources) {
+                try {
+                    await invoke('store_flags', {
+                        folderId: source.mailboxId,
+                        serverUid: source.serverUid,
+                        flags: env.flags,
+                    });
+                } catch {
+                    // fixture mode
+                }
+            }
+        }
+    }
+    await refreshFolders(state);
 }
 
 /** Re-read folders from the core and rebuild label maps (after CRUD). */
@@ -2066,9 +2229,74 @@ async function refreshFolders(state: BridgeState) {
     }
 }
 
+function responsesFor(ids: string[], undoToken?: string) {
+    return {
+        Responses: ids.map((ID) => ({ Response: { Code: 1000, ID } })),
+        ...(undoToken ? { UndoToken: { Token: undoToken } } : {}),
+    };
+}
+
+function emptyEventPayload() {
+    return {
+        More: false,
+        Refresh: false,
+        EventID: 'origami-0',
+        Users: [],
+        Addresses: [],
+        UserSettings: [],
+        Organizations: [],
+        OrganizationSettings: [],
+        OrganizationEntitlements: [],
+        Subscriptions: [],
+        MemberEntitlements: [],
+        Members: [],
+        GroupMembers: [],
+        Domains: [],
+        PaymentsMethods: [],
+        UserInvitations: [],
+        Sso: [],
+        Groups: [],
+        Imports: [],
+        ImportReports: [],
+        ImporterSyncs: [],
+        Invoices: [],
+        OutgoingDelegatedAccess: [],
+        IncomingDelegatedAccess: [],
+        GroupOwners: [],
+        AuthDevices: [],
+        MemberAuthDevices: [],
+        LumoCredits: [],
+        SessionVerification: [],
+        MailSettings: [],
+        Labels: [],
+        Filters: [],
+        IncomingForwardings: [],
+        OutgoingForwardings: [],
+        Contacts: [],
+        ContactEmails: [],
+        Calendars: [],
+        CalendarMembers: [],
+        CalendarUserSettings: [],
+    };
+}
+
 async function handleRoute(method: string, path: string, query: URLSearchParams, body: any): Promise<any> {
     const state = await loadState();
     const seg = path.split('/').filter(Boolean);
+
+    if (path === 'mail/v4/undoactions' && method === 'POST') {
+        const token = String(body?.Token ?? '');
+        const undo = undoRegistry.get(token);
+        if (!undo) return { Code: 2001, Error: 'Undo token expired or unknown' };
+        undoRegistry.delete(token);
+        try {
+            await undo();
+            return {};
+        } catch (error) {
+            logRoute(`undo failed ${String(error)}`);
+            return { Code: 2001, Error: String(error) };
+        }
+    }
 
     // Users / settings / addresses (bootstrap preloads)
     if (path.endsWith('core/v4/users') || path.endsWith('core/v4/users/me')) {
@@ -2417,6 +2645,8 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         // in their source folder after a bogus successful move response.
         if (isCategory || isLocalLabel || isCustomFolder) {
             if (isCategory && !path.endsWith('/unlabel')) {
+                const previousRows: [string, string, string][] =
+                    (await invoke('category_overrides').catch(() => [])) ?? [];
                 const isConversation = path.includes('/conversations/');
                 const entries: { folderId: string; serverUid: number; conversationId?: string }[] = [];
                 const seen = new Set<string>();
@@ -2440,10 +2670,19 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                 if (entries.length > 0) {
                     await invoke('set_category_overrides', { entries, category: labelId });
                     await refreshCategoryOverrides(state);
+                    notifyOrigamiCategoryOverridesChanged();
                 }
-                return {};
+                const token = registerUndo(async () => {
+                    await invoke('replace_category_overrides', { rows: previousRows });
+                    await refreshCategoryOverrides(state);
+                    notifyOrigamiCategoryOverridesChanged();
+                });
+                return responsesFor(ids, token);
             }
             if (isLocalLabel) {
+                const previousAssignments = Object.fromEntries(
+                    Object.entries(state.labelAssignments).map(([key, value]) => [key, [...value]])
+                );
                 const set = new Set(state.labelAssignments[labelId] ?? []);
                 if (path.endsWith('/unlabel')) {
                     for (const id of ids) set.delete(id);
@@ -2452,7 +2691,11 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                 }
                 state.labelAssignments[labelId] = [...set];
                 setOrigamiPref('label-assignments', state.labelAssignments);
-                return {};
+                const token = registerUndo(async () => {
+                    state.labelAssignments = previousAssignments;
+                    setOrigamiPref('label-assignments', previousAssignments);
+                });
+                return responsesFor(ids, token);
             }
             if (isCustomFolder) {
                 // Fall through so custom folders use a real IMAP move.
@@ -2557,53 +2800,13 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         if (path.endsWith('/latest')) {
             return { EventID: 'origami-0' };
         }
-        // Long-poll like the real backend: hold the request so the
-        // event loop (and counts refreshes it triggers) stay quiet.
+        // Background polling stays quiet, but explicit refreshes (event
+        // manager call() after an action or undo) must finish immediately.
+        if (query.get('Trigger') !== 'Timer') {
+            return emptyEventPayload();
+        }
         await new Promise((r) => setTimeout(r, 15000));
-        // V6 event responses: every collection field present as an
-        // empty array (= no changes). null crashes subscribers that
-        // iterate the collection directly (contacts listener).
-        return {
-            More: false,
-            Refresh: false,
-            EventID: 'origami-0',
-            Users: [],
-            Addresses: [],
-            UserSettings: [],
-            Organizations: [],
-            OrganizationSettings: [],
-            OrganizationEntitlements: [],
-            Subscriptions: [],
-            MemberEntitlements: [],
-            Members: [],
-            GroupMembers: [],
-            Domains: [],
-            PaymentsMethods: [],
-            UserInvitations: [],
-            Sso: [],
-            Groups: [],
-            Imports: [],
-            ImportReports: [],
-            ImporterSyncs: [],
-            Invoices: [],
-            OutgoingDelegatedAccess: [],
-            IncomingDelegatedAccess: [],
-            GroupOwners: [],
-            AuthDevices: [],
-            MemberAuthDevices: [],
-            LumoCredits: [],
-            SessionVerification: [],
-            MailSettings: [],
-            Labels: [],
-            Filters: [],
-            IncomingForwardings: [],
-            OutgoingForwardings: [],
-            Contacts: [],
-            ContactEmails: [],
-            Calendars: [],
-            CalendarMembers: [],
-            CalendarUserSettings: [],
-        };
+        return emptyEventPayload();
     }
     if (path.includes('core/v4/features') && method === 'GET') {
         const requested = (query.get('Code') ?? '')
@@ -2847,7 +3050,6 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     // labels as moves; custom Origami folders are exposed as labels.
     // Each handler mutates cached envelopes (fixture fidelity) and
     // invokes the matching Origami command per source, best-effort.
-    const responsesFor = (ids: string[]) => ({ Responses: ids.map((ID) => ({ Response: { Code: 1000, ID } })) });
     const resolveEnvelopes = (ids: string[]): OrigamiEnvelope[] => {
         const out: OrigamiEnvelope[] = [];
         for (const id of ids) {
@@ -2903,12 +3105,20 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         let changed = false;
         for (const route of routes.values()) {
             let moved = false;
+            const movedUids = new Map<number, number>();
             try {
-                await invoke('move_messages', {
+                const mapping = await invoke('move_messages', {
                     folderId: route.folderId,
                     destinationFolderId: route.destMailboxId,
                     serverUids: route.serverUids,
                 });
+                if (Array.isArray(mapping)) {
+                    for (const pair of mapping) {
+                        if (Array.isArray(pair) && pair.length >= 2) {
+                            movedUids.set(Number(pair[0]), Number(pair[1]));
+                        }
+                    }
+                }
                 moved = true;
             } catch (error) {
                 logRoute(`move_messages failed ${route.folderId} -> ${route.destMailboxId}: ${String(error)}`);
@@ -2918,7 +3128,12 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             for (const env of route.envs) {
                 const first = env.sources[0];
                 if (!first) continue;
-                env.sources = [{ mailboxId: route.destMailboxId, serverUid: first.serverUid }];
+                env.sources = [
+                    {
+                        mailboxId: route.destMailboxId,
+                        serverUid: movedUids.get(first.serverUid) ?? first.serverUid,
+                    },
+                ];
                 env.mailboxId = route.destMailboxId;
             }
             changed = true;
@@ -2971,6 +3186,7 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         const allLocalDrafts = kind === 'messages' && action === 'delete' && ids.length > 0 && ids.every((i) => state.localDrafts.has(i));
         if (!allLocalDrafts) {
             const envs = resolveEnvelopes(ids);
+            const snapshots = snapshotEnvelopes(envs);
             if (action === 'read') await applyFlags(envs, ['Seen'], []);
             else if (action === 'unread') await applyFlags(envs, [], ['Seen']);
             else if (action === 'label') {
@@ -2985,7 +3201,11 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             } else if (action === 'delete') {
                 await applyDelete(envs, labelID === '3');
             }
-            return responsesFor(ids);
+            const permanentDelete = action === 'delete' && labelID === '3';
+            const token = permanentDelete
+                ? undefined
+                : registerUndo(() => restoreEnvelopeSnapshots(state, snapshots));
+            return responsesFor(ids, token);
         }
     }
     if (path === 'mail/v4/messages/empty' && method === 'DELETE') {

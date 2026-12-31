@@ -44,6 +44,7 @@ import SidebarLabels from './SidebarLabels';
 import {
     getIdentityImage,
     getOrigamiAccountFilter,
+    ORIGAMI_CATEGORY_OVERRIDES_EVENT,
     origamiInvoke,
     setOrigamiAccountFilter,
 } from '../../origami/adapter';
@@ -153,6 +154,12 @@ const MailSidebarList = ({ postItems, collapsed = false, onClickExpandNav }: Pro
             clearInterval(timer);
         };
     }, [dispatch]);
+    useEffect(() => {
+        const onCategoryRulesChanged = () => refreshOrigamiMailbox(dispatch);
+        window.addEventListener(ORIGAMI_CATEGORY_OVERRIDES_EVENT, onCategoryRulesChanged);
+        return () => window.removeEventListener(ORIGAMI_CATEGORY_OVERRIDES_EVENT, onCategoryRulesChanged);
+    }, [dispatch]);
+
     const [foldersUI, setFoldersUI] = useState<Folder[]>([]);
     const foldersTreeview = useMemo(() => buildTreeview(foldersUI), [foldersUI]);
     const { applyLabelsToAll, applyLabelsToAllModal } = useApplyLabelsToAll();

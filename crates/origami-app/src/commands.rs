@@ -16,7 +16,7 @@ use origami_core::rules::{Rule, RuleAction};
 use origami_core::verification_code::{extract_verification_code, VerificationCode};
 use origami_core::MailBackend;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -535,6 +535,28 @@ pub fn set_category_overrides_impl(
         .map_err(err)
 }
 
+pub fn replace_category_overrides_impl(
+    state: &AppState,
+    rows: Vec<(String, String, String)>,
+) -> CmdResult<u64> {
+    state.store.replace_category_overrides(&rows).map_err(err)
+}
+
+pub fn delete_category_override_impl(
+    state: &AppState,
+    scope: String,
+    key: String,
+) -> CmdResult<u64> {
+    state
+        .store
+        .delete_category_override(&scope, &key)
+        .map_err(err)
+}
+
+pub fn clear_category_overrides_impl(state: &AppState) -> CmdResult<u64> {
+    state.store.clear_category_overrides().map_err(err)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountDateCountDto {
@@ -815,6 +837,18 @@ async fn load_parsed_message(
     server_uid: u32,
 ) -> CmdResult<ParsedMessage> {
     let key = display_key(folder_id, server_uid);
+    let initial_hash = state.store.blob_hash(folder_id, server_uid).map_err(err)?;
+    let usable_hash = match initial_hash.as_deref() {
+        Some(hash) if state.engine.blobs().contains(hash) => Some(hash.to_string()),
+        Some(_) => {
+            state
+                .store
+                .clear_blob_hash(folder_id, server_uid)
+                .map_err(err)?;
+            None
+        }
+        None => None,
+    };
     if let Some(parsed) = state.display_lru.lock().unwrap().get(&key) {
         return Ok(parsed);
     }
@@ -837,7 +871,7 @@ async fn load_parsed_message(
 
         let (account_config_id, _account_db_id, mailbox) =
             state.resolve_folder(folder_id).map_err(err)?;
-        match state.store.blob_hash(folder_id, server_uid).map_err(err)? {
+        match usable_hash {
             Some(hash) => {
                 let raw = state.engine.blobs().get(&hash).map_err(err)?;
                 state
@@ -964,8 +998,8 @@ async fn raw_message(
     let (account_config_id, _account_db_id, mailbox) =
         state.resolve_folder(folder_id).map_err(err)?;
     let hash = match state.store.blob_hash(folder_id, server_uid).map_err(err)? {
-        Some(hash) => hash,
-        None => {
+        Some(hash) if state.engine.blobs().contains(&hash) => hash,
+        _ => {
             let backend = state.backend(&account_config_id).await.map_err(err)?;
             state
                 .engine
@@ -1142,18 +1176,27 @@ async fn load_attachment(
         .clone()
         .unwrap_or_else(|| format!("attachment-{attachment_index}"));
     let mime = attachment.mime.clone();
-    let bytes = if let Some(hash) = state.store.blob_hash(folder_id, server_uid).map_err(err)? {
-        let raw = state.engine.blobs().get(&hash).map_err(err)?;
-        origami_core::message::attachment_bytes_at_path(&raw, &part_path)
-            .or_else(|| origami_core::message::attachment_bytes(&raw, attachment_index))
-            .ok_or("attachment not found")?
-    } else {
-        let backend = state.backend(&account_config_id).await.map_err(err)?;
-        origami_core::sync::with_network_timeout(
-            backend.fetch_attachment_section(&mailbox, server_uid, &part_path),
-        )
-        .await
-        .map_err(err)?
+    let bytes = match state.store.blob_hash(folder_id, server_uid).map_err(err)? {
+        Some(hash) if state.engine.blobs().contains(&hash) => {
+            let raw = state.engine.blobs().get(&hash).map_err(err)?;
+            origami_core::message::attachment_bytes_at_path(&raw, &part_path)
+                .or_else(|| origami_core::message::attachment_bytes(&raw, attachment_index))
+                .ok_or("attachment not found")?
+        }
+        stale => {
+            if stale.is_some() {
+                state
+                    .store
+                    .clear_blob_hash(folder_id, server_uid)
+                    .map_err(err)?;
+            }
+            let backend = state.backend(&account_config_id).await.map_err(err)?;
+            origami_core::sync::with_network_timeout(
+                backend.fetch_attachment_section(&mailbox, server_uid, &part_path),
+            )
+            .await
+            .map_err(err)?
+        }
     };
     Ok(LoadedAttachment { name, mime, bytes })
 }
@@ -1473,6 +1516,15 @@ pub async fn store_keywords_batch(
 ) -> CmdResult<()> {
     let (account_config_id, account_db_id, mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
+    if let Some(invalid) = updates
+        .iter()
+        .flat_map(|update| update.keywords.iter())
+        .find(|keyword| !origami_core::rules::is_valid_imap_keyword(keyword))
+    {
+        return Err(format!(
+            "invalid tag `{invalid}`: tags may only use ASCII letters, numbers, and punctuation without spaces, parentheses, {{, }}, %, *, ], quotes, or backslashes"
+        ));
+    }
     let backend = state.backend(&account_config_id).await.ok();
     let mut local_flags: Vec<(u32, Vec<Flag>)> = Vec::new();
     let mut local_keywords: Vec<(u32, Vec<String>)> = Vec::new();
@@ -1523,13 +1575,40 @@ pub async fn store_keywords_batch(
 
 /// Move a same-folder UID batch and remove the source rows optimistically.
 /// Network failures are persisted in the outbox for replay.
+fn same_moved_message(left: &Envelope, right: &Envelope) -> bool {
+    let normalize_id = |value: Option<&str>| {
+        value
+            .map(|id| id.trim().trim_matches(['<', '>']).to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+    };
+    match (
+        normalize_id(left.message_id.as_deref()),
+        normalize_id(right.message_id.as_deref()),
+    ) {
+        (Some(left_id), Some(right_id)) => {
+            left_id == right_id && left.subject == right.subject && left.size == right.size
+        }
+        _ => {
+            left.subject == right.subject
+                && left.date == right.date
+                && left.size == right.size
+                && left.from.len() == right.from.len()
+                && left
+                    .from
+                    .iter()
+                    .zip(&right.from)
+                    .all(|(a, b)| a.addr.eq_ignore_ascii_case(&b.addr))
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn move_messages(
     state: State<'_, AppState>,
     folder_id: String,
     destination_folder_id: String,
     server_uids: Vec<u32>,
-) -> CmdResult<()> {
+) -> CmdResult<Vec<(u32, u32)>> {
     move_messages_impl(state.inner(), folder_id, destination_folder_id, server_uids).await
 }
 
@@ -1538,7 +1617,7 @@ pub async fn move_messages_impl(
     folder_id: String,
     destination_folder_id: String,
     server_uids: Vec<u32>,
-) -> CmdResult<()> {
+) -> CmdResult<Vec<(u32, u32)>> {
     let (account_config_id, account_db_id, source_mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
     let (destination_account_id, _, destination_mailbox) =
@@ -1547,13 +1626,49 @@ pub async fn move_messages_impl(
         return Err("messages cannot be moved between accounts".to_string());
     }
 
-    let moved = if let Ok(backend) = state.backend(&account_config_id).await {
-        backend
+    let source_envelopes: Vec<(u32, Envelope)> = server_uids
+        .iter()
+        .filter_map(|uid| {
+            state
+                .store
+                .get_envelope(&folder_id, *uid)
+                .ok()
+                .flatten()
+                .map(|envelope| (*uid, envelope))
+        })
+        .collect();
+    let (moved, moved_uids) = if let Ok(backend) = state.backend(&account_config_id).await {
+        match backend
             .move_messages(&source_mailbox, &destination_mailbox, &server_uids)
             .await
-            .is_ok()
+        {
+            Ok(mut moved_uids) => {
+                // Servers without UIDPLUS omit COPYUID; match the moved
+                // messages in the destination so undo can still address them.
+                if moved_uids.is_empty() && !source_envelopes.is_empty() {
+                    if let Ok(destinations) =
+                        backend.list_envelopes(&destination_mailbox, 1, 200).await
+                    {
+                        let mut used = HashSet::new();
+                        for (old_uid, source) in &source_envelopes {
+                            if let Some(destination) = destinations.iter().find(|candidate| {
+                                candidate.server_uid.is_some_and(|uid| !used.contains(&uid))
+                                    && same_moved_message(source, candidate)
+                            }) {
+                                if let Some(new_uid) = destination.server_uid {
+                                    used.insert(new_uid);
+                                    moved_uids.push((*old_uid, new_uid));
+                                }
+                            }
+                        }
+                    }
+                }
+                (true, moved_uids)
+            }
+            Err(_) => (false, Vec::new()),
+        }
     } else {
-        false
+        (false, Vec::new())
     };
     if !moved {
         state
@@ -1573,7 +1688,7 @@ pub async fn move_messages_impl(
     for uid in server_uids {
         invalidate_display_lru(state, &folder_id, uid);
     }
-    Ok(())
+    Ok(moved_uids)
 }
 
 /// Permanently delete and expunge a same-folder UID batch. Offline
@@ -1809,6 +1924,7 @@ pub async fn add_account(
     password: Option<String>,
     oauth_access_token: Option<String>,
     oauth_refresh_token: Option<String>,
+    oauth_provider: Option<String>,
 ) -> CmdResult<AccountDto> {
     add_account_impl(
         state.inner(),
@@ -1824,6 +1940,7 @@ pub async fn add_account(
         password,
         oauth_access_token,
         oauth_refresh_token,
+        oauth_provider,
     )
     .await
 }
@@ -1843,6 +1960,7 @@ pub async fn add_account_impl(
     password: Option<String>,
     oauth_access_token: Option<String>,
     oauth_refresh_token: Option<String>,
+    oauth_provider: Option<String>,
 ) -> CmdResult<AccountDto> {
     let auth_mech = match auth.as_str() {
         "login" => origami_core::config::AuthMechanism::Login,
@@ -1851,6 +1969,28 @@ pub async fn add_account_impl(
         "oauthbearer" => origami_core::config::AuthMechanism::Oauthbearer,
         _ => return Err(format!("unknown auth: {auth}")),
     };
+    let is_oauth = matches!(
+        auth_mech,
+        origami_core::config::AuthMechanism::Xoauth2
+            | origami_core::config::AuthMechanism::Oauthbearer
+    );
+    let oauth_provider = match oauth_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(name) => Some(
+            OAuthProvider::from_name(name)
+                .ok_or_else(|| format!("unknown OAuth provider: {name}"))?,
+        ),
+        None if is_oauth => OAuthProvider::from_domain(&email),
+        None => None,
+    };
+    if is_oauth && oauth_provider.is_none() {
+        return Err(
+            "OAuth provider is required for this custom domain; choose Google or Microsoft".into(),
+        );
+    }
 
     // Capture before moves for the DTO we'll return at the end.
     let (has_imap, has_smtp) = (imap_host.is_some(), smtp_host.is_some());
@@ -1941,6 +2081,7 @@ pub async fn add_account_impl(
         smtp: smtp_with_secret,
         sieve: None,
         signature: None,
+        oauth_provider,
     };
 
     config.accounts.insert(account_id.clone(), account.clone());
@@ -2458,11 +2599,8 @@ pub fn get_account_settings_impl(
                     | origami_core::config::AuthMechanism::Oauthbearer
             )
         })
-        .and_then(|_| OAuthProvider::from_domain(&account.email))
-        .map(|provider| match provider {
-            OAuthProvider::Google => "google".to_string(),
-            OAuthProvider::Microsoft => "microsoft".to_string(),
-        });
+        .and_then(|_| account.oauth_provider())
+        .map(|provider| provider.as_str().to_string());
     Ok(AccountSettingsDto {
         name: account.name,
         email: account.email,
@@ -2500,6 +2638,7 @@ pub async fn update_account(
     oauth_access_token: Option<String>,
     oauth_refresh_token: Option<String>,
     signature: Option<String>,
+    oauth_provider: Option<String>,
 ) -> CmdResult<()> {
     update_account_impl(
         state.inner(),
@@ -2516,6 +2655,7 @@ pub async fn update_account(
         oauth_access_token,
         oauth_refresh_token,
         signature,
+        oauth_provider,
     )
     .await
 }
@@ -2536,6 +2676,7 @@ pub async fn update_account_impl(
     oauth_access_token: Option<String>,
     oauth_refresh_token: Option<String>,
     signature: Option<String>,
+    oauth_provider: Option<String>,
 ) -> CmdResult<()> {
     let mut config = state.read_config();
     let existing = config
@@ -2555,6 +2696,16 @@ pub async fn update_account_impl(
         } else {
             Some(sig)
         };
+    }
+    if let Some(provider_name) = oauth_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        existing.oauth_provider = Some(
+            OAuthProvider::from_name(provider_name)
+                .ok_or_else(|| format!("unknown OAuth provider: {provider_name}"))?,
+        );
     }
     if let Some(u) = username {
         if let Some(imap) = &mut existing.imap {
@@ -2631,6 +2782,25 @@ pub async fn update_account_impl(
         }
         (None, None) => {}
         _ => return Err("OAuth access and refresh tokens must be updated together".into()),
+    }
+
+    let uses_oauth = existing.imap.as_ref().is_some_and(|imap| {
+        matches!(
+            imap.auth,
+            origami_core::config::AuthMechanism::Xoauth2
+                | origami_core::config::AuthMechanism::Oauthbearer
+        )
+    }) || existing.smtp.as_ref().is_some_and(|smtp| {
+        matches!(
+            smtp.auth,
+            origami_core::config::AuthMechanism::Xoauth2
+                | origami_core::config::AuthMechanism::Oauthbearer
+        )
+    });
+    if uses_oauth && existing.oauth_provider().is_none() {
+        return Err(
+            "OAuth provider is required for OAuth accounts; choose Google or Microsoft".into(),
+        );
     }
 
     // Update the keyring secret if a new password is given.
@@ -3349,12 +3519,53 @@ struct PersistedAttachment {
     data_base64: String,
 }
 
+fn split_recipient_segments(value: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut angle = 0usize;
+    for (index, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quoted && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if !quoted && ch == '<' {
+            angle += 1;
+        } else if !quoted && ch == '>' && angle > 0 {
+            angle -= 1;
+        } else if !quoted && angle == 0 && ch == ',' {
+            segments.push(value[start..index].to_string());
+            start = index + 1;
+        }
+    }
+    segments.push(value[start..].to_string());
+    segments
+}
+
+fn recipient_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if start < end {
+            return trimmed[start + 1..end].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn draft_recipients(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
+    split_recipient_segments(value)
+        .into_iter()
+        .map(|segment| recipient_address(&segment))
         .filter(|address| !address.is_empty())
-        .map(str::to_string)
         .collect()
 }
 
@@ -3374,27 +3585,34 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
         return Ok(());
     }
     let (account_id, account) = state.account(saved.account_id.as_deref()).map_err(err)?;
-    let raw = origami_core::compose::build_draft_message(&Draft {
-        from_name: Some(account.name.clone()),
-        from_addr: account.email.clone(),
-        to: draft_recipients(&saved.draft.to),
-        cc: draft_recipients(&saved.draft.cc),
-        bcc: draft_recipients(&saved.draft.bcc),
-        subject: saved.draft.subject,
-        html: saved.draft.html,
-        text: None,
-        in_reply_to: saved.threading.in_reply_to,
-        references: saved.threading.references,
-        attachments: saved
-            .attachments
-            .into_iter()
-            .map(|attachment| DraftAttachment {
-                name: attachment.name,
-                mime: attachment.mime,
-                data_base64: attachment.data_base64,
-            })
-            .collect(),
-    })
+    let remote_hash = origami_core::blob::hex_sha256(json.as_bytes());
+    // Content-addressed Message-ID: retries after a failed reconciliation
+    // find the already-appended copy instead of appending another one.
+    let draft_message_id = format!("origami-draft-{id}-{remote_hash}@origami.local");
+    let raw = origami_core::compose::build_draft_message_with_id(
+        &Draft {
+            from_name: Some(account.name.clone()),
+            from_addr: account.email.clone(),
+            to: draft_recipients(&saved.draft.to),
+            cc: draft_recipients(&saved.draft.cc),
+            bcc: draft_recipients(&saved.draft.bcc),
+            subject: saved.draft.subject,
+            html: saved.draft.html,
+            text: None,
+            in_reply_to: saved.threading.in_reply_to,
+            references: saved.threading.references,
+            attachments: saved
+                .attachments
+                .into_iter()
+                .map(|attachment| DraftAttachment {
+                    name: attachment.name,
+                    mime: attachment.mime,
+                    data_base64: attachment.data_base64,
+                })
+                .collect(),
+        },
+        &draft_message_id,
+    )
     .map_err(err)?;
     let backend = state.backend(&account_id).await.map_err(err)?;
     let mailboxes = backend.list_mailboxes().await.map_err(err)?;
@@ -3407,14 +3625,79 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
         .await
         .map_err(err)?
         .uid_validity;
-    let new_uid = backend
-        .append_message(&drafts.name, &raw, &[Flag::Draft])
+    let old_remote = state.store.draft_remote(&id).map_err(err)?;
+    let existing_uid = origami_core::sync::with_network_timeout(
+        backend.search_message_id(&drafts.name, &format!("<{draft_message_id}>")),
+    )
+    .await
+    .ok()
+    .and_then(|uids| uids.into_iter().max());
+    let new_uid = if let Some(uid) = existing_uid {
+        uid
+    } else {
+        let before_uids: std::collections::HashSet<u32> =
+            origami_core::sync::with_network_timeout(backend.search_all_uids(&drafts.name))
+                .await
+                .map_err(err)?
+                .into_iter()
+                .collect();
+        match origami_core::sync::with_network_timeout(backend.append_message(
+            &drafts.name,
+            &raw,
+            &[Flag::Draft],
+        ))
         .await
         .map_err(err)?
-        .ok_or("Drafts server did not return APPENDUID")?;
+        {
+            Some(uid) => uid,
+            None => {
+                // Servers without UIDPLUS return no APPENDUID even though the
+                // append succeeded. Match the unique draft Message-ID among newly
+                // appended UIDs instead of guessing the highest UID, which could
+                // belong to a concurrent append from another device.
+                let after =
+                    origami_core::sync::with_network_timeout(backend.search_all_uids(&drafts.name))
+                        .await
+                        .map_err(err)?;
+                let candidates: Vec<u32> = after
+                    .into_iter()
+                    .filter(|uid| !before_uids.contains(uid))
+                    .collect();
+                if candidates.is_empty() {
+                    return Err(
+                        "Drafts server did not return APPENDUID and the appended draft was not found"
+                            .into(),
+                    );
+                }
+                let envelopes = origami_core::sync::with_network_timeout(
+                    backend.fetch_envelopes_by_uids(&drafts.name, &candidates),
+                )
+                .await
+                .map_err(err)?;
+                envelopes
+                    .iter()
+                    .filter(|envelope| {
+                        envelope
+                            .message_id
+                            .as_deref()
+                            .map(|message_id| {
+                                message_id
+                                    .trim()
+                                    .trim_matches(['<', '>'])
+                                    .eq_ignore_ascii_case(&draft_message_id)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|envelope| envelope.server_uid)
+                    .max()
+                    .or_else(|| (candidates.len() == 1).then_some(candidates[0]))
+                    .ok_or(
+                        "Drafts server did not return APPENDUID and the appended draft was not found",
+                    )?
+            }
+        }
+    };
 
-    let remote_hash = origami_core::blob::hex_sha256(json.as_bytes());
-    let old_remote = state.store.draft_remote(&id).map_err(err)?;
     // Point the row at the new copy before deleting the old one: a concurrent
     // Drafts sync that sees the old UID vanish must not reconcile this row.
     state
@@ -3794,6 +4077,51 @@ pub fn security_stats_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moved_envelope(message_id: Option<&str>, subject: &str, size: u32) -> Envelope {
+        Envelope {
+            id: "id".into(),
+            mailbox_id: "folder".into(),
+            subject: subject.into(),
+            from: Vec::new(),
+            to: Vec::new(),
+            date: None,
+            received_at: None,
+            flags: Vec::new(),
+            has_attachment: false,
+            size,
+            server_uid: Some(1),
+            message_id: message_id.map(str::to_string),
+            thread_id: None,
+            keywords: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn moved_messages_match_by_normalized_message_id_and_fallback_metadata() {
+        let source = moved_envelope(Some(" <Move@Example.org> "), "Hello", 42);
+        let same = moved_envelope(Some("<move@example.org>"), "Hello", 42);
+        let different = moved_envelope(Some("<other@example.org>"), "Hello", 42);
+        assert!(same_moved_message(&source, &same));
+        assert!(!same_moved_message(&source, &different));
+
+        let no_id = moved_envelope(None, "Hello", 42);
+        let no_id_copy = moved_envelope(None, "Hello", 42);
+        assert!(same_moved_message(&no_id, &no_id_copy));
+    }
+
+    #[test]
+    fn draft_recipients_extract_addresses_from_display_names() {
+        assert_eq!(
+            draft_recipients("Alice Smith <alice@example.org>, bob@example.org"),
+            vec!["alice@example.org", "bob@example.org"]
+        );
+        assert_eq!(
+            draft_recipients("\"Doe, John\" <john@example.org>"),
+            vec!["john@example.org"]
+        );
+    }
 
     #[tokio::test]
     async fn proxy_image_dry_run_classifies_trackers_and_blocks_real_tracker_fetches() {
@@ -4306,6 +4634,7 @@ mod tests {
             smtp: None,
             sieve: None,
             signature: None,
+            oauth_provider: None,
         };
         let mut config = Config::default();
         config

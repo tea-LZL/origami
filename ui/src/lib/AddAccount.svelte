@@ -30,7 +30,7 @@
     addedAccountId ? app.value.accountStatuses[addedAccountId] : undefined,
   );
 
-  const isGmail = $derived(oauthProvider === "google");
+  const isGmail = $derived(/@(gmail|googlemail)\.com$/i.test(email.trim()));
   const isMicrosoft = $derived(oauthProvider === "microsoft");
   const knownProvider = $derived(imapHost.length > 0);
   const appPasswordKind = $derived.by(() => {
@@ -95,7 +95,7 @@
   }
 
   async function oauthSignIn() {
-    if (oauthProvider !== "microsoft") return;
+    if (oauthProvider !== "microsoft" && oauthProvider !== "google") return;
     loading = true;
     error = "";
     try {
@@ -132,6 +132,7 @@
         password: null,
         oauthAccessToken: accessToken,
         oauthRefreshToken: refreshToken,
+        oauthProvider,
       });
       await finishAddedAccount(account);
     } catch (e) {
@@ -154,7 +155,7 @@
     loading = true;
     error = "";
     try {
-      const passwordAuth = isGmail || appPasswordKind ? "login" : auth;
+      const passwordAuth = isGmail || appPasswordKind || oauthProvider ? "login" : auth;
       const account: { id: string; dbId: string; name: string; email: string } =
         await invoke("add_account", {
           accountId: name,
@@ -169,6 +170,7 @@
           password,
           oauthAccessToken: null,
           oauthRefreshToken: null,
+          oauthProvider: null,
         });
       await finishAddedAccount(account);
     } catch (e) {
@@ -255,14 +257,36 @@
         <form onsubmit={(e) => { e.preventDefault(); void savePassword(); }}>
           <label>Display name <input type="text" bind:value={name} /></label>
 
-          {#if isMicrosoft}
+          {#if (!knownProvider || showAdvanced) && !appPasswordKind}
+            <label>
+              Sign-in method
+              <select
+                value={oauthProvider ?? ""}
+                onchange={(event) => {
+                  const value = event.currentTarget.value;
+                  oauthProvider = value || null;
+                  auth = value ? "xoauth2" : "login";
+                }}
+              >
+                <option value="">Password / app password</option>
+                <option value="google">Google OAuth</option>
+                <option value="microsoft">Microsoft OAuth</option>
+              </select>
+            </label>
+          {/if}
+
+          {#if oauthProvider && !appPasswordKind}
             <button
               type="button"
               class="oauth"
               onclick={oauthSignIn}
               disabled={loading}
             >
-              {loading ? "Signing in…" : "Sign in with Microsoft"}
+              {loading
+                ? "Signing in…"
+                : oauthProvider === "google"
+                  ? "Sign in with Google"
+                  : "Sign in with Microsoft"}
             </button>
             <p class="alt">or use a password</p>
           {/if}

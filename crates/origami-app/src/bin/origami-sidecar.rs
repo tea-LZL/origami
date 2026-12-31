@@ -99,6 +99,16 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             req(args, "entries")?,
             req(args, "category")?,
         )),
+        "replace_category_overrides" => ok(commands::replace_category_overrides_impl(
+            state,
+            req(args, "rows")?,
+        )),
+        "delete_category_override" => ok(commands::delete_category_override_impl(
+            state,
+            req(args, "scope")?,
+            req(args, "key")?,
+        )),
+        "clear_category_overrides" => ok(commands::clear_category_overrides_impl(state)),
         "mail_date_counts" => ok(commands::mail_date_counts_impl(
             state,
             req(args, "begin")?,
@@ -241,6 +251,7 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             opt(args, "password"),
             opt(args, "oauthAccessToken"),
             opt(args, "oauthRefreshToken"),
+            opt(args, "oauthProvider"),
         )
         .await),
         "remove_account" => ok(commands::remove_account_impl(state, req(args, "accountId")?).await),
@@ -259,6 +270,7 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             opt(args, "oauthAccessToken"),
             opt(args, "oauthRefreshToken"),
             opt(args, "signature"),
+            opt(args, "oauthProvider"),
         )
         .await),
         "get_account_settings" => ok(commands::get_account_settings_impl(

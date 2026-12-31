@@ -124,6 +124,11 @@ jobs:
             src/app/origami/OrigamiUpdateToaster.test.tsx \
             src/app/origami/OrigamiUpdateSettings.test.tsx \
             src/app/origami/adapter.update.test.ts \
+            src/app/origami/adapter.undo.test.ts \
+            src/app/origami/adapter.labels.test.ts \
+            src/app/origami/adapter.categories.test.ts \
+            src/app/origami/OrigamiCategoryRulesSection.test.tsx \
+            src/app/components/categoryView/categoriesTabs/TabBadge.test.tsx \
             src/app/components/list/tip/useTips.test.tsx \
             src/app/components/list/banners/auto-delete/AutoDeleteBanner.test.tsx \
             src/app/hooks/drawer/useMailDrawer.test.tsx \
@@ -225,6 +230,7 @@ jobs:
           test -x package-check/usr/lib/origami/origami-sidecar
           test -f package-check/usr/lib/origami/assets/origami-icon-light.png
           test -f package-check/usr/lib/origami/assets/origami-icon-dark.png
+          test -f package-check/usr/share/icons/hicolor/scalable/apps/origami.svg
           desktop-file-validate package-check/usr/share/applications/origami.desktop
           pacman -Qp "$package_file"
           pacman -U --noconfirm "$package_file"

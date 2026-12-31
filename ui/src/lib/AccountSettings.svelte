@@ -76,6 +76,7 @@
         auth: auth || undefined,
         username: username || undefined,
         password: password || undefined,
+        oauthProvider: oauthProvider ?? undefined,
       });
       app.value.accounts = await api.listAccounts();
       onclose();
@@ -152,6 +153,21 @@
               {reconnecting ? "Connecting…" : `Reconnect ${oauthProvider === "google" ? "Google" : "Microsoft"}`}
             </button>
           </div>
+        {/if}
+        {#if auth === "xoauth2" || auth === "oauthbearer" || oauthProvider}
+          <label>OAuth provider
+            <select
+              value={oauthProvider ?? ""}
+              onchange={(event) => {
+                const value = event.currentTarget.value;
+                oauthProvider = value === "google" || value === "microsoft" ? value : null;
+              }}
+            >
+              <option value="">Choose provider…</option>
+              <option value="google">Google</option>
+              <option value="microsoft">Microsoft</option>
+            </select>
+          </label>
         {/if}
         {#if auth === "login" || auth === "plain"}
           <label>

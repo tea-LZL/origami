@@ -19,6 +19,7 @@ async fn failed_sync_emits_started_and_terminal_error() {
         smtp: None,
         sieve: None,
         signature: None,
+        oauth_provider: None,
     };
 
     assert!(engine.sync_account("missing", &account).await.is_err());

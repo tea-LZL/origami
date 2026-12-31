@@ -28,6 +28,7 @@ import {
   adoptServerDraft,
   minimizeComposer,
   openComposer,
+  openReplyComposer,
   requestDiscardComposer,
   restoreComposerSessions,
   scheduleComposerSave,
@@ -678,6 +679,78 @@ describe("composer sessions", () => {
       mailboxId: "inbox",
       serverUid: 7,
     });
+  });
+
+  it("clearing_a_saved_draft_deletes_its_row_on_flush", async () => {
+    seedAccount();
+    openComposer({ subject: "typed" });
+    const id = app.value.composerSessions[0].id;
+    await flushComposerSave(id);
+    expect(saveDraft).toHaveBeenCalledTimes(1);
+
+    app.value.composerSessions[0].draft.subject = "";
+    await flushComposerSave(id);
+
+    expect(deleteDraft).toHaveBeenCalledWith(id);
+    expect(app.value.composerSessions[0].saveState).toBe("idle");
+  });
+
+  it("send_extracts_addresses_from_display_name_recipients", async () => {
+    seedAccount();
+    openComposer({
+      to: '"Alice Smith" <alice@example.org>, bob@example.org',
+      cc: "Carol <carol@example.org>",
+    });
+    const id = app.value.composerSessions[0].id;
+
+    await sendComposer(id);
+
+    expect(sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: ["alice@example.org", "bob@example.org"],
+        cc: ["carol@example.org"],
+      }),
+    );
+  });
+
+  it("reply_uses_the_account_owning_the_message_folder", async () => {
+    app.value.accounts = [
+      { id: "account-1", dbId: "db-1", name: "Work", email: "work@example.org", hasImap: true, hasSmtp: true },
+      { id: "account-2", dbId: "db-2", name: "Home", email: "home@example.org", hasImap: true, hasSmtp: true },
+    ] as AccountDto[];
+    app.value.folders = [
+      { id: "inbox-work", accountId: "db-1", name: "INBOX", role: "Inbox", sourceIds: [] },
+      { id: "inbox-home", accountId: "db-2", name: "INBOX", role: "Inbox", sourceIds: [] },
+    ] as any;
+    app.value.selectedFolderId = null;
+    app.value.message = {
+      envelope: {
+        id: "m-home",
+        mailboxId: "inbox-home",
+        subject: "Hi",
+        from: [{ name: "Alice", addr: "alice@example.org" }],
+        to: [],
+        date: null,
+        receivedAt: null,
+        flags: [],
+        keywords: [],
+        hasAttachment: false,
+        size: 10,
+        serverUid: 7,
+        messageId: "<m-home@example.org>",
+        threadId: null,
+        sources: [{ mailboxId: "inbox-home", serverUid: 7 }],
+      },
+      headers: { messageId: "<m-home@example.org>", references: [], replyTo: [], cc: [] },
+      text: "hello",
+      html: null,
+      attachments: [],
+      parts: [],
+    } as any;
+
+    await openReplyComposer("reply");
+
+    expect(app.value.composerSessions[0].accountId).toBe("account-2");
   });
 
   it("adopts_a_server_draft_once_and_reopens_its_tab", async () => {

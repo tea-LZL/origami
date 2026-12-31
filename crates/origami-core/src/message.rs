@@ -93,11 +93,21 @@ pub const MAX_MIME_PART_DEPTH: u32 = 32;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum decoded attachment payload; oversized decodes are refused.
 pub const MAX_ATTACH_DECODE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum raw message size fetched or parsed into memory.
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Parse a raw message into displayable parts. Total: never panics and never
 /// allocates unbounded; caps trip `parse_warnings` and return a truncated-safe
 /// result instead.
 pub fn parse(raw: &[u8]) -> Option<ParsedMessage> {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return Some(ParsedMessage {
+            parse_warnings: vec![format!(
+                "Message exceeds the {MAX_MESSAGE_BYTES}-byte size limit"
+            )],
+            ..Default::default()
+        });
+    }
     if let Some(warning) = mime_limit_warning(raw) {
         return Some(ParsedMessage {
             parse_warnings: vec![warning],
@@ -677,6 +687,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, b"hello");
+    }
+
+    #[test]
+    fn oversized_message_is_refused_without_parsing() {
+        let raw = vec![b'a'; MAX_MESSAGE_BYTES + 1];
+        let parsed = parse(&raw).expect("oversized parse returns a safe warning");
+        assert!(parsed
+            .parse_warnings
+            .iter()
+            .any(|warning| warning.contains("size limit")));
+        assert!(parsed.text.is_none());
+        assert!(parsed.html.is_none());
     }
 
     #[test]

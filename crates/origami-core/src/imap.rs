@@ -160,6 +160,25 @@ impl ImapBackend {
         .await
     }
 
+    /// UIDs whose Message-ID header contains the given value.
+    pub async fn search_message_id(&self, mailbox: &str, message_id: &str) -> Result<Vec<u32>> {
+        let mailbox = mailbox.to_string();
+        let message_id = message_id.to_string();
+        self.run(move |client| {
+            select_blocking(client, &mailbox)?;
+            let header = AString::try_from("Message-ID".to_string()).map_err(backend_err)?;
+            let value = AString::try_from(message_id).map_err(backend_err)?;
+            let criteria: Vec1<SearchKey<'static>> = vec![SearchKey::Header(header, value)]
+                .try_into()
+                .map_err(|_| Error::Backend("empty search criteria".into()))?;
+            let uids = client
+                .search(criteria, ImapMessageSearchOptions { uid: true })
+                .map_err(backend_err)?;
+            Ok(uids.iter().map(|uid| uid.get()).collect())
+        })
+        .await
+    }
+
     /// All current UIDs in a mailbox, without fetching message metadata.
     /// Used to reconcile expunged or moved-away messages whose UIDs are not
     /// necessarily above the local high-water mark.
@@ -362,15 +381,16 @@ impl ImapBackend {
         self.delete_messages(mailbox, &[server_uid]).await
     }
 
-    /// Move a UID batch in one command.
+    /// Move a UID batch in one command, returning `(old_uid, new_uid)` pairs
+    /// from COPYUID when the server reports them.
     pub async fn move_messages(
         &self,
         source_mailbox: &str,
         destination_mailbox: &str,
         server_uids: &[u32],
-    ) -> Result<()> {
+    ) -> Result<Vec<(u32, u32)>> {
         if server_uids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let source = source_mailbox.to_string();
         let destination = destination_mailbox.to_string();
@@ -385,19 +405,19 @@ impl ImapBackend {
             select_blocking(client, &source)?;
             let set = SequenceSet::try_from(uids)
                 .map_err(|_| Error::Backend("invalid UID set".into()))?;
-            if native_move {
+            let copyuid = if native_move {
                 client
                     .r#move(
                         set,
                         parse_mailbox(&destination)?,
                         ImapMessageMoveOptions { uid: true },
                     )
-                    .map_err(backend_err)?;
+                    .map_err(backend_err)?
             } else {
                 // RFC 6851 §3.1 fallback for servers without MOVE. If the
                 // STORE fails after COPY, the retry copies again; a duplicate
                 // destination copy is preferable to losing the message.
-                client
+                let copyuid = client
                     .copy(
                         set.clone(),
                         parse_mailbox(&destination)?,
@@ -413,8 +433,9 @@ impl ImapBackend {
                     )
                     .map_err(backend_err)?;
                 expunge_uids(client, &uid_set, supports_uidplus)?;
-            }
-            Ok(())
+                copyuid
+            };
+            Ok(copyuid_pairs(copyuid))
         })
         .await
     }
@@ -702,12 +723,15 @@ impl ImapBackend {
         self.run(move |client| {
             select_blocking(client, &mailbox)?;
 
+            let limit = u32::try_from(crate::message::MAX_MESSAGE_BYTES.saturating_add(1))
+                .unwrap_or(u32::MAX);
+            let partial_len = NonZeroU32::new(limit.max(2)).unwrap_or(NonZeroU32::MIN);
             let base_items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
                 MessageDataItemName::Uid,
                 MessageDataItemName::BodyStructure,
                 MessageDataItemName::BodyExt {
                     section: Some(Section::Header(None)),
-                    partial: None,
+                    partial: Some((0, partial_len)),
                     peek: true,
                 },
             ]);
@@ -733,6 +757,12 @@ impl ImapBackend {
                                 .0
                                 .map(|bytes| bytes.as_ref().to_vec())
                                 .unwrap_or_default();
+                            if headers.len() > crate::message::MAX_MESSAGE_BYTES {
+                                return Err(Error::Backend(format!(
+                                    "message headers exceed the {}-byte size limit",
+                                    crate::message::MAX_MESSAGE_BYTES
+                                )));
+                            }
                         }
                         _ => {}
                     }
@@ -775,12 +805,12 @@ impl ImapBackend {
                     let part = imap_part(path)?;
                     requests.push(MessageDataItemName::BodyExt {
                         section: Some(Section::Mime(part.clone())),
-                        partial: None,
+                        partial: Some((0, partial_len)),
                         peek: true,
                     });
                     requests.push(MessageDataItemName::BodyExt {
                         section: Some(Section::Part(part)),
-                        partial: None,
+                        partial: Some((0, partial_len)),
                         peek: true,
                     });
                 }
@@ -799,12 +829,17 @@ impl ImapBackend {
                                 ..
                             } => {
                                 if let Some(key) = fetched_section_key(&section) {
-                                    sections.insert(
-                                        key,
-                                        data.0
-                                            .map(|bytes| bytes.as_ref().to_vec())
-                                            .unwrap_or_default(),
-                                    );
+                                    let bytes = data
+                                        .0
+                                        .map(|bytes| bytes.as_ref().to_vec())
+                                        .unwrap_or_default();
+                                    if bytes.len() > crate::message::MAX_MESSAGE_BYTES {
+                                        return Err(Error::Backend(format!(
+                                            "message section exceeds the {}-byte size limit",
+                                            crate::message::MAX_MESSAGE_BYTES
+                                        )));
+                                    }
+                                    sections.insert(key, bytes);
                                 }
                             }
                             _ => {}
@@ -1050,10 +1085,13 @@ impl MailBackend for ImapBackend {
             let sequence_set = SequenceSet::try_from(vec![uid])
                 .map_err(|_| Error::Backend("invalid UID set".into()))?;
             // BODY.PEEK[] — never marks the message \Seen.
+            let limit = u32::try_from(crate::message::MAX_MESSAGE_BYTES.saturating_add(1))
+                .unwrap_or(u32::MAX);
+            let partial_len = NonZeroU32::new(limit.max(2)).unwrap_or(NonZeroU32::MIN);
             let item_names = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
                 MessageDataItemName::BodyExt {
                     section: None,
-                    partial: None,
+                    partial: Some((0, partial_len)),
                     peek: true,
                 },
             ]);
@@ -1072,6 +1110,12 @@ impl MailBackend for ImapBackend {
                 for item in items {
                     if let MessageDataItem::BodyExt { data, .. } = item {
                         if let Some(bytes) = data.0 {
+                            if bytes.as_ref().len() > crate::message::MAX_MESSAGE_BYTES {
+                                return Err(Error::Backend(format!(
+                                    "message exceeds the {}-byte size limit",
+                                    crate::message::MAX_MESSAGE_BYTES
+                                )));
+                            }
                             return Ok(bytes.as_ref().to_vec());
                         }
                     }
@@ -1149,6 +1193,16 @@ fn raw_response_ok(response: &str) -> bool {
             Some(tokens.next()?.eq_ignore_ascii_case("OK"))
         })
         .unwrap_or(false)
+}
+
+/// Turn an IMAP COPYUID triple into source→destination UID pairs.
+fn copyuid_pairs(copyuid: Option<(u32, Vec<u32>, Vec<u32>)>) -> Vec<(u32, u32)> {
+    match copyuid {
+        Some((_, source_uids, destination_uids)) if source_uids.len() == destination_uids.len() => {
+            source_uids.into_iter().zip(destination_uids).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Compress UIDs into an IMAP sequence set (`1:3,5:6`).
@@ -1916,6 +1970,16 @@ mod tests {
         assert!(!capabilities_support_uidplus(&[]));
         assert!(!capabilities_support_uidplus(&[Capability::Move]));
         assert!(capabilities_support_uidplus(&[Capability::UidPlus]));
+    }
+
+    #[test]
+    fn copyuid_maps_source_to_destination_uids() {
+        assert_eq!(
+            copyuid_pairs(Some((1700, vec![1, 2, 3], vec![10, 11, 12]))),
+            vec![(1, 10), (2, 11), (3, 12)]
+        );
+        assert!(copyuid_pairs(None).is_empty());
+        assert!(copyuid_pairs(Some((1, vec![1, 2], vec![9]))).is_empty());
     }
 
     #[test]

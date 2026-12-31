@@ -61,6 +61,15 @@ pub enum RuleAction {
     Junk,
 }
 
+/// IMAP keywords are atoms: printable ASCII minus atom-specials.
+pub fn is_valid_imap_keyword(label: &str) -> bool {
+    !label.is_empty()
+        && label.bytes().all(|byte| {
+            (0x21..=0x7e).contains(&byte)
+                && !matches!(byte, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+        })
+}
+
 impl RuleAction {
     pub fn is_move_like(&self) -> bool {
         matches!(self, Self::Move { .. } | Self::Junk)
@@ -110,6 +119,11 @@ impl RuleAction {
                     if label.len() > MAX_LABEL_BYTES {
                         return Err(Error::Config(format!(
                             "rule labels are limited to {MAX_LABEL_BYTES} bytes"
+                        )));
+                    }
+                    if !is_valid_imap_keyword(label) {
+                        return Err(Error::Config(format!(
+                            "invalid label `{label}`: labels may only use ASCII letters, numbers, and punctuation without spaces, parentheses, %, *, ], quotes, or backslashes"
                         )));
                     }
                 }
@@ -321,5 +335,30 @@ mod tests {
     fn folder_scope_is_detected() {
         assert!(!rule("from:a@b.c", vec![RuleAction::Junk]).names_folder());
         assert!(rule("folder:Trash from:a@b.c", vec![RuleAction::Junk]).names_folder());
+    }
+
+    #[test]
+    fn invalid_imap_keyword_labels_are_refused() {
+        for label in [
+            "my label", "café", "(x)", "a]b", "50%", "a*b", "a\"b", "a\\b",
+        ] {
+            let candidate = rule(
+                "from:a@b.c",
+                vec![RuleAction::AddLabels {
+                    labels: vec![label.into()],
+                }],
+            );
+            assert!(
+                candidate.validate().is_err(),
+                "accepted invalid label {label}"
+            );
+        }
+        let valid = rule(
+            "from:a@b.c",
+            vec![RuleAction::AddLabels {
+                labels: vec!["tax-2026".into(), "Receipts".into()],
+            }],
+        );
+        assert!(valid.validate().is_ok());
     }
 }

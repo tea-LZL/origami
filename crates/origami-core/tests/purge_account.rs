@@ -109,6 +109,7 @@ async fn purge_account_removes_exclusive_blobs_and_keeps_shared_ones() {
         smtp: None,
         sieve: None,
         signature: None,
+        oauth_provider: None,
     };
     engine.spawn_recent_prefetch("work".to_string(), config, None);
     tokio::time::sleep(Duration::from_millis(100)).await;

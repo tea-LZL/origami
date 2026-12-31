@@ -12,6 +12,7 @@
   import Select from "./Select.svelte";
   import type { Mailbox } from "./types";
   import { app, refreshAfterRules } from "./stores.svelte";
+  import { isValidImapKeyword } from "./keywords";
 
   type ActionKind = RuleAction["kind"];
   type RuleEdit = {
@@ -66,7 +67,7 @@
           (action.kind !== "move" || !!action.folder) &&
           (action.kind !== "add_labels" && action.kind !== "remove_labels"
             ? true
-            : action.labels.length > 0),
+            : action.labels.length > 0 && action.labels.every(isValidImapKeyword)),
       ),
   );
 

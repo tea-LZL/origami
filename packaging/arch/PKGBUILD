@@ -2,7 +2,7 @@
 # Builds Origami from the enclosing repository checkout.
 
 pkgname=origami
-pkgver=0.13.0
+pkgver=0.14.0
 pkgrel=8
 pkgdesc="A fast, offline-first desktop email client"
 arch=('x86_64')
@@ -81,6 +81,6 @@ EOF
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami-light.png"
   install -Dm644 assets/origami-icon-dark.png \
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami-dark.png"
-  install -Dm644 assets/origami-bird.svg \
+  install -Dm644 assets/origami-icon-dark.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/origami.svg"
 }
