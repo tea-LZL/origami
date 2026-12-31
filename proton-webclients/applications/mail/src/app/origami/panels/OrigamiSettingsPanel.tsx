@@ -54,6 +54,7 @@ import {
     setStorageLimitGb,
 } from '../adapter';
 import { openOrigamiAccountsManager } from '../accountsManager';
+import OrigamiUpdateSettings from '../OrigamiUpdateSettings';
 import desktopIconDark from '../desktop-icon-dark.png';
 import desktopIconLight from '../desktop-icon-light.png';
 import { openOrigamiFoldersLabels } from '../foldersLabels';
@@ -905,6 +906,7 @@ const OrigamiSettingsPanel = () => {
                 <p className="color-weak text-sm m-0">
                     Proton-style interface running on the local Origami core.
                 </p>
+                <OrigamiUpdateSettings />
             </DrawerAppSection>
         </div>
     );

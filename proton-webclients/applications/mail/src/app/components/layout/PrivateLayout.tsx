@@ -31,6 +31,7 @@ import { layoutActions } from '../../store/layout/layoutSlice';
 import { selectLayoutIsExpanded } from '../../store/layout/layoutSliceSelectors';
 import MailSidebar from '../sidebar/MailSidebar';
 import OrigamiDownloadToaster from '../../origami/OrigamiDownloadToaster';
+import OrigamiUpdateToaster from '../../origami/OrigamiUpdateToaster';
 import OrigamiAccountsManagerPage from '../../origami/panels/OrigamiAccountsManagerPage';
 import OrigamiFoldersLabelsPage from '../../origami/panels/OrigamiFoldersLabelsPage';
 import OrigamiCalendarPanel from '../../origami/panels/OrigamiCalendarPanel';
@@ -120,6 +121,7 @@ const PrivateLayout = ({ children }: Props, ref: Ref<HTMLDivElement>) => {
                 <OrigamiAccountsManagerPage />
                 <OrigamiFoldersLabelsPage />
                 <OrigamiDownloadToaster />
+                <OrigamiUpdateToaster />
             </LumoMailProvider>
         </LumoFloatingPanelProvider>
     );

@@ -21,6 +21,7 @@
     "files": [
       "main.cjs",
       "preload.cjs",
+      "update.cjs",
       "origami.css",
       "package.json"
     ],

@@ -921,6 +921,201 @@ export function stopOrigamiDownload() {
     setDownloadProgress(null);
 }
 
+export type OrigamiUpdateStatus =
+    | 'unavailable'
+    | 'idle'
+    | 'checking'
+    | 'up_to_date'
+    | 'available'
+    | 'downloading'
+    | 'installing'
+    | 'installed'
+    | 'failed';
+
+export interface OrigamiUpdateState {
+    supported: boolean;
+    status: OrigamiUpdateStatus;
+    currentVersion: string;
+    latestVersion: string | null;
+    releaseUrl: string | null;
+    packageName: string | null;
+    downloaded: number;
+    total: number;
+    error: string | null;
+    command: string | null;
+    dismissed: boolean;
+}
+
+function unavailableUpdateState(): OrigamiUpdateState {
+    return {
+        supported: false,
+        status: 'unavailable',
+        currentVersion: '',
+        latestVersion: null,
+        releaseUrl: null,
+        packageName: null,
+        downloaded: 0,
+        total: 0,
+        error: null,
+        command: null,
+        dismissed: false,
+    };
+}
+
+let updateState: OrigamiUpdateState = unavailableUpdateState();
+const updateStateListeners = new Set<() => void>();
+let updateBridgeInitialized = false;
+let updateBackgroundCheckStarted = false;
+
+function getShellBridge(): any {
+    if (typeof window === 'undefined') return null;
+    return (window as any).__ORIGAMI_SHELL__ ?? null;
+}
+
+function normalizeUpdateState(raw: any): OrigamiUpdateState {
+    return {
+        ...unavailableUpdateState(),
+        ...(raw && typeof raw === 'object' ? raw : {}),
+        supported: raw?.supported !== false,
+    };
+}
+
+function setUpdateState(next: OrigamiUpdateState) {
+    updateState = next;
+    for (const listener of [...updateStateListeners]) {
+        try {
+            listener();
+        } catch {
+            // a subscriber must not break update state delivery
+        }
+    }
+}
+
+function updateErrorState(error: unknown): OrigamiUpdateState {
+    const next: OrigamiUpdateState = {
+        ...getOrigamiUpdateState(),
+        status: 'failed',
+        error: String((error as any)?.message ?? error),
+        command: null,
+    };
+    setUpdateState(next);
+    return next;
+}
+
+export function getOrigamiUpdateState(): OrigamiUpdateState {
+    return updateState;
+}
+
+export function subscribeOrigamiUpdateState(listener: () => void): () => void {
+    updateStateListeners.add(listener);
+    return () => {
+        updateStateListeners.delete(listener);
+    };
+}
+
+export function startOrigamiUpdates(): void {
+    const bridge = getShellBridge();
+    if (!bridge || (!bridge.getUpdateState && !bridge.checkForUpdates)) return;
+    if (!updateBridgeInitialized) {
+        updateBridgeInitialized = true;
+        if (typeof bridge.onUpdateState === 'function') {
+            bridge.onUpdateState((raw: unknown) => {
+                if (raw && typeof raw === 'object') setUpdateState(normalizeUpdateState(raw));
+            });
+        }
+        if (typeof bridge.getUpdateState === 'function') {
+            Promise.resolve(bridge.getUpdateState())
+                .then((raw: unknown) => {
+                    if (raw && typeof raw === 'object') setUpdateState(normalizeUpdateState(raw));
+                })
+                .catch(() => {});
+        }
+    }
+    if (!updateBackgroundCheckStarted && typeof bridge.checkForUpdates === 'function') {
+        updateBackgroundCheckStarted = true;
+        Promise.resolve(bridge.checkForUpdates({ background: true }))
+            .then((raw: unknown) => {
+                if (raw && typeof raw === 'object') setUpdateState(normalizeUpdateState(raw));
+            })
+            .catch(() => {});
+    }
+}
+
+export function checkOrigamiUpdates(options: { background?: boolean } = {}): Promise<OrigamiUpdateState> {
+    const bridge = getShellBridge();
+    if (!bridge?.checkForUpdates) return Promise.resolve(getOrigamiUpdateState());
+    return Promise.resolve(bridge.checkForUpdates(options ?? {}))
+        .then((raw: unknown) => {
+            if (raw && typeof raw === 'object') setUpdateState(normalizeUpdateState(raw));
+            return getOrigamiUpdateState();
+        })
+        .catch((error: unknown) => updateErrorState(error));
+}
+
+export function installOrigamiUpdate(): Promise<OrigamiUpdateState> {
+    const bridge = getShellBridge();
+    if (!bridge?.installUpdate) return Promise.resolve(getOrigamiUpdateState());
+    return Promise.resolve(bridge.installUpdate())
+        .then((raw: unknown) => {
+            if (raw && typeof raw === 'object') setUpdateState(normalizeUpdateState(raw));
+            return getOrigamiUpdateState();
+        })
+        .catch((error: unknown) => updateErrorState(error));
+}
+
+export function dismissOrigamiUpdate(): Promise<void> {
+    const bridge = getShellBridge();
+    if (!bridge?.dismissUpdate) {
+        setUpdateState({ ...getOrigamiUpdateState(), dismissed: true });
+        return Promise.resolve();
+    }
+    return Promise.resolve(bridge.dismissUpdate())
+        .then((raw: unknown) => {
+            if (raw && typeof raw === 'object') {
+                setUpdateState(normalizeUpdateState(raw));
+            } else {
+                setUpdateState({ ...getOrigamiUpdateState(), dismissed: true });
+            }
+        })
+        .catch(() => {
+            setUpdateState({ ...getOrigamiUpdateState(), dismissed: true });
+        });
+}
+
+export function restartOrigami(): Promise<void> {
+    const bridge = getShellBridge();
+    if (!bridge?.restartApp) return Promise.resolve();
+    return Promise.resolve(bridge.restartApp())
+        .then(() => undefined)
+        .catch(() => undefined);
+}
+
+export function copyOrigamiUpdateCommand(command: string): Promise<boolean> {
+    const bridge = getShellBridge();
+    if (!bridge?.copyText) return Promise.resolve(false);
+    try {
+        return Promise.resolve(bridge.copyText(String(command ?? '')))
+            .then(() => true)
+            .catch(() => false);
+    } catch {
+        return Promise.resolve(false);
+    }
+}
+
+export function openOrigamiRelease(url: string): Promise<boolean> {
+    const bridge = getShellBridge();
+    if (!bridge?.openExternal) return Promise.resolve(false);
+    const target = String(url ?? '');
+    if (!/^https?:\/\//i.test(target)) return Promise.resolve(false);
+    try {
+        return Promise.resolve(bridge.openExternal(target))
+            .then((result: unknown) => result !== false)
+            .catch(() => false);
+    } catch {
+        return Promise.resolve(false);
+    }
+}
+
 export function origamiPrefetchElement(element: { ID?: string; ConversationID?: string } | undefined) {
     const id = element?.ID;
     if (!id) return;

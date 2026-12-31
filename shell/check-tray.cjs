@@ -12,6 +12,11 @@ const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'origami-shell-check-'));
 const windows = [];
 const trays = [];
 let quitCalls = 0;
+let relaunchCalls = 0;
+let exitCode = null;
+const ipcHandlers = new Map();
+const exposed = {};
+let updateStateForwarder = null;
 let childInstance = null;
 
 class FakeBrowserWindow extends EventEmitter {
@@ -29,6 +34,7 @@ class FakeBrowserWindow extends EventEmitter {
         this.webContents.executeJavaScript = () => Promise.resolve('{}');
         this.webContents.capturePage = () =>
             Promise.resolve({ toPNG: () => Buffer.alloc(0) });
+        this.webContents.send = () => {};
         windows.push(this);
     }
     loadURL(url) {
@@ -77,6 +83,7 @@ class FakeTray extends EventEmitter {
 
 const app = new EventEmitter();
 app.setName = () => {};
+app.getVersion = () => '0.12.2';
 app.getPath = (name) => {
     const dir = path.join(tempHome, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -87,17 +94,41 @@ app.quit = () => {
     quitCalls += 1;
     app.emit('before-quit');
 };
+app.relaunch = () => {
+    relaunchCalls += 1;
+};
+app.exit = (code) => {
+    exitCode = code;
+};
 
 const electronMock = {
     app,
     BrowserWindow: FakeBrowserWindow,
     Tray: FakeTray,
+    contextBridge: {
+        exposeInMainWorld(name, api) {
+            exposed[name] = api;
+        },
+    },
+    ipcRenderer: {
+        invoke: () => Promise.resolve(),
+        send() {},
+        on(channel, handler) {
+            if (channel === 'origami:update-state') updateStateForwarder = handler;
+        },
+        removeListener() {},
+    },
     Menu: {
         buildFromTemplate(template) {
             return { template };
         },
     },
-    ipcMain: { handle() {}, on() {} },
+    ipcMain: {
+        handle(channel, handler) {
+            ipcHandlers.set(channel, handler);
+        },
+        on() {},
+    },
     protocol: { registerSchemesAsPrivileged() {}, handle() {} },
     net: { fetch: () => Promise.reject(new Error('network unavailable in check')) },
     session: {
@@ -137,7 +168,52 @@ Module._load = function (request, parent, isMain) {
 
 async function run() {
     require(path.join(__dirname, 'main.cjs'));
+    require(path.join(__dirname, 'preload.cjs'));
     await new Promise((resolve) => setImmediate(resolve));
+
+    const shellBridge = exposed.__ORIGAMI_SHELL__;
+    assert.ok(shellBridge && typeof shellBridge.onUpdateState === 'function');
+    let updateEvents = 0;
+    const unsubscribe = shellBridge.onUpdateState(() => {
+        updateEvents += 1;
+    });
+    assert.strictEqual(typeof unsubscribe, 'function', 'onUpdateState must return an unsubscribe function');
+    assert.ok(updateStateForwarder, 'preload must register an update state IPC listener');
+    updateStateForwarder(null, { status: 'available' });
+    assert.strictEqual(updateEvents, 1);
+    unsubscribe();
+    updateStateForwarder(null, { status: 'installed' });
+    assert.strictEqual(updateEvents, 1, 'unsubscribed update listener must not be called');
+
+    const mainSource = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
+    const localRequires = [
+        ...mainSource.matchAll(/^const .*? = require\('\.\/([^']+\.cjs)'\);/gm),
+    ].map((match) => match[1]);
+    const pkgbuild = fs.readFileSync(path.join(__dirname, '..', 'packaging', 'arch', 'PKGBUILD'), 'utf8');
+    const shellPackage = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    for (const file of localRequires) {
+        assert.ok(
+            pkgbuild.includes(`shell/${file}`),
+            `packaging/arch/PKGBUILD must install shell/${file}`,
+        );
+        assert.ok(
+            Array.isArray(shellPackage.build?.files) && shellPackage.build.files.includes(file),
+            `shell/package.json build.files must include ${file}`,
+        );
+    }
+
+    for (const channel of [
+        'origami:update-get-state',
+        'origami:update-check',
+        'origami:update-install',
+        'origami:update-dismiss',
+        'origami:update-restart',
+    ]) {
+        assert.ok(ipcHandlers.has(channel), `missing update IPC handler ${channel}`);
+    }
+    await ipcHandlers.get('origami:update-restart')();
+    assert.strictEqual(relaunchCalls, 1, 'restart must relaunch');
+    assert.strictEqual(exitCode, 0, 'restart must exit with code 0');
 
     assert.strictEqual(trays.length, 1, 'expected one tray icon');
     const tray = trays[0];

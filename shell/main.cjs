@@ -3,6 +3,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
+const { createUpdateManager } = require('./update.cjs');
 
 app.setName('Origami');
 
@@ -246,6 +247,7 @@ const E2E = process.argv.includes('--e2e');
 let winRef = null;
 let trayRef = null;
 let isQuitting = false;
+let updateManager = null;
 
 // ------------------------------------------------------------ desktop icon
 // Two transparent Origami bird variants: light desktop backgrounds use the
@@ -479,6 +481,16 @@ app.whenReady().then(() => {
     // The frontend bundle is replaced in place on rebuilds; never serve
     // stale chunks from the HTTP cache.
     session.defaultSession.clearCache().catch(() => {});
+    updateManager = createUpdateManager({
+        app,
+        net,
+        spawn,
+        fs,
+        path,
+        onState: (state) => {
+            if (winRef && !winRef.isDestroyed()) winRef.webContents.send('origami:update-state', state);
+        },
+    });
     startSidecar();
     protocol.handle('origami', async (request) => {
         const url = new URL(request.url);
@@ -569,6 +581,13 @@ app.whenReady().then(() => {
         return net.fetch(pathToFileURL(filePath).href);
     });
     ipcMain.handle('origami:invoke', (_event, cmd, args) => invoke(cmd, args));
+    ipcMain.handle('origami:update-get-state', () => updateManager.getState());
+    ipcMain.handle('origami:update-check', (_event, options) => updateManager.check(options ?? {}));
+    ipcMain.handle('origami:update-install', () => updateManager.install());
+    ipcMain.handle('origami:update-dismiss', () => updateManager.dismiss());
+    ipcMain.handle('origami:update-restart', () => {
+        updateManager.restart();
+    });
     ipcMain.handle('origami:clipboard-write', (_event, text) => {
         clipboard.writeText(String(text ?? ''));
         return true;

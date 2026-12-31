@@ -38,6 +38,8 @@ package() {
     "$pkgdir/usr/lib/origami/app/main.cjs"
   install -Dm644 shell/preload.cjs \
     "$pkgdir/usr/lib/origami/app/preload.cjs"
+  install -Dm644 shell/update.cjs \
+    "$pkgdir/usr/lib/origami/app/update.cjs"
   install -Dm644 shell/origami.css \
     "$pkgdir/usr/lib/origami/app/origami.css"
   install -Dm644 shell/package.json \

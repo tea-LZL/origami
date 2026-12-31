@@ -98,6 +98,8 @@ jobs:
           bash -n shell/build-frontend.sh
           node --check shell/main.cjs
           node --check shell/preload.cjs
+          node --check shell/update.cjs
+          node --test shell/update.test.cjs
           node shell/check-tray.cjs
 
       - name: Get pnpm store directory
@@ -119,6 +121,9 @@ jobs:
         run: |
           cd proton-webclients/applications/mail
           ./node_modules/.bin/vitest --run \
+            src/app/origami/OrigamiUpdateToaster.test.tsx \
+            src/app/origami/OrigamiUpdateSettings.test.tsx \
+            src/app/origami/adapter.update.test.ts \
             src/app/components/list/tip/useTips.test.tsx \
             src/app/components/list/banners/auto-delete/AutoDeleteBanner.test.tsx \
             src/app/hooks/drawer/useMailDrawer.test.tsx \
@@ -214,6 +219,7 @@ jobs:
           grep -F '/usr/lib/origami/app' package-check/usr/bin/origami >/dev/null
           test -f package-check/usr/lib/origami/app/main.cjs
           test -f package-check/usr/lib/origami/app/preload.cjs
+          test -f package-check/usr/lib/origami/app/update.cjs
           test -f package-check/usr/lib/origami/app/origami.css
           test -f package-check/usr/lib/origami/proton-dist/index.html
           test -x package-check/usr/lib/origami/origami-sidecar
