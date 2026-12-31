@@ -40,6 +40,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::oauth::OAuthProvider;
 use crate::{private_fs, Error, Result};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,6 +154,19 @@ pub struct AccountConfig {
     /// Plain-text signature appended to new compositions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Persisted OAuth provider for custom Google Workspace / Microsoft 365
+    /// domains that cannot be inferred from the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provider: Option<OAuthProvider>,
+}
+
+impl AccountConfig {
+    /// The configured OAuth provider, falling back to well-known consumer
+    /// domains for accounts saved before the field was persisted.
+    pub fn oauth_provider(&self) -> Option<OAuthProvider> {
+        self.oauth_provider
+            .or_else(|| OAuthProvider::from_domain(&self.email))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,5 +600,29 @@ mod tests {
             assert!(!path.exists());
             assert!(Secret::Keyring { entry }.resolve().is_err());
         });
+    }
+
+    #[test]
+    fn oauth_provider_persists_for_custom_domain_accounts() {
+        let config: Config = toml::from_str(
+            r#"
+[accounts.work]
+name = "Work"
+email = "me@company.example"
+oauth_provider = "google"
+"#,
+        )
+        .unwrap();
+        let account = &config.accounts["work"];
+        assert_eq!(
+            account.oauth_provider,
+            Some(crate::oauth::OAuthProvider::Google)
+        );
+        assert_eq!(
+            account.oauth_provider(),
+            Some(crate::oauth::OAuthProvider::Google)
+        );
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("oauth_provider = \"google\""));
     }
 }

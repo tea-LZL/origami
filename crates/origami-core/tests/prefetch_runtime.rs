@@ -28,6 +28,7 @@ fn spawn_recent_prefetch_without_a_runtime_does_not_panic() {
         smtp: None,
         sieve: None,
         signature: None,
+        oauth_provider: None,
     };
 
     // Deliberately not a `#[tokio::test]`: no runtime is entered on this

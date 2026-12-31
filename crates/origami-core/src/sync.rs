@@ -1560,11 +1560,11 @@ impl SyncEngine {
                 // them. A UID-only SEARCH is much cheaper than refetching
                 // envelopes and keeps the local folder convergent.
                 let vanished_started = std::time::Instant::now();
-                let remote_uids: HashSet<u32> = backend
-                    .search_all_uids(mailbox_name)
-                    .await?
-                    .into_iter()
-                    .collect();
+                let remote_uids: HashSet<u32> =
+                    with_network_timeout(backend.search_all_uids(mailbox_name))
+                        .await?
+                        .into_iter()
+                        .collect();
                 for uid in self.store.message_uids(folder_db_id)? {
                     if !remote_uids.contains(&uid)
                         && self.store.delete_message_by_uid(folder_db_id, uid)?
@@ -1725,17 +1725,35 @@ impl SyncEngine {
         let _guard = acquire_bounded(body_lock, LOCK_WAIT_BOUND).await?;
 
         if let Some(hash) = self.store.blob_hash(folder_db_id, server_uid)? {
-            if self
-                .store
-                .parsed_message(folder_db_id, server_uid)?
-                .is_none()
-            {
-                let raw = self.blobs.get(&hash)?;
-                self.cache_parsed_message(folder_db_id, server_uid, &hash, &raw)?;
+            if !self.blobs.contains(&hash) {
+                self.store.clear_blob_hash(folder_db_id, server_uid)?;
+            } else {
+                if self
+                    .store
+                    .parsed_message(folder_db_id, server_uid)?
+                    .is_none()
+                {
+                    let raw = self.blobs.get(&hash)?;
+                    self.cache_parsed_message(folder_db_id, server_uid, &hash, &raw)?;
+                }
+                return Ok(hash);
             }
-            return Ok(hash);
+        }
+        if let Some(envelope) = self.store.get_envelope(folder_db_id, server_uid)? {
+            if envelope.size as usize > crate::message::MAX_MESSAGE_BYTES {
+                return Err(Error::Backend(format!(
+                    "message exceeds the {}-byte size limit",
+                    crate::message::MAX_MESSAGE_BYTES
+                )));
+            }
         }
         let raw = with_network_timeout(backend.fetch_message(mailbox, server_uid)).await?;
+        if raw.len() > crate::message::MAX_MESSAGE_BYTES {
+            return Err(Error::Backend(format!(
+                "message exceeds the {}-byte size limit",
+                crate::message::MAX_MESSAGE_BYTES
+            )));
+        }
         let hash = self.blobs.put(&raw)?;
         self.cache_parsed_message(folder_db_id, server_uid, &hash, &raw)?;
         Ok(hash)
@@ -3300,6 +3318,7 @@ mod smtp_crash_tests {
             }),
             sieve: None,
             signature: None,
+            oauth_provider: None,
         }
     }
 

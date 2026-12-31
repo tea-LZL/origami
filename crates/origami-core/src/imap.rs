@@ -704,12 +704,15 @@ impl ImapBackend {
         self.run(move |client| {
             select_blocking(client, &mailbox)?;
 
+            let limit = u32::try_from(crate::message::MAX_MESSAGE_BYTES.saturating_add(1))
+                .unwrap_or(u32::MAX);
+            let partial_len = NonZeroU32::new(limit.max(2)).unwrap_or(NonZeroU32::MIN);
             let base_items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
                 MessageDataItemName::Uid,
                 MessageDataItemName::BodyStructure,
                 MessageDataItemName::BodyExt {
                     section: Some(Section::Header(None)),
-                    partial: None,
+                    partial: Some((0, partial_len)),
                     peek: true,
                 },
             ]);
@@ -735,6 +738,12 @@ impl ImapBackend {
                                 .0
                                 .map(|bytes| bytes.as_ref().to_vec())
                                 .unwrap_or_default();
+                            if headers.len() > crate::message::MAX_MESSAGE_BYTES {
+                                return Err(Error::Backend(format!(
+                                    "message headers exceed the {}-byte size limit",
+                                    crate::message::MAX_MESSAGE_BYTES
+                                )));
+                            }
                         }
                         _ => {}
                     }
@@ -777,12 +786,12 @@ impl ImapBackend {
                     let part = imap_part(path)?;
                     requests.push(MessageDataItemName::BodyExt {
                         section: Some(Section::Mime(part.clone())),
-                        partial: None,
+                        partial: Some((0, partial_len)),
                         peek: true,
                     });
                     requests.push(MessageDataItemName::BodyExt {
                         section: Some(Section::Part(part)),
-                        partial: None,
+                        partial: Some((0, partial_len)),
                         peek: true,
                     });
                 }
@@ -801,12 +810,17 @@ impl ImapBackend {
                                 ..
                             } => {
                                 if let Some(key) = fetched_section_key(&section) {
-                                    sections.insert(
-                                        key,
-                                        data.0
-                                            .map(|bytes| bytes.as_ref().to_vec())
-                                            .unwrap_or_default(),
-                                    );
+                                    let bytes = data
+                                        .0
+                                        .map(|bytes| bytes.as_ref().to_vec())
+                                        .unwrap_or_default();
+                                    if bytes.len() > crate::message::MAX_MESSAGE_BYTES {
+                                        return Err(Error::Backend(format!(
+                                            "message section exceeds the {}-byte size limit",
+                                            crate::message::MAX_MESSAGE_BYTES
+                                        )));
+                                    }
+                                    sections.insert(key, bytes);
                                 }
                             }
                             _ => {}
@@ -1052,10 +1066,13 @@ impl MailBackend for ImapBackend {
             let sequence_set = SequenceSet::try_from(vec![uid])
                 .map_err(|_| Error::Backend("invalid UID set".into()))?;
             // BODY.PEEK[] — never marks the message \Seen.
+            let limit = u32::try_from(crate::message::MAX_MESSAGE_BYTES.saturating_add(1))
+                .unwrap_or(u32::MAX);
+            let partial_len = NonZeroU32::new(limit.max(2)).unwrap_or(NonZeroU32::MIN);
             let item_names = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
                 MessageDataItemName::BodyExt {
                     section: None,
-                    partial: None,
+                    partial: Some((0, partial_len)),
                     peek: true,
                 },
             ]);
@@ -1074,6 +1091,12 @@ impl MailBackend for ImapBackend {
                 for item in items {
                     if let MessageDataItem::BodyExt { data, .. } = item {
                         if let Some(bytes) = data.0 {
+                            if bytes.as_ref().len() > crate::message::MAX_MESSAGE_BYTES {
+                                return Err(Error::Backend(format!(
+                                    "message exceeds the {}-byte size limit",
+                                    crate::message::MAX_MESSAGE_BYTES
+                                )));
+                            }
                             return Ok(bytes.as_ref().to_vec());
                         }
                     }

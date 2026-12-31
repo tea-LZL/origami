@@ -1499,11 +1499,15 @@ impl Store {
 
     pub fn total_unread(&self) -> Result<u32> {
         let conn = self.conn()?;
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE flags_json NOT LIKE '%\"Seen\"%'",
-            [],
-            |row| row.get(0),
-        )?;
+        let sql = format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT DISTINCT f.account_id || ':' || {LOGICAL_KEY_SQL}
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                  WHERE m.flags_json NOT LIKE '%\"Seen\"%'
+             )"
+        );
+        let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
         u32::try_from(count).map_err(|_| Error::Backend("unread count exceeds u32".into()))
     }
 
@@ -1573,7 +1577,7 @@ impl Store {
                 r.get::<_, String>(14)?,
             ))
         })?;
-        let mut out = Vec::new();
+        let mut physical = Vec::new();
         for row in rows {
             let (
                 id,
@@ -1590,30 +1594,33 @@ impl Store {
                 flags_json,
                 keywords_json,
                 has_att,
-                _account_id,
+                account_id,
             ) = row?;
-            out.push(Envelope {
-                id,
-                mailbox_id: mailbox_id.clone(),
-                subject,
-                from: serde_json::from_str(&from_json).unwrap_or_default(),
-                to: serde_json::from_str(&to_json).unwrap_or_default(),
-                date,
-                received_at,
-                flags: serde_json::from_str(&flags_json).unwrap_or_default(),
-                keywords: serde_json::from_str(&keywords_json).unwrap_or_default(),
-                has_attachment: has_att != 0,
-                size: size as u32,
-                server_uid: Some(uid as u32),
-                message_id,
-                thread_id,
-                sources: vec![EnvelopeSource {
-                    mailbox_id,
-                    server_uid: uid as u32,
-                }],
-            });
+            physical.push((
+                account_id,
+                Envelope {
+                    id,
+                    mailbox_id: mailbox_id.clone(),
+                    subject,
+                    from: serde_json::from_str(&from_json).unwrap_or_default(),
+                    to: serde_json::from_str(&to_json).unwrap_or_default(),
+                    date,
+                    received_at,
+                    flags: serde_json::from_str(&flags_json).unwrap_or_default(),
+                    keywords: serde_json::from_str(&keywords_json).unwrap_or_default(),
+                    has_attachment: has_att != 0,
+                    size: size as u32,
+                    server_uid: Some(uid as u32),
+                    message_id,
+                    thread_id,
+                    sources: vec![EnvelopeSource {
+                        mailbox_id,
+                        server_uid: uid as u32,
+                    }],
+                },
+            ));
         }
-        Ok(out)
+        Ok(deduplicate_envelopes(physical))
     }
 
     /// Count logical messages across physical folders without counting a
@@ -3216,6 +3223,33 @@ impl Store {
     }
 
     /// Blob hash of a message body, if fetched.
+    /// Forget a body pointer whose blob vanished from disk, and drop any
+    /// parsed cache tied to the old content so the next open re-fetches.
+    pub fn clear_blob_hash(&self, folder_id: &str, server_uid: u32) -> Result<bool> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND server_uid = ?2",
+                params![folder_id, server_uid as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        let cleared = tx.execute(
+            "UPDATE messages SET blob_hash = NULL WHERE id = ?1 AND blob_hash IS NOT NULL",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM message_cache WHERE message_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(cleared > 0)
+    }
+
     pub fn blob_hash(&self, folder_id: &str, server_uid: u32) -> Result<Option<String>> {
         let conn = self.conn()?;
         Ok(conn
@@ -3378,10 +3412,7 @@ impl Store {
         let conn = self.conn()?;
         let (clauses, values) = Self::search_where_mode(query, mode);
         let sql = format!(
-            "SELECT COUNT(DISTINCT f.account_id || ':' || COALESCE(
-                        NULLIF(TRIM(TRIM(m.message_id), '<>'), ''),
-                        m.id
-                    ))
+            "SELECT COUNT(DISTINCT f.account_id || ':' || {LOGICAL_KEY_SQL})
                FROM messages m
                JOIN folders f ON f.id = m.folder_id
                JOIN accounts a ON a.id = f.account_id

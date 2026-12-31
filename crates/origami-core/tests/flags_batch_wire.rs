@@ -431,6 +431,7 @@ async fn queued_bulk_flags_replay_as_one_store() {
         smtp: None,
         sieve: None,
         signature: None,
+        oauth_provider: None,
     };
     state.lock().expect("wire state").commands.clear();
     engine

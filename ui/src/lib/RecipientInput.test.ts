@@ -110,4 +110,30 @@ describe("RecipientInput", () => {
 
     expect(onChange).toHaveBeenCalledWith("alice@example.org");
   });
+
+  it("shows_display_names_and_commits_pasted_named_recipients", async () => {
+    const onChange = vi.fn();
+    render(RecipientInput, {
+      props: {
+        value: '"Doe, John" <john@example.org>, bob@example.org',
+        label: "To",
+        correspondents,
+        onChange,
+      },
+    });
+
+    const chips = screen.getByRole("group", { name: "To recipients" });
+    expect(within(chips).getByText("Doe, John")).toBeInTheDocument();
+    expect(within(chips).getByText("bob@example.org")).toBeInTheDocument();
+
+    const input = screen.getByRole("combobox", { name: "To" });
+    await fireEvent.input(input, {
+      target: { value: "Alice Smith <alice@example.org>, carol@example.org" },
+    });
+    await fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(onChange).toHaveBeenLastCalledWith(
+      '"Doe, John" <john@example.org>, bob@example.org, Alice Smith <alice@example.org>, carol@example.org',
+    );
+  });
 });

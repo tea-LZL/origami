@@ -387,6 +387,7 @@ async fn failed_batch_falls_back_to_per_message_fetches() {
         smtp: None,
         sieve: None,
         signature: None,
+        oauth_provider: None,
     };
     let cached = engine
         .prefetch_recent("wire", &config, None)

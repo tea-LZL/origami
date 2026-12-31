@@ -325,6 +325,19 @@ fn sync_state_roundtrip() {
 }
 
 #[test]
+fn clear_blob_hash_drops_stale_body_and_parsed_cache() {
+    let (store, _account, folder) = setup();
+    store
+        .upsert_envelope(&folder, &envelope(1, "stale blob"))
+        .unwrap();
+    store.set_body(&folder, 1, "hash1", "body text").unwrap();
+    assert!(store.blob_hash(&folder, 1).unwrap().is_some());
+    assert!(store.clear_blob_hash(&folder, 1).unwrap());
+    assert!(store.blob_hash(&folder, 1).unwrap().is_none());
+    assert!(!store.clear_blob_hash(&folder, 1).unwrap());
+}
+
+#[test]
 fn clear_folder_messages_wipes_rows_and_fts() {
     let (store, _account, folder) = setup();
     store
@@ -2152,6 +2165,54 @@ fn thread_envelopes_spans_folders_within_account() {
 }
 
 #[test]
+fn thread_envelopes_merge_label_copies_into_one_member() {
+    let (store, account, inbox) = setup();
+    let archive = store
+        .upsert_folder(&account, "[Gmail]/All Mail", MailboxRole::Archive)
+        .unwrap();
+    let mut first = envelope(1, "Re: copied thread");
+    first.thread_id = Some("thread-copy".into());
+    first.message_id = Some("<copied-thread@example.org>".into());
+    let mut second = first.clone();
+    second.server_uid = Some(2);
+    store.upsert_envelope(&inbox, &first).unwrap();
+    store.upsert_envelope(&archive, &second).unwrap();
+
+    let members = store.thread_envelopes(&account, "thread-copy").unwrap();
+    assert_eq!(members.len(), 1, "label copies collapse into one member");
+    assert_eq!(members[0].sources.len(), 2);
+}
+
+#[test]
+fn total_unread_counts_logical_messages_not_label_copies() {
+    let (store, account, inbox) = setup();
+    let archive = store
+        .upsert_folder(&account, "[Gmail]/All Mail", MailboxRole::Archive)
+        .unwrap();
+    let mut first = envelope(1, "unread copy");
+    first.message_id = Some("<unread-copy@example.org>".into());
+    first.flags.clear();
+    let mut second = first.clone();
+    second.server_uid = Some(2);
+    store.upsert_envelope(&inbox, &first).unwrap();
+    store.upsert_envelope(&archive, &second).unwrap();
+
+    assert_eq!(store.total_unread().unwrap(), 1);
+    let mut seen = first.clone();
+    seen.flags = vec![Flag::Seen];
+    store.upsert_envelope(&inbox, &seen).unwrap();
+    assert_eq!(
+        store.total_unread().unwrap(),
+        1,
+        "one unseen copy keeps the logical message unread"
+    );
+    let mut seen_copy = second.clone();
+    seen_copy.flags = vec![Flag::Seen];
+    store.upsert_envelope(&archive, &seen_copy).unwrap();
+    assert_eq!(store.total_unread().unwrap(), 0);
+}
+
+#[test]
 fn folder_subscriptions_toggle_and_persist() {
     let (store, account, folder) = setup();
 
@@ -2212,6 +2273,34 @@ fn search_count_matches_page_total() {
     assert_eq!(store.search_count("is:unread").unwrap(), 3);
     assert_eq!(store.search_count("is:read").unwrap(), 0);
     assert_eq!(store.search_count("nonsense-zzz").unwrap(), 0);
+}
+
+#[test]
+fn search_count_matches_page_for_label_copies() {
+    let (store, account, inbox) = setup();
+    let archive = store
+        .upsert_folder(&account, "[Gmail]/All Mail", MailboxRole::Archive)
+        .unwrap();
+    let mut first = envelope(1, "invoice label copy");
+    first.message_id = Some("<search-copy@example.org>".into());
+    let mut second = first.clone();
+    second.server_uid = Some(2);
+    store.upsert_envelope(&inbox, &first).unwrap();
+    store.upsert_envelope(&archive, &second).unwrap();
+    let parsed = ParsedMessage {
+        text: Some("invoice label copy".to_string()),
+        ..Default::default()
+    };
+    store
+        .set_parsed_message_and_index(&inbox, 1, &parsed, "thread-copy")
+        .unwrap();
+    store
+        .set_parsed_message_and_index(&archive, 2, &parsed, "thread-copy")
+        .unwrap();
+
+    let page = store.search_page("invoice", 1, 10).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(store.search_count("invoice").unwrap(), 1);
 }
 
 #[test]

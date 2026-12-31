@@ -28,13 +28,29 @@ impl PkceChallenge {
 
 /// Known OAuth 2.0 providers; the UI uses this table to build the
 /// right `auth_url` / `token_url` and scope set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OAuthProvider {
     Google,
     Microsoft,
 }
 
 impl OAuthProvider {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "google" => Some(Self::Google),
+            "microsoft" => Some(Self::Microsoft),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Microsoft => "microsoft",
+        }
+    }
+
     pub fn from_domain(email: &str) -> Option<Self> {
         let domain = email.rsplit_once('@')?.1.to_ascii_lowercase();
         match domain.as_str() {

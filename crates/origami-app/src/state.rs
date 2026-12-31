@@ -310,7 +310,6 @@ impl AppState {
         let initial_account = account.clone();
         let initial_cancel = token.clone();
         let account_errors = self.account_errors.clone();
-        let syncing_accounts = self.syncing_accounts.clone();
         self.syncing_accounts
             .lock()
             .unwrap()
@@ -332,15 +331,17 @@ impl AppState {
                 )
                 .await
                 {
+                    // Do not strand the account when the startup refresh hits
+                    // a transient failure: start the sync loop anyway so its
+                    // retry policy and the periodic refresh task can recover.
                     tracing::warn!(account = %initial_account_id, "OAuth refresh failed: {error}");
                     account_errors.lock().unwrap().insert(
                         initial_account_id.clone(),
                         format!("OAuth token expired: {error}"),
                     );
-                    syncing_accounts.lock().unwrap().remove(&initial_account_id);
-                    return;
+                } else {
+                    account_errors.lock().unwrap().remove(&initial_account_id);
                 }
-                account_errors.lock().unwrap().remove(&initial_account_id);
             }
             engine
                 .run_account_loop(aid.clone(), sync_account, token_clone)
@@ -652,7 +653,23 @@ async fn refresh_oauth_token(
     oauth: &OAuthConfig,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let Some(provider) = OAuthProvider::from_domain(&account.email) else {
+    let is_oauth = account.imap.as_ref().is_some_and(|imap| {
+        matches!(
+            imap.auth,
+            AuthMechanism::Xoauth2 | AuthMechanism::Oauthbearer
+        )
+    }) || account.smtp.as_ref().is_some_and(|smtp| {
+        matches!(
+            smtp.auth,
+            AuthMechanism::Xoauth2 | AuthMechanism::Oauthbearer
+        )
+    });
+    let Some(provider) = account.oauth_provider() else {
+        if is_oauth {
+            return Err(Error::Config(format!(
+                "OAuth provider is not configured for account `{account_id}`; set oauth_provider to google or microsoft"
+            )));
+        }
         return Ok(());
     };
     let refresh = Secret::Keyring {
@@ -675,7 +692,10 @@ async fn refresh_oauth_token(
         ),
     };
     let Some(client_id) = client_id else {
-        return Ok(());
+        return Err(Error::Config(format!(
+            "no OAuth client id configured for provider `{}`",
+            provider.as_str()
+        )));
     };
     let tokens = refresh_token_blocking(provider, client_id, client_secret, &refresh).await?;
     if cancel.is_cancelled() {
@@ -925,6 +945,7 @@ mod tests {
                 smtp: None,
                 sieve: None,
                 signature: None,
+                oauth_provider: None,
             },
         );
         let config = Arc::new(RwLock::new(config));
@@ -1202,6 +1223,7 @@ mod tests {
                 smtp: None,
                 sieve: None,
                 signature: None,
+                oauth_provider: None,
             },
         );
         let config = Arc::new(RwLock::new(config));
@@ -1299,5 +1321,34 @@ mod tests {
             0,
             "a stopped account worker must not write after removal"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_oauth_token_reports_missing_provider_for_custom_domain() {
+        let account = AccountConfig {
+            name: "Work".into(),
+            email: "me@company.example".into(),
+            default: false,
+            imap: Some(ImapConfig {
+                host: "imap.company.example".into(),
+                port: None,
+                tls: true,
+                starttls: false,
+                auth: AuthMechanism::Xoauth2,
+                username: "me@company.example".into(),
+                secret: None,
+            }),
+            smtp: None,
+            sieve: None,
+            signature: None,
+            oauth_provider: None,
+        };
+        let cancel = CancellationToken::new();
+        let error = refresh_oauth_token("work", &account, &OAuthConfig::default(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("OAuth provider is not configured"));
     }
 }

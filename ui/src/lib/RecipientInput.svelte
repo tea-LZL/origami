@@ -1,5 +1,10 @@
 <script lang="ts">
   import type { Correspondent } from "./api";
+  import {
+    parseRecipientList,
+    recipientLabel,
+    type ParsedRecipient,
+  } from "./recipients";
 
   interface Props {
     value: string;
@@ -15,21 +20,14 @@
   let open = $state(false);
   let active = $state(-1);
 
-  function parseRecipients(raw: string): string[] {
-    return raw
-      .split(/[,\s]+/)
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
-
-  const recipients = $derived(parseRecipients(value));
+  const recipients = $derived(parseRecipientList(value));
   const listId = $derived(`recipients-${label.toLowerCase()}`);
   const suggestions = $derived.by(() => {
     if (!open) return [];
     const query = typed.trim().toLowerCase();
     return correspondents
       .filter((contact) => !recipients.some(
-        (recipient) => recipient.toLowerCase() === contact.addr.toLowerCase(),
+        (recipient) => recipient.addr.toLowerCase() === contact.addr.toLowerCase(),
       ))
       .filter((contact) => !query
         || contact.addr.toLowerCase().includes(query)
@@ -43,8 +41,16 @@
       .slice(0, 8);
   });
 
-  function isAddress(candidate: string): boolean {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate);
+  function commitList(candidates: ParsedRecipient[]): void {
+    const next = [...recipients];
+    for (const candidate of candidates) {
+      if (!candidate.raw) continue;
+      if (next.some((item) => item.addr.toLowerCase() === candidate.addr.toLowerCase())) continue;
+      next.push(candidate);
+    }
+    if (next.length !== recipients.length) {
+      onChange?.(next.map((item) => item.raw).join(", "));
+    }
   }
 
   function commit(): void {
@@ -53,25 +59,24 @@
     open = false;
     active = -1;
     if (!candidate) return;
-    if (recipients.some((item) => item.toLowerCase() === candidate.toLowerCase())) return;
-    onChange?.([...recipients, candidate].join(", "));
+    commitList(parseRecipientList(candidate));
   }
 
   function pick(contact: Correspondent): void {
     typed = "";
     open = false;
     active = -1;
-    if (recipients.some((item) => item.toLowerCase() === contact.addr.toLowerCase())) return;
-    onChange?.([...recipients, contact.addr].join(", "));
+    if (recipients.some((item) => item.addr.toLowerCase() === contact.addr.toLowerCase())) return;
+    onChange?.([...recipients.map((item) => item.raw), contact.addr].join(", "));
   }
 
-  function remove(recipient: string): void {
-    onChange?.(recipients.filter((item) => item !== recipient).join(", "));
+  function remove(recipient: ParsedRecipient): void {
+    onChange?.(recipients.filter((item) => item.raw !== recipient.raw).map((item) => item.raw).join(", "));
   }
 
   function removeLast(): void {
     if (recipients.length === 0) return;
-    onChange?.(recipients.slice(0, -1).join(", "));
+    onChange?.(recipients.slice(0, -1).map((item) => item.raw).join(", "));
   }
 
   function onKeydown(event: KeyboardEvent): void {
@@ -117,18 +122,18 @@
 <div class="recipients">
   <span class="recipients-label">{label}</span>
   <span class="chips" role="group" aria-label={`${label} recipients`}>
-    {#each recipients as recipient (recipient)}
-      {@const valid = isAddress(recipient)}
-      <span class="chip" class:invalid={!valid}>
+    {#each recipients as recipient (recipient.raw)}
+      {@const chipLabel = recipientLabel(recipient)}
+      <span class="chip" class:invalid={!recipient.valid}>
         <span
           class="chip-text"
-          aria-invalid={valid ? undefined : "true"}
-          title={valid ? undefined : "Not a valid email address"}
-        >{recipient}</span>
+          aria-invalid={recipient.valid ? undefined : "true"}
+          title={recipient.valid ? recipient.addr : "Not a valid email address"}
+        >{chipLabel}</span>
         <button
           type="button"
           class="chip-remove"
-          aria-label={`Remove ${recipient}`}
+          aria-label={`Remove ${chipLabel}`}
           onclick={() => remove(recipient)}
         >×</button>
       </span>

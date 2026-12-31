@@ -251,6 +251,7 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             opt(args, "password"),
             opt(args, "oauthAccessToken"),
             opt(args, "oauthRefreshToken"),
+            opt(args, "oauthProvider"),
         )
         .await),
         "remove_account" => ok(commands::remove_account_impl(state, req(args, "accountId")?).await),
@@ -269,6 +270,7 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             opt(args, "oauthAccessToken"),
             opt(args, "oauthRefreshToken"),
             opt(args, "signature"),
+            opt(args, "oauthProvider"),
         )
         .await),
         "get_account_settings" => ok(commands::get_account_settings_impl(
