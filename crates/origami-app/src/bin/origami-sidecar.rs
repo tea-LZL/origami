@@ -169,6 +169,7 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             req(args, "draft")?,
         )),
         "list_composer_drafts" => ok(commands::list_composer_drafts_impl(state)),
+        "list_composer_draft_summaries" => ok(commands::list_composer_draft_summaries_impl(state)),
         "delete_composer_draft" => {
             ok(commands::delete_composer_draft_impl(state, req(args, "id")?).await)
         }

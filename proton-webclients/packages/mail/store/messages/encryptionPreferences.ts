@@ -79,7 +79,24 @@ export const getEncryptionPreferences = ({
         let apiKeysConfig: ApiKeysConfig;
         let pinnedKeysConfig: PinnedKeysConfig;
         if (selfAddress) {
-            try {
+            const hasAddressKeys =
+                (selfAddress.Keys?.length ?? 0) > 0 || (selfAddress.HasKeys ?? 0) > 0;
+            if (!hasAddressKeys) {
+                // Origami lift: local accounts have no Proton address keys, so
+                // key resolution cannot produce a primary key. Treat the
+                // recipient as an external plaintext address instead of
+                // aborting send verification with "Unexpected number of primary keys".
+                // Only keyless addresses take this path; errors for addresses
+                // that do have keys must propagate instead of silently
+                // downgrading encryption.
+                selfSend = undefined;
+                apiKeysConfig = {
+                    publicKeys: [],
+                    RecipientType: RECIPIENT_TYPES.TYPE_EXTERNAL,
+                    ktVerificationResult: { status: KT_VERIFICATION_STATUS.VERIFIED_KEYS },
+                };
+                pinnedKeysConfig = { pinnedKeys: [], isContact: false };
+            } else {
                 // we do not trust the public keys in ownAddress (they will be deprecated in the API response soon anyway)
                 const selfAddressKeys = await dispatch(addressKeysThunk({ addressID: selfAddress.ID }));
                 const activeAddressKeys = await getActiveAddressKeys(selfAddress.SignedKeyList, selfAddressKeys);
@@ -93,18 +110,6 @@ export const getEncryptionPreferences = ({
                 apiKeysConfig = {
                     publicKeys: [],
                     RecipientType: RECIPIENT_TYPES.TYPE_INTERNAL,
-                    ktVerificationResult: { status: KT_VERIFICATION_STATUS.VERIFIED_KEYS },
-                };
-                pinnedKeysConfig = { pinnedKeys: [], isContact: false };
-            } catch {
-                // Origami lift: local accounts have no Proton address keys, so
-                // self-send key resolution cannot produce a primary key. Treat
-                // the recipient as an external plaintext address instead of
-                // aborting send verification with "Unexpected number of primary keys".
-                selfSend = undefined;
-                apiKeysConfig = {
-                    publicKeys: [],
-                    RecipientType: RECIPIENT_TYPES.TYPE_EXTERNAL,
                     ktVerificationResult: { status: KT_VERIFICATION_STATUS.VERIFIED_KEYS },
                 };
                 pinnedKeysConfig = { pinnedKeys: [], isContact: false };

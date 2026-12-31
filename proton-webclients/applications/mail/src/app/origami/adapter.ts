@@ -1652,7 +1652,7 @@ function labelsForEnvelope(state: BridgeState, env: OrigamiEnvelope) {
         const labelId = state.labelByMailboxId.get(source.mailboxId);
         if (labelId) ids.add(labelId);
     }
-    if (ALL_MAIL_MEMBER_LABELS.some((labelId) => ids.has(labelId))) {
+    if (env.sources.length > 0 && ALL_MAIL_MEMBER_LABELS.some((labelId) => ids.has(labelId))) {
         ids.add(ALL_MAIL_ID);
     }
     if (env.flags.includes('Flagged')) ids.add(STARRED_ID);
@@ -1877,6 +1877,51 @@ function persistedDraftTimestamp(id: string, index: number): number {
     return value > 1e12 ? Math.floor(value / 1000) : value;
 }
 
+function draftThreadId(id: string): string {
+    return `draft-thread-${id}`;
+}
+
+function normalizeDraftConversationId(id: string, candidate: unknown): string {
+    return typeof candidate === 'string' && candidate && candidate !== id
+        ? candidate
+        : draftThreadId(id);
+}
+
+function resolveDraftAccount(state: BridgeState, accountId: unknown): OrigamiAccount | null {
+    if (accountId === null || accountId === undefined || accountId === '') {
+        return primaryAccount(state);
+    }
+    return (
+        state.accounts.find((account) => account.dbId === accountId || account.id === accountId) ?? null
+    );
+}
+
+function persistedDraftIsBlank(
+    html: string,
+    subject: string,
+    toList: ReturnType<typeof parseDraftRecipientList>,
+    ccList: ReturnType<typeof parseDraftRecipientList>,
+    bccList: ReturnType<typeof parseDraftRecipientList>,
+    attachmentCount: number
+): boolean {
+    const plainText = html
+        .replace(/<(style|script)[\s\S]*?<\/\1>/gi, '')
+        .replace(/<[^>]*>/g, '')
+        .replace(/&nbsp;|&#160;/gi, ' ')
+        .replace(/\s+/g, '')
+        .trim();
+    const hasMarkupContent = /<(?:img|video|audio|svg|canvas|iframe|object|embed|hr)\b/i.test(html);
+    return (
+        !toList.length &&
+        !ccList.length &&
+        !bccList.length &&
+        !subject.trim() &&
+        !plainText &&
+        !hasMarkupContent &&
+        attachmentCount === 0
+    );
+}
+
 function persistedDraftRecord(
     state: BridgeState,
     row: any,
@@ -1892,26 +1937,13 @@ function persistedDraftRecord(
     const ccList = parseDraftRecipientList(fields.cc);
     const bccList = parseDraftRecipientList(fields.bcc);
     const rawAttachments: any[] = Array.isArray(saved.attachments) ? saved.attachments : [];
-    const plainText = html
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;|&#160;/gi, ' ')
-        .replace(/\s+/g, '')
-        .trim();
-    if (
-        !toList.length &&
-        !ccList.length &&
-        !bccList.length &&
-        !subject.trim() &&
-        !plainText &&
-        rawAttachments.length === 0
-    ) {
+    if (persistedDraftIsBlank(html, subject, toList, ccList, bccList, rawAttachments.length)) {
         return null;
     }
 
-    const account =
-        state.accounts.find((a) => a.dbId === saved.accountId || a.id === saved.accountId) ??
-        primaryAccount(state);
+    const account = resolveDraftAccount(state, saved.accountId);
+    if (!account) return null;
+    const composeMode = fields.composeMode === 'plain' ? 'plain' : 'rich';
     const draftFolders = state.mailboxByLabelId.get(SYSTEM_LABELS.Drafts.id) ?? [];
     const mailboxId =
         draftFolders.find(
@@ -1947,7 +1979,7 @@ function persistedDraftRecord(
     const timestamp = persistedDraftTimestamp(id, index);
     // Keep the draft's synthetic thread id distinct from its message id so a
     // conversation detail load cannot overwrite the listed draft message.
-    const conversationId = `draft-thread-${id}`;
+    const conversationId = draftThreadId(id);
     const sender = { name: account.name || account.email, addr: account.email };
     const attachmentsMetadata = attachments.map((attachment) => ({
         ID: attachment.id,
@@ -2014,7 +2046,7 @@ function persistedDraftRecord(
         ParsedHeaders: { 'x-origami-plain': '1' },
         Attachments: attachmentsMetadata,
         AttachmentsMetadata: attachmentsMetadata,
-        MIMEType: 'text/html',
+        MIMEType: composeMode === 'plain' ? 'text/plain' : 'text/html',
         ReplyTo: recip(sender),
         ReplyTos: [recip(sender)],
     };
@@ -2036,6 +2068,37 @@ async function listPersistedDraftRecords(state: BridgeState): Promise<PersistedD
         if (record) records.push(record);
     }
     return records;
+}
+
+interface PersistedDraftSummary {
+    id: string;
+    accountId: string;
+    hasRemote: boolean;
+}
+
+async function listPersistedDraftSummaries(state: BridgeState): Promise<PersistedDraftSummary[]> {
+    const rows: any[] = (await invoke('list_composer_draft_summaries').catch(() => [])) ?? [];
+    if (!Array.isArray(rows)) return [];
+    const summaries: PersistedDraftSummary[] = [];
+    for (const row of rows) {
+        const id = String(row?.id ?? '');
+        if (!id) continue;
+        const html = typeof row?.html === 'string' ? row.html : '';
+        const subject = typeof row?.subject === 'string' ? row.subject : '';
+        const toList = parseDraftRecipientList(row?.to);
+        const ccList = parseDraftRecipientList(row?.cc);
+        const bccList = parseDraftRecipientList(row?.bcc);
+        const attachmentCount = Number.isFinite(Number(row?.attachmentCount))
+            ? Math.max(0, Number(row.attachmentCount))
+            : 0;
+        if (persistedDraftIsBlank(html, subject, toList, ccList, bccList, attachmentCount)) {
+            continue;
+        }
+        const account = resolveDraftAccount(state, row?.accountId);
+        if (!account) continue;
+        summaries.push({ id, accountId: account.dbId, hasRemote: row?.hasRemote === true });
+    }
+    return summaries;
 }
 
 async function findPersistedDraftRecord(
@@ -2395,23 +2458,25 @@ async function countsWithCategories(state: BridgeState) {
     const base = countsFor(state).filter((row) => !CATEGORY_LABEL_ID_SET.has(row.LabelID));
     const folderIds = folderIdsForListLabel(state, SYSTEM_LABELS.Inbox.id);
     const allMailFolderIds = folderIdsForListLabel(state, ALL_MAIL_ID);
-    const [rows, allMailTotal, allMailUnread, draftRecords] = await Promise.all([
+    const [rows, allMailTotal, allMailUnread, draftSummaries] = await Promise.all([
         invoke('category_counts', { folderIds }).catch(() => []),
         invoke('count_label_envelopes', { folderIds: allMailFolderIds }).catch(() => null),
         invoke('count_label_envelopes', { folderIds: allMailFolderIds, unreadOnly: true }).catch(() => null),
-        listPersistedDraftRecords(state),
+        listPersistedDraftSummaries(state),
     ]);
-    const localDrafts = draftRecords.filter(
-        (record) => !accountFilterDbId || record.accountId === accountFilterDbId
+    // Drafts with a remote copy are already included in the core folder totals.
+    // Only local-only drafts need to be added, otherwise synced drafts count twice.
+    const localOnlyDrafts = draftSummaries.filter(
+        (summary) => !summary.hasRemote && (!accountFilterDbId || summary.accountId === accountFilterDbId)
     ).length;
-    if (localDrafts > 0) {
+    if (localOnlyDrafts > 0) {
         const addTo = (labelId: string) => {
             let row = base.find((entry) => entry.LabelID === labelId);
             if (!row) {
                 row = { LabelID: labelId, Total: 0, Unread: 0 };
                 base.push(row);
             }
-            row.Total += localDrafts;
+            row.Total += localOnlyDrafts;
         };
         addTo(SYSTEM_LABELS.Drafts.id);
         addTo(ALL_DRAFTS_ID);
@@ -2476,7 +2541,7 @@ function takePendingMessageEvents() {
 }
 
 function draftListEventMessage(state: BridgeState, stored: any) {
-    const threadId = stored.ConversationID ?? `draft-thread-${stored.ID}`;
+    const threadId = normalizeDraftConversationId(stored.ID, stored.ConversationID);
     const attachments = state.composerAttachments.get(stored.ID) ?? [];
     const attachmentsMetadata = attachments.map((attachment) => ({
         ID: attachment.id,
@@ -2510,7 +2575,7 @@ function draftListEventMessage(state: BridgeState, stored: any) {
         SnoozeTime: 0,
         DisplaySnoozedReminder: false,
         NewsletterSubscriptionID: null,
-        MIMEType: 'text/html',
+        MIMEType: typeof stored.MIMEType === 'string' ? stored.MIMEType : 'text/html',
         AttachmentsMetadata: attachmentsMetadata,
     };
 }
@@ -3769,6 +3834,7 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                         bcc: fmt(msg.BCCList),
                         subject: msg.Subject ?? '',
                         html: typeof msg.Body === 'string' ? msg.Body : '',
+                        composeMode: msg.MIMEType === 'text/plain' ? 'plain' : 'rich',
                     },
                     attachments: (state.composerAttachments.get(id) ?? []).map((a) => ({
                         name: a.name,
@@ -3788,7 +3854,7 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         const stored = {
             ...msg,
             ID: id,
-            ConversationID: msg.ConversationID ?? id,
+            ConversationID: normalizeDraftConversationId(id, msg.ConversationID),
             Time: msg.Time ?? Math.floor(Date.now() / 1000),
             AddressID: msg.AddressID ?? primaryAccount(state).dbId,
             ParsedHeaders: { 'x-origami-plain': '1' },
@@ -3837,6 +3903,8 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         }
         const addrs = (list: any[]) =>
             (list ?? []).map((r: any) => (typeof r === 'string' ? r : r.Address ?? '')).filter(Boolean);
+        const isPlain = draft.MIMEType === 'text/plain';
+        const body = typeof draft.Body === 'string' ? draft.Body : '';
         try {
             await invoke('send_message', {
                 draft: {
@@ -3846,8 +3914,8 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                     cc: addrs(draft.CCList),
                     bcc: addrs(draft.BCCList),
                     subject: draft.Subject ?? '',
-                    html: typeof draft.Body === 'string' ? draft.Body : '',
-                    text: null,
+                    html: isPlain ? '' : body,
+                    text: isPlain ? body : null,
                     inReplyTo: null,
                     references: [],
                     attachments: attachments.map((a) => ({
@@ -3890,6 +3958,10 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             ...(previous ?? {}),
             ...msg,
             ID: id,
+            ConversationID: normalizeDraftConversationId(
+                id,
+                msg.ConversationID ?? previous?.ConversationID
+            ),
             ParsedHeaders: { 'x-origami-plain': '1' },
         };
         state.localDrafts.set(id, stored);

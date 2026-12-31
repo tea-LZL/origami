@@ -77,4 +77,34 @@ describe('Origami encryption preferences', () => {
         expect(result.publicKeyModel.apiKeysConfig.RecipientType).toBe(RECIPIENT_TYPES.TYPE_EXTERNAL);
         expect(result.publicKeyModel.apiKeysConfig.publicKeys).toEqual([]);
     });
+
+    it('does not hide key errors for own addresses that have keys', async () => {
+        const { getEncryptionPreferences } = await import('@proton/mail/store/messages/encryptionPreferences');
+        const dispatch = vi.fn(async (action: any) => {
+            switch (action?.marker) {
+                case 'addresses':
+                    return [
+                        {
+                            ID: 'address-1',
+                            Email: 'lodashtea@gmail.com',
+                            Receive: 1,
+                            Keys: [{ ID: 'key-1' }],
+                        },
+                    ];
+                case 'mailSettings':
+                    return {};
+                case 'addressKeys':
+                    throw new Error('key directory offline');
+                default:
+                    return null;
+            }
+        });
+
+        await expect(
+            (getEncryptionPreferences as any)(
+                { email: 'lodashtea@gmail.com', contactEmailsMap: {} },
+                {}
+            )(dispatch, () => ({}), { api: {} })
+        ).rejects.toThrow('key directory offline');
+    });
 });

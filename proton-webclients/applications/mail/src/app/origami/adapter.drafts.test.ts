@@ -5,6 +5,7 @@ const folders = [
     { id: 'sent', accountId: 'acc-1', name: 'Sent', role: 'Sent', total: 0, unread: 0, subscribed: true },
 ];
 let savedDrafts = new Map<string, any>();
+let remoteDraftIds = new Set<string>();
 const calls: { cmd: string; args: any }[] = [];
 
 async function fakeInvoke(cmd: string, args: any = {}) {
@@ -27,6 +28,18 @@ async function fakeInvoke(cmd: string, args: any = {}) {
             return 0;
         case 'list_composer_drafts':
             return [...savedDrafts.entries()].map(([id, draft]) => ({ id, draft }));
+        case 'list_composer_draft_summaries':
+            return [...savedDrafts.entries()].map(([id, record]) => ({
+                id,
+                accountId: record?.accountId ?? null,
+                to: record?.draft?.to ?? '',
+                cc: record?.draft?.cc ?? '',
+                bcc: record?.draft?.bcc ?? '',
+                subject: record?.draft?.subject ?? '',
+                html: record?.draft?.html ?? '',
+                attachmentCount: Array.isArray(record?.attachments) ? record.attachments.length : 0,
+                hasRemote: remoteDraftIds.has(id),
+            }));
         case 'save_composer_draft':
             savedDrafts.set(args.id, args.draft);
             return null;
@@ -73,6 +86,12 @@ describe('Origami adapter drafts folder', () => {
 
     beforeEach(async () => {
         calls.length = 0;
+        remoteDraftIds = new Set();
+        const draftsFolder = folders.find((folder) => folder.role === 'Drafts');
+        if (draftsFolder) {
+            draftsFolder.total = 0;
+            draftsFolder.unread = 0;
+        }
         savedDrafts = new Map([[DRAFT_ID, draftRecord()]]);
         await fetch('/api/core/v5/events/origami-0?Trigger=Code');
     });
@@ -186,5 +205,165 @@ describe('Origami adapter drafts folder', () => {
                 Message: expect.objectContaining({ Subject: 'Updated draft' }),
             })
         );
+    });
+
+    it('keeps the synthetic draft thread id consistent from creation through event delivery', async () => {
+        const response = await fetch('/api/mail/v4/messages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                Message: {
+                    ID: 'draft-new',
+                    AddressID: 'acc-1',
+                    Sender: { Name: 'Tealzl', Address: 'tealzl@purelymail.com' },
+                    ToList: [{ Name: 'tea', Address: 'tea@tealzl.com' }],
+                    CCList: [],
+                    BCCList: [],
+                    Subject: 'Fresh draft',
+                    Body: '<p>Fresh</p>',
+                    Attachments: [],
+                },
+            }),
+        });
+        const created = await response.json();
+        expect(created.Message.ConversationID).toBe('draft-thread-draft-new');
+
+        const events = await (
+            await fetch('/api/core/v5/events/origami-0?Trigger=Code')
+        ).json();
+        const event = events.Messages.find((item: any) => item.ID === 'draft-new');
+        expect(event?.Message.ConversationID).toBe('draft-thread-draft-new');
+
+        const conversation = await (
+            await fetch('/api/mail/v4/conversations/draft-thread-draft-new')
+        ).json();
+        expect(conversation.Conversation.ID).toBe('draft-thread-draft-new');
+    });
+
+    it('counts synced drafts once and does not load attachment payloads for counts', async () => {
+        remoteDraftIds.add(DRAFT_ID);
+        const draftsFolder = folders.find((folder) => folder.role === 'Drafts');
+        if (draftsFolder) draftsFolder.total = 1;
+        savedDrafts.set('draft-local-only', {
+            accountId: 'acc-1',
+            draft: { to: '', cc: '', bcc: '', subject: 'Local only', html: '<p>Local</p>' },
+            attachments: [],
+        });
+
+        calls.length = 0;
+        const countsResponse = await fetch('/api/mail/v4/messages/count');
+        const counts = await countsResponse.json();
+        expect(counts.Counts.find((row: any) => row.LabelID === '8').Total).toBe(2);
+        expect(counts.Counts.find((row: any) => row.LabelID === '1').Total).toBe(2);
+        expect(calls.some((call) => call.cmd === 'list_composer_draft_summaries')).toBe(true);
+        expect(calls.some((call) => call.cmd === 'list_composer_drafts')).toBe(false);
+    });
+
+    it('preserves plain-text draft mode in persisted drafts and update events', async () => {
+        savedDrafts.set('draft-plain', {
+            accountId: 'acc-1',
+            draft: {
+                to: '',
+                cc: '',
+                bcc: '',
+                subject: 'Plain draft',
+                html: 'line one\nline two',
+                composeMode: 'plain',
+            },
+            attachments: [],
+        });
+
+        const message = await (await fetch('/api/mail/v4/messages/draft-plain')).json();
+        expect(message.Message).toMatchObject({
+            ID: 'draft-plain',
+            Subject: 'Plain draft',
+            MIMEType: 'text/plain',
+            Body: 'line one\nline two',
+        });
+
+        await fetch('/api/mail/v4/messages/draft-plain', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                Message: {
+                    ID: 'draft-plain',
+                    Subject: 'Plain updated',
+                    ToList: [],
+                    CCList: [],
+                    BCCList: [],
+                    Body: 'line one\nline two',
+                    MIMEType: 'text/plain',
+                    Attachments: [],
+                },
+            }),
+        });
+        const events = await (
+            await fetch('/api/core/v5/events/origami-0?Trigger=Code')
+        ).json();
+        const event = events.Messages.find((item: any) => item.ID === 'draft-plain');
+        expect(event?.Message).toMatchObject({
+            Subject: 'Plain updated',
+            MIMEType: 'text/plain',
+        });
+        expect(savedDrafts.get('draft-plain')?.draft?.composeMode).toBe('plain');
+    });
+
+    it('sends restored plain-text drafts with a plain-text body', async () => {
+        savedDrafts.set('draft-plain-send', {
+            accountId: 'acc-1',
+            draft: {
+                to: 'tea@tealzl.com',
+                cc: '',
+                bcc: '',
+                subject: 'Plain send',
+                html: 'line one\nline two',
+                composeMode: 'plain',
+            },
+            attachments: [],
+        });
+
+        const response = await fetch('/api/mail/v4/messages/draft-plain-send', {
+            method: 'POST',
+            body: new FormData(),
+        });
+        expect(response.status).toBe(200);
+        const sendCall = calls.find((call) => call.cmd === 'send_message');
+        expect(sendCall?.args.draft).toMatchObject({
+            html: '',
+            text: 'line one\nline two',
+        });
+    });
+
+    it('keeps drafts whose only content is markup such as an image', async () => {
+        savedDrafts.set('draft-image-only', {
+            accountId: 'acc-1',
+            draft: { to: '', cc: '', bcc: '', subject: '', html: '<img src="https://example.com/pixel.png">' },
+            attachments: [],
+        });
+
+        const list = await (await fetch('/api/mail/v4/messages?LabelID=8&PageSize=50')).json();
+        expect(list.Messages.map((message: any) => message.ID)).toEqual(
+            expect.arrayContaining([DRAFT_ID, 'draft-image-only'])
+        );
+    });
+
+    it('skips persisted drafts whose account no longer exists', async () => {
+        savedDrafts.set('draft-orphan', {
+            accountId: 'removed-account',
+            draft: { to: 'tea@tealzl.com', cc: '', bcc: '', subject: 'Orphan', html: '<p>Orphan</p>' },
+            attachments: [],
+        });
+
+        const list = await (await fetch('/api/mail/v4/messages?LabelID=8&PageSize=50')).json();
+        expect(list.Messages.map((message: any) => message.ID)).toEqual([DRAFT_ID]);
+    });
+
+    it('does not label local-only drafts as part of All Mail', async () => {
+        const conversations = await (
+            await fetch('/api/mail/v4/conversations?LabelID=8&PageSize=50')
+        ).json();
+        const labelIds = conversations.Conversations[0].Labels.map((label: any) => label.ID);
+        expect(labelIds).toContain('8');
+        expect(labelIds).not.toContain('5');
     });
 });
