@@ -30,10 +30,15 @@ export const openDraft = (
     const messageState = getMessage(state, ID);
 
     if (messageState) {
-        // Drafts have a different sanitization as mail content
-        // So we have to restart the sanitization process on a cached draft
-        messageState.messageDocument = undefined;
-        messageState.messageImages = undefined;
+        // Drafts have a different sanitization as mail content.
+        // Restart sanitization when the cached draft has no prepared document,
+        // but keep an already-initialized composer document and its embedded
+        // image blobs so reopening after undo or a failed send preserves the
+        // content instead of getting stuck on "Loading message".
+        if (!messageState.messageDocument?.initialized) {
+            messageState.messageDocument = undefined;
+            messageState.messageImages = undefined;
+        }
 
         if (!messageState.draftFlags) {
             messageState.draftFlags = {};

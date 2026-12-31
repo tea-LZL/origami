@@ -79,22 +79,36 @@ export const getEncryptionPreferences = ({
         let apiKeysConfig: ApiKeysConfig;
         let pinnedKeysConfig: PinnedKeysConfig;
         if (selfAddress) {
-            // we do not trust the public keys in ownAddress (they will be deprecated in the API response soon anyway)
-            const selfAddressKeys = await dispatch(addressKeysThunk({ addressID: selfAddress.ID }));
-            const activeAddressKeys = await getActiveAddressKeys(selfAddress.SignedKeyList, selfAddressKeys);
-            const primaryAddressKey = getPrimaryActiveAddressKeyForEncryption(activeAddressKeys, preferV6Keys);
+            try {
+                // we do not trust the public keys in ownAddress (they will be deprecated in the API response soon anyway)
+                const selfAddressKeys = await dispatch(addressKeysThunk({ addressID: selfAddress.ID }));
+                const activeAddressKeys = await getActiveAddressKeys(selfAddress.SignedKeyList, selfAddressKeys);
+                const primaryAddressKey = getPrimaryActiveAddressKeyForEncryption(activeAddressKeys, preferV6Keys);
 
-            const selfPublicKey = primaryAddressKey.publicKey;
-            const canEncrypt = await getKeyEncryptionCapableStatus(selfPublicKey);
-            const canSend = canEncrypt && getKeyHasFlagsToEncrypt(primaryAddressKey.flags);
-            selfSend = { address: selfAddress, publicKey: selfPublicKey, canSend };
-            // For own addresses, we use the decrypted keys in selfSend and do not fetch any data from the API
-            apiKeysConfig = {
-                publicKeys: [],
-                RecipientType: RECIPIENT_TYPES.TYPE_INTERNAL,
-                ktVerificationResult: { status: KT_VERIFICATION_STATUS.VERIFIED_KEYS },
-            };
-            pinnedKeysConfig = { pinnedKeys: [], isContact: false };
+                const selfPublicKey = primaryAddressKey.publicKey;
+                const canEncrypt = await getKeyEncryptionCapableStatus(selfPublicKey);
+                const canSend = canEncrypt && getKeyHasFlagsToEncrypt(primaryAddressKey.flags);
+                selfSend = { address: selfAddress, publicKey: selfPublicKey, canSend };
+                // For own addresses, we use the decrypted keys in selfSend and do not fetch any data from the API
+                apiKeysConfig = {
+                    publicKeys: [],
+                    RecipientType: RECIPIENT_TYPES.TYPE_INTERNAL,
+                    ktVerificationResult: { status: KT_VERIFICATION_STATUS.VERIFIED_KEYS },
+                };
+                pinnedKeysConfig = { pinnedKeys: [], isContact: false };
+            } catch {
+                // Origami lift: local accounts have no Proton address keys, so
+                // self-send key resolution cannot produce a primary key. Treat
+                // the recipient as an external plaintext address instead of
+                // aborting send verification with "Unexpected number of primary keys".
+                selfSend = undefined;
+                apiKeysConfig = {
+                    publicKeys: [],
+                    RecipientType: RECIPIENT_TYPES.TYPE_EXTERNAL,
+                    ktVerificationResult: { status: KT_VERIFICATION_STATUS.VERIFIED_KEYS },
+                };
+                pinnedKeysConfig = { pinnedKeys: [], isContact: false };
+            }
         } else {
             const { publicKeys: contactVerificationKeys } = splitKeys(await dispatch(userKeysThunk()));
             apiKeysConfig = await dispatch(

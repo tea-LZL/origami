@@ -96,14 +96,17 @@ const uploadFile = (
     // stock XHR helper (which the adapter cannot intercept).
     const doUpload = async (): Promise<UploadQueryResult> => {
         const buffer = await readFileAsBuffer(file);
+        const bytes = new Uint8Array(buffer);
         packets = {
             Filename: filename,
             MIMEType: (file.type || 'application/octet-stream') as Packets['MIMEType'],
             FileSize: file.size,
             Inline: inline,
-            Preview: '',
+            // The composer inserts inline images from packets.Preview as a blob URL.
+            // Keeping the raw bytes makes the image render immediately after upload.
+            Preview: bytes,
             keys: new Uint8Array(),
-            data: new Uint8Array(buffer),
+            data: bytes,
         };
         const fd = new FormData();
         fd.append('Filename', packets.Filename);

@@ -203,7 +203,6 @@ export const useComposerContent = (args: EditorArgs) => {
         const initDraft = async () => {
             if (
                 !pendingSave.isPending &&
-                (syncedMessage.data?.ID || (!syncedMessage.data?.ID && !isNewDraft(syncedMessage.localID))) &&
                 syncedMessage.messageDocument?.initialized === undefined &&
                 modelMessage.messageDocument?.initialized === undefined
             ) {
@@ -224,6 +223,37 @@ export const useComposerContent = (args: EditorArgs) => {
         syncedMessage.data?.ID,
         syncedMessage.messageDocument?.initialized,
         modelMessage.messageDocument?.initialized,
+    ]);
+
+    // Existing drafts reopened with a preserved prepared document skip the
+    // initialize() path above, so seed the composer store with the model's
+    // sender and recipients here to keep the From/To fields populated.
+    useEffect(() => {
+        const composerID = args.composerID;
+        const sender = syncedMessage.data?.Sender?.Address;
+        if (!composerID || !sender) {
+            return;
+        }
+        const composer = selectComposer(store.getState(), composerID);
+        if (!composer || composer.changesCount !== 0) {
+            return;
+        }
+        if (
+            composer.senderEmailAddress === sender &&
+            composer.recipients.ToList === syncedMessage.data?.ToList &&
+            composer.recipients.CCList === syncedMessage.data?.CCList &&
+            composer.recipients.BCCList === syncedMessage.data?.BCCList
+        ) {
+            return;
+        }
+        dispatch(composerActions.setInitialized({ ID: composerID, message: syncedMessage }));
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- autofix-eslint-90E7C1
+    }, [
+        args.composerID,
+        syncedMessage.data?.Sender?.Address,
+        syncedMessage.data?.ToList,
+        syncedMessage.data?.CCList,
+        syncedMessage.data?.BCCList,
     ]);
 
     // Manage populating the model from the server

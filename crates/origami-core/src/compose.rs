@@ -44,6 +44,9 @@ pub struct DraftAttachment {
     pub name: String,
     pub mime: String,
     pub data_base64: String,
+    /// Content-ID for inline embedded images referenced by `cid:` in the HTML.
+    #[serde(default)]
+    pub content_id: Option<String>,
 }
 
 /// A server-side draft converted into composer fields.
@@ -247,7 +250,19 @@ fn build_message_inner(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&attachment.data_base64)
             .map_err(|error| Error::Backend(format!("invalid attachment data: {error}")))?;
-        builder = builder.attachment(attachment.mime.as_str(), attachment.name.as_str(), bytes);
+        let content_id = attachment
+            .content_id
+            .as_deref()
+            .map(|cid| {
+                cid.trim()
+                    .trim_start_matches("cid:")
+                    .trim_matches(['<', '>'])
+            })
+            .filter(|cid| !cid.is_empty());
+        builder = match content_id {
+            Some(cid) => builder.inline(attachment.mime.as_str(), cid, bytes),
+            None => builder.attachment(attachment.mime.as_str(), attachment.name.as_str(), bytes),
+        };
     }
 
     builder
@@ -317,6 +332,7 @@ mod tests {
                 name: "note.txt".to_string(),
                 mime: "text/plain".to_string(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(b"attachment"),
+                content_id: None,
             }],
         };
         let raw = build_message(&draft).unwrap();
@@ -485,10 +501,39 @@ PDFDATA\r\n\
             replace_cid_reference(html, "logo@example.com", "data:image/png;base64,AA==");
 
         assert!(replaced.contains(r#"src="data:image/png;base64,AA==""#));
+        assert_eq!(replaced.matches("data:image/png;base64,AA==").count(), 1);
         assert!(replaced.contains("cid:other@example.com"));
         assert!(!replaced
             .to_ascii_lowercase()
             .contains("cid:logo@example.com"));
+    }
+
+    #[test]
+    fn builds_inline_attachment_with_content_id_for_cid_embed() {
+        let draft = Draft {
+            from_name: None,
+            from_addr: "me@example.org".into(),
+            to: vec!["you@example.org".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "inline".into(),
+            html: r#"<p>Hello <img src="cid:logo@example.org"></p>"#.into(),
+            text: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![DraftAttachment {
+                name: "logo.png".to_string(),
+                mime: "image/png".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"image-bytes"),
+                content_id: Some("logo@example.org".to_string()),
+            }],
+        };
+
+        let raw = String::from_utf8(build_message(&draft).unwrap()).unwrap();
+        assert!(raw.contains("Content-ID: <logo@example.org>"));
+        assert!(raw.contains("Content-Disposition: inline"));
+        assert!(raw.contains(r#"src="cid:logo@example.org""#));
+        assert!(!raw.contains("Content-Disposition: attachment"));
     }
 
     #[test]

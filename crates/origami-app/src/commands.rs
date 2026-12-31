@@ -3517,6 +3517,8 @@ struct PersistedAttachment {
     name: String,
     mime: String,
     data_base64: String,
+    #[serde(default)]
+    content_id: Option<String>,
 }
 
 fn split_recipient_segments(value: &str) -> Vec<String> {
@@ -3608,6 +3610,7 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
                     name: attachment.name,
                     mime: attachment.mime,
                     data_base64: attachment.data_base64,
+                    content_id: attachment.content_id,
                 })
                 .collect(),
         },

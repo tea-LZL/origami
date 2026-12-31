@@ -18,17 +18,23 @@ const subjectRow = [
     '21',
 ];
 
+const secondRow = [
+    'subject',
+    'db-1:receipts@anoma.ly|your opencode receipt',
+    '24',
+];
+
 describe('OrigamiCategoryRulesSection', () => {
     beforeEach(() => {
         vi.clearAllMocks();
     });
 
-    it('lists learned subject rules and removes one', async () => {
-        let rows = [subjectRow];
+    it('opens a searchable modal listing learned subject rules and removes one', async () => {
+        let rows = [subjectRow, secondRow];
         mocks.invoke.mockImplementation(async (cmd: string) => {
             if (cmd === 'category_overrides') return rows;
             if (cmd === 'delete_category_override') {
-                rows = [];
+                rows = [secondRow];
                 return 1;
             }
             return null;
@@ -37,9 +43,25 @@ describe('OrigamiCategoryRulesSection', () => {
 
         render(<OrigamiCategoryRulesSection />);
 
+        expect(screen.queryByText('get a personal loan up to r450k')).not.toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('origami-category-rules-open'));
+
+        expect(await screen.findByTestId('origami-category-rules-modal')).toBeInTheDocument();
         expect(await screen.findByText('get a personal loan up to r450k')).toBeInTheDocument();
         expect(screen.getByText('From fnb@noreply.fnb.co.za → Promotions')).toBeInTheDocument();
+        expect(screen.getByText('your opencode receipt')).toBeInTheDocument();
 
+        fireEvent.change(screen.getByTestId('origami-category-rules-search'), {
+            target: { value: 'opencode' },
+        });
+
+        await waitFor(() => expect(screen.queryByText('get a personal loan up to r450k')).not.toBeInTheDocument());
+        expect(screen.getByText('your opencode receipt')).toBeInTheDocument();
+
+        fireEvent.change(screen.getByTestId('origami-category-rules-search'), {
+            target: { value: 'fnb' },
+        });
+        expect(await screen.findByText('get a personal loan up to r450k')).toBeInTheDocument();
         fireEvent.click(screen.getByTestId('origami-category-rule-remove:0'));
 
         await waitFor(() =>
@@ -49,10 +71,10 @@ describe('OrigamiCategoryRulesSection', () => {
             })
         );
         expect(mocks.refresh).toHaveBeenCalledTimes(1);
-        expect(await screen.findByTestId('origami-category-rules-empty')).toBeInTheDocument();
+        expect(await screen.findByTestId('origami-category-rules-no-results')).toBeInTheDocument();
     });
 
-    it('clears all category rules', async () => {
+    it('shows the empty state and clears all category rules', async () => {
         let rows = [subjectRow];
         mocks.invoke.mockImplementation(async (cmd: string) => {
             if (cmd === 'category_overrides') return rows;
@@ -66,6 +88,8 @@ describe('OrigamiCategoryRulesSection', () => {
 
         render(<OrigamiCategoryRulesSection />);
 
+        fireEvent.click(screen.getByTestId('origami-category-rules-open'));
+        expect(await screen.findByText('get a personal loan up to r450k')).toBeInTheDocument();
         fireEvent.click(await screen.findByTestId('origami-category-rules-clear'));
 
         await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('clear_category_overrides'));
