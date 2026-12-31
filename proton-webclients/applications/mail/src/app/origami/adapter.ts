@@ -1368,6 +1368,15 @@ async function refreshCategoryOverrides(state: BridgeState) {
 }
 
 export const ORIGAMI_CATEGORY_OVERRIDES_EVENT = 'origami:category-overrides-changed';
+export const ORIGAMI_MAILBOX_CHANGED_EVENT = 'origami:mailbox-changed';
+
+export function notifyOrigamiMailboxChanged() {
+    try {
+        window.dispatchEvent(new Event(ORIGAMI_MAILBOX_CHANGED_EVENT));
+    } catch {
+        // window unavailable (should not happen in renderer)
+    }
+}
 
 export function notifyOrigamiCategoryOverridesChanged() {
     try {
@@ -2886,6 +2895,10 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             }
         }
         envs.sort((a, b) => envelopeTime(a) - envelopeTime(b));
+        // The cross-folder query can choose a different physical row id than
+        // the list page; cache these envelopes so follow-up read/flag actions
+        // resolve the exact logical message and all of its sources.
+        for (const env of envs) state.envelopeById.set(env.id, env);
         const messages = await Promise.all(envs.map((e) => messageFromEnvelope(state, e)));
         return {
             Conversation: conversationFromEnvelopes(state, envs),
@@ -3050,16 +3063,36 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     // labels as moves; custom Origami folders are exposed as labels.
     // Each handler mutates cached envelopes (fixture fidelity) and
     // invokes the matching Origami command per source, best-effort.
+    const normalizeMessageId = (value: string | null | undefined): string =>
+        String(value ?? '')
+            .trim()
+            .replace(/^<+/, '')
+            .replace(/>+$/, '')
+            .toLowerCase();
     const resolveEnvelopes = (ids: string[]): OrigamiEnvelope[] => {
         const out: OrigamiEnvelope[] = [];
+        const seen = new Set<string>();
+        const push = (env: OrigamiEnvelope) => {
+            if (seen.has(env.id)) return;
+            seen.add(env.id);
+            out.push(env);
+        };
+        const values = [...state.envelopeById.values()];
         for (const id of ids) {
             const byId = state.envelopeById.get(id);
             if (byId) {
-                out.push(byId);
+                push(byId);
                 continue;
             }
-            const inThread = [...state.envelopeById.values()].filter((e) => (e.threadId ?? e.id) === id);
-            out.push(...inThread);
+            const inThread = values.filter((e) => (e.threadId ?? e.id) === id);
+            if (inThread.length > 0) {
+                inThread.forEach(push);
+                continue;
+            }
+            const normalized = normalizeMessageId(id);
+            for (const env of values) {
+                if (normalized && normalizeMessageId(env.messageId) === normalized) push(env);
+            }
         }
         return out;
     };
@@ -3073,6 +3106,12 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                     // fixture mode
                 }
             }
+        }
+        // Sidebar badges and folder counters read folder.unread snapshots;
+        // refresh them so Archive/All Mail counters clear immediately.
+        if (envs.length > 0) {
+            await refreshFolders(state);
+            notifyOrigamiMailboxChanged();
         }
     };
     const canInvokeCore = Boolean(tauriInvoke());

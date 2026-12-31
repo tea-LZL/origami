@@ -45,6 +45,7 @@ import {
     getIdentityImage,
     getOrigamiAccountFilter,
     ORIGAMI_CATEGORY_OVERRIDES_EVENT,
+    ORIGAMI_MAILBOX_CHANGED_EVENT,
     origamiInvoke,
     setOrigamiAccountFilter,
 } from '../../origami/adapter';
@@ -156,8 +157,13 @@ const MailSidebarList = ({ postItems, collapsed = false, onClickExpandNav }: Pro
     }, [dispatch]);
     useEffect(() => {
         const onCategoryRulesChanged = () => refreshOrigamiMailbox(dispatch);
+        const onMailboxChanged = () => refreshOrigamiMailbox(dispatch);
         window.addEventListener(ORIGAMI_CATEGORY_OVERRIDES_EVENT, onCategoryRulesChanged);
-        return () => window.removeEventListener(ORIGAMI_CATEGORY_OVERRIDES_EVENT, onCategoryRulesChanged);
+        window.addEventListener(ORIGAMI_MAILBOX_CHANGED_EVENT, onMailboxChanged);
+        return () => {
+            window.removeEventListener(ORIGAMI_CATEGORY_OVERRIDES_EVENT, onCategoryRulesChanged);
+            window.removeEventListener(ORIGAMI_MAILBOX_CHANGED_EVENT, onMailboxChanged);
+        };
     }, [dispatch]);
 
     const [foldersUI, setFoldersUI] = useState<Folder[]>([]);
