@@ -81,6 +81,6 @@ EOF
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami-light.png"
   install -Dm644 assets/origami-icon-dark.png \
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/origami-dark.png"
-  install -Dm644 assets/origami-bird.svg \
+  install -Dm644 assets/origami-icon-dark.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/origami.svg"
 }

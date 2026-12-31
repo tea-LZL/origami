@@ -2048,6 +2048,7 @@ impl SyncEngine {
                         server_uids,
                     ))
                     .await
+                    .map(|_| ())
                 }
                 OutboxOp::DeleteMessages {
                     mailbox,

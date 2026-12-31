@@ -15,7 +15,7 @@ interface TabBadgeProps {
 export const TabBadge = ({ tabState, shouldShowCounter, count }: TabBadgeProps) => {
     const [mailSettings] = useMailSettings();
 
-    if (!shouldShowCounter) {
+    if (!shouldShowCounter || count === 0) {
         return null;
     }
 
@@ -37,8 +37,7 @@ export const TabBadge = ({ tabState, shouldShowCounter, count }: TabBadgeProps) 
             dir="ltr"
             className={clsx(
                 'tab-badge px-1.5 py-0.5 text-sm',
-                tabState === TabState.ACTIVE ? 'mail-category-color mail-category-count-bg' : 'bg-weak color-weak',
-                count === 0 && 'visibility-hidden'
+                tabState === TabState.ACTIVE ? 'mail-category-color mail-category-count-bg' : 'bg-weak color-weak'
             )}
         >
             {count > 999 ? '999+' : count}

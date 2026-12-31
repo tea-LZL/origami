@@ -1352,6 +1352,45 @@ fn label_copies_are_one_logical_envelope_with_one_unread_state() {
 }
 
 #[test]
+fn single_folder_listing_keeps_copies_in_other_folders_as_sources() {
+    let store = Store::open_in_memory().unwrap();
+    let account = store
+        .upsert_account("test", "Test", "t@example.org")
+        .unwrap();
+    let inbox = store
+        .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+        .unwrap();
+    let archive = store
+        .upsert_folder(&account, "[Gmail]/All Mail", MailboxRole::Archive)
+        .unwrap();
+
+    let mut first = envelope(10, "same message");
+    first.message_id = Some("<same-single-folder@example.org>".into());
+    let mut copy = first.clone();
+    copy.server_uid = Some(20);
+    store.upsert_envelope(&inbox, &first).unwrap();
+    store.upsert_envelope(&archive, &copy).unwrap();
+
+    let messages = store
+        .list_envelopes_in_folders(std::slice::from_ref(&inbox), 1, 10, false)
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].sources.len(),
+        2,
+        "copies in other folders stay in sources"
+    );
+    assert!(messages[0]
+        .sources
+        .iter()
+        .any(|source| source.mailbox_id == inbox));
+    assert!(messages[0]
+        .sources
+        .iter()
+        .any(|source| source.mailbox_id == archive));
+}
+
+#[test]
 fn page_keeps_label_copy_far_beyond_the_scan_window() {
     let store = Store::open_in_memory().unwrap();
     let account = store

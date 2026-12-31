@@ -250,8 +250,8 @@ let isQuitting = false;
 let updateManager = null;
 
 // ------------------------------------------------------------ desktop icon
-// Two transparent Origami bird variants: light desktop backgrounds use the
-// saturated blue bird, dark desktop backgrounds use the lighter variant.
+// Two transparent monochrome Origami bird variants: light desktop backgrounds
+// use the dark bird, dark desktop backgrounds use the white bird.
 const DESKTOP_ICON_MODES = ['light', 'dark'];
 
 function normalizeDesktopIconMode(value) {
@@ -276,6 +276,15 @@ function resolveDesktopIconPath(mode) {
 
 function desktopIconPrefPath() {
     return path.join(app.getPath('userData'), 'desktop-icon.json');
+}
+
+function hasSavedDesktopIconMode() {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(desktopIconPrefPath(), 'utf8'));
+        return DESKTOP_ICON_MODES.includes(parsed?.mode);
+    } catch {
+        return false;
+    }
 }
 
 function getDesktopIconMode() {
@@ -327,8 +336,9 @@ function applyDesktopIcon(mode, { persist = false, createDesktopEntry = false } 
     }
     try {
         if (winRef && !winRef.isDestroyed()) winRef.setIcon(iconPath);
+        if (trayRef) trayRef.setImage(iconPath);
     } catch {
-        // window icon update is best-effort on Linux
+        // window/tray icon update is best-effort on Linux
     }
     try {
         const home = app.getPath('home');
@@ -626,7 +636,12 @@ app.whenReady().then(() => {
     });
     createTray();
     createWindow();
-    applyDesktopIcon(getDesktopIconMode());
+    applyDesktopIcon(getDesktopIconMode(), { createDesktopEntry: true });
+    nativeTheme.on?.('updated', () => {
+        if (!hasSavedDesktopIconMode()) {
+            applyDesktopIcon(getDesktopIconMode(), { createDesktopEntry: true });
+        }
+    });
 });
 
 app.on('activate', () => showMainWindow());

@@ -2371,7 +2371,7 @@ impl Store {
                 let mut candidate = envelope;
                 let mut claimed = claimed_mailboxes.remove(&key).unwrap_or_default();
                 let copies = copies_by_key.get(&key).map(Vec::as_slice);
-                hydrate_logical_candidate(folder_ids, &key, &mut candidate, &mut claimed, copies)?;
+                hydrate_logical_candidate(&key, &mut candidate, &mut claimed, copies)?;
                 for source in &candidate.sources {
                     consumed_sources.insert((source.mailbox_id.clone(), source.server_uid));
                 }
@@ -4928,12 +4928,13 @@ fn push_copy(copies: &mut HashMap<String, Vec<(String, Envelope)>>, row: Scanned
         .push((row.account_id, row.envelope));
 }
 
-/// Pull copies of one logical message that sorted outside the page window.
-/// Only the first copy from each other mailbox is merged, matching the
-/// one-source-per-mailbox rule used by `deduplicate_envelopes`; later
-/// same-mailbox duplicates remain separate logical envelopes.
+/// Pull every retained physical copy of one logical message, including
+/// copies in folders outside the current list query, so UI labels and
+/// mutations see the complete membership. Only the first copy from each
+/// other mailbox is merged, matching the one-source-per-mailbox rule used
+/// by `deduplicate_envelopes`; later same-mailbox duplicates remain
+/// separate logical envelopes.
 fn hydrate_logical_candidate(
-    folder_ids: &[String],
     key: &str,
     candidate: &mut Envelope,
     claimed_mailboxes: &mut HashSet<String>,
@@ -4944,7 +4945,6 @@ fn hydrate_logical_candidate(
             merge_hydrated_copy(
                 candidate,
                 key,
-                folder_ids,
                 claimed_mailboxes,
                 row_account,
                 incoming.clone(),
@@ -4957,14 +4957,10 @@ fn hydrate_logical_candidate(
 fn merge_hydrated_copy(
     candidate: &mut Envelope,
     key: &str,
-    folder_ids: &[String],
     claimed_mailboxes: &mut HashSet<String>,
     row_account: &str,
     incoming: Envelope,
 ) {
-    if !folder_ids.iter().any(|id| id == &incoming.mailbox_id) {
-        return;
-    }
     if incoming.logical_id(row_account) != key {
         return;
     }

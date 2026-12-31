@@ -31,4 +31,11 @@ describe('TabBadge', () => {
         render(<TabBadge tabState={TabState.INACTIVE} shouldShowCounter={true} count={1500} />);
         expect(screen.getByText('999+')).toBeInTheDocument();
     });
+
+    it('renders nothing for zero unread instead of reserving trailing badge space', () => {
+        const { container } = render(
+            <TabBadge tabState={TabState.ACTIVE} shouldShowCounter={true} count={0} />
+        );
+        expect(container).toBeEmptyDOMElement();
+    });
 });

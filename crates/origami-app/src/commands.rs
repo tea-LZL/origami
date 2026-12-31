@@ -16,7 +16,7 @@ use origami_core::rules::{Rule, RuleAction};
 use origami_core::verification_code::{extract_verification_code, VerificationCode};
 use origami_core::MailBackend;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1523,13 +1523,40 @@ pub async fn store_keywords_batch(
 
 /// Move a same-folder UID batch and remove the source rows optimistically.
 /// Network failures are persisted in the outbox for replay.
+fn same_moved_message(left: &Envelope, right: &Envelope) -> bool {
+    let normalize_id = |value: Option<&str>| {
+        value
+            .map(|id| id.trim().trim_matches(['<', '>']).to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+    };
+    match (
+        normalize_id(left.message_id.as_deref()),
+        normalize_id(right.message_id.as_deref()),
+    ) {
+        (Some(left_id), Some(right_id)) => {
+            left_id == right_id && left.subject == right.subject && left.size == right.size
+        }
+        _ => {
+            left.subject == right.subject
+                && left.date == right.date
+                && left.size == right.size
+                && left.from.len() == right.from.len()
+                && left
+                    .from
+                    .iter()
+                    .zip(&right.from)
+                    .all(|(a, b)| a.addr.eq_ignore_ascii_case(&b.addr))
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn move_messages(
     state: State<'_, AppState>,
     folder_id: String,
     destination_folder_id: String,
     server_uids: Vec<u32>,
-) -> CmdResult<()> {
+) -> CmdResult<Vec<(u32, u32)>> {
     move_messages_impl(state.inner(), folder_id, destination_folder_id, server_uids).await
 }
 
@@ -1538,7 +1565,7 @@ pub async fn move_messages_impl(
     folder_id: String,
     destination_folder_id: String,
     server_uids: Vec<u32>,
-) -> CmdResult<()> {
+) -> CmdResult<Vec<(u32, u32)>> {
     let (account_config_id, account_db_id, source_mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
     let (destination_account_id, _, destination_mailbox) =
@@ -1547,13 +1574,51 @@ pub async fn move_messages_impl(
         return Err("messages cannot be moved between accounts".to_string());
     }
 
-    let moved = if let Ok(backend) = state.backend(&account_config_id).await {
-        backend
+    let source_envelopes: Vec<(u32, Envelope)> = server_uids
+        .iter()
+        .filter_map(|uid| {
+            state
+                .store
+                .get_envelope(&folder_id, *uid)
+                .ok()
+                .flatten()
+                .map(|envelope| (*uid, envelope))
+        })
+        .collect();
+    let (moved, moved_uids) = if let Ok(backend) = state.backend(&account_config_id).await {
+        match backend
             .move_messages(&source_mailbox, &destination_mailbox, &server_uids)
             .await
-            .is_ok()
+        {
+            Ok(mut moved_uids) => {
+                // Servers without UIDPLUS omit COPYUID; match the moved
+                // messages in the destination so undo can still address them.
+                if moved_uids.is_empty() && !source_envelopes.is_empty() {
+                    if let Ok(destinations) =
+                        backend.list_envelopes(&destination_mailbox, 1, 200).await
+                    {
+                        let mut used = HashSet::new();
+                        for (old_uid, source) in &source_envelopes {
+                            if let Some(destination) = destinations.iter().find(|candidate| {
+                                candidate
+                                    .server_uid
+                                    .is_some_and(|uid| !used.contains(&uid))
+                                    && same_moved_message(source, candidate)
+                            }) {
+                                if let Some(new_uid) = destination.server_uid {
+                                    used.insert(new_uid);
+                                    moved_uids.push((*old_uid, new_uid));
+                                }
+                            }
+                        }
+                    }
+                }
+                (true, moved_uids)
+            }
+            Err(_) => (false, Vec::new()),
+        }
     } else {
-        false
+        (false, Vec::new())
     };
     if !moved {
         state
@@ -1573,7 +1638,7 @@ pub async fn move_messages_impl(
     for uid in server_uids {
         invalidate_display_lru(state, &folder_id, uid);
     }
-    Ok(())
+    Ok(moved_uids)
 }
 
 /// Permanently delete and expunge a same-folder UID batch. Offline
@@ -3794,6 +3859,39 @@ pub fn security_stats_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moved_envelope(message_id: Option<&str>, subject: &str, size: u32) -> Envelope {
+        Envelope {
+            id: "id".into(),
+            mailbox_id: "folder".into(),
+            subject: subject.into(),
+            from: Vec::new(),
+            to: Vec::new(),
+            date: None,
+            received_at: None,
+            flags: Vec::new(),
+            has_attachment: false,
+            size,
+            server_uid: Some(1),
+            message_id: message_id.map(str::to_string),
+            thread_id: None,
+            keywords: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn moved_messages_match_by_normalized_message_id_and_fallback_metadata() {
+        let source = moved_envelope(Some(" <Move@Example.org> "), "Hello", 42);
+        let same = moved_envelope(Some("<move@example.org>"), "Hello", 42);
+        let different = moved_envelope(Some("<other@example.org>"), "Hello", 42);
+        assert!(same_moved_message(&source, &same));
+        assert!(!same_moved_message(&source, &different));
+
+        let no_id = moved_envelope(None, "Hello", 42);
+        let no_id_copy = moved_envelope(None, "Hello", 42);
+        assert!(same_moved_message(&no_id, &no_id_copy));
+    }
 
     #[tokio::test]
     async fn proxy_image_dry_run_classifies_trackers_and_blocks_real_tracker_fetches() {

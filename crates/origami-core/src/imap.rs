@@ -362,15 +362,16 @@ impl ImapBackend {
         self.delete_messages(mailbox, &[server_uid]).await
     }
 
-    /// Move a UID batch in one command.
+    /// Move a UID batch in one command, returning `(old_uid, new_uid)` pairs
+    /// from COPYUID when the server reports them.
     pub async fn move_messages(
         &self,
         source_mailbox: &str,
         destination_mailbox: &str,
         server_uids: &[u32],
-    ) -> Result<()> {
+    ) -> Result<Vec<(u32, u32)>> {
         if server_uids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let source = source_mailbox.to_string();
         let destination = destination_mailbox.to_string();
@@ -385,19 +386,19 @@ impl ImapBackend {
             select_blocking(client, &source)?;
             let set = SequenceSet::try_from(uids)
                 .map_err(|_| Error::Backend("invalid UID set".into()))?;
-            if native_move {
+            let copyuid = if native_move {
                 client
                     .r#move(
                         set,
                         parse_mailbox(&destination)?,
                         ImapMessageMoveOptions { uid: true },
                     )
-                    .map_err(backend_err)?;
+                    .map_err(backend_err)?
             } else {
                 // RFC 6851 §3.1 fallback for servers without MOVE. If the
                 // STORE fails after COPY, the retry copies again; a duplicate
                 // destination copy is preferable to losing the message.
-                client
+                let copyuid = client
                     .copy(
                         set.clone(),
                         parse_mailbox(&destination)?,
@@ -413,8 +414,9 @@ impl ImapBackend {
                     )
                     .map_err(backend_err)?;
                 expunge_uids(client, &uid_set, supports_uidplus)?;
-            }
-            Ok(())
+                copyuid
+            };
+            Ok(copyuid_pairs(copyuid))
         })
         .await
     }
@@ -1149,6 +1151,18 @@ fn raw_response_ok(response: &str) -> bool {
             Some(tokens.next()?.eq_ignore_ascii_case("OK"))
         })
         .unwrap_or(false)
+}
+
+/// Turn an IMAP COPYUID triple into source→destination UID pairs.
+fn copyuid_pairs(copyuid: Option<(u32, Vec<u32>, Vec<u32>)>) -> Vec<(u32, u32)> {
+    match copyuid {
+        Some((_, source_uids, destination_uids))
+            if source_uids.len() == destination_uids.len() =>
+        {
+            source_uids.into_iter().zip(destination_uids).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Compress UIDs into an IMAP sequence set (`1:3,5:6`).
@@ -1916,6 +1930,16 @@ mod tests {
         assert!(!capabilities_support_uidplus(&[]));
         assert!(!capabilities_support_uidplus(&[Capability::Move]));
         assert!(capabilities_support_uidplus(&[Capability::UidPlus]));
+    }
+
+    #[test]
+    fn copyuid_maps_source_to_destination_uids() {
+        assert_eq!(
+            copyuid_pairs(Some((1700, vec![1, 2, 3], vec![10, 11, 12]))),
+            vec![(1, 10), (2, 11), (3, 12)]
+        );
+        assert!(copyuid_pairs(None).is_empty());
+        assert!(copyuid_pairs(Some((1, vec![1, 2], vec![9]))).is_empty());
     }
 
     #[test]
