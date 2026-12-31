@@ -2041,15 +2041,13 @@ impl SyncEngine {
                     source_mailbox,
                     destination_mailbox,
                     server_uids,
-                } => {
-                    with_network_timeout(backend.move_messages(
-                        source_mailbox,
-                        destination_mailbox,
-                        server_uids,
-                    ))
-                    .await
-                    .map(|_| ())
-                }
+                } => with_network_timeout(backend.move_messages(
+                    source_mailbox,
+                    destination_mailbox,
+                    server_uids,
+                ))
+                .await
+                .map(|_| ()),
                 OutboxOp::DeleteMessages {
                     mailbox,
                     server_uids,

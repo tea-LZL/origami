@@ -1140,7 +1140,7 @@ function filterByAccount(state: BridgeState, envs: OrigamiEnvelope[]): OrigamiEn
 interface CategoryOverrides {
     messages: Map<string, CategoryLabelId>;
     threads: Map<string, CategoryLabelId>;
-    senders: Map<string, CategoryLabelId>;
+    subjects: Map<string, CategoryLabelId>;
 }
 
 interface BridgeState {
@@ -1328,7 +1328,18 @@ const CATEGORY_TRANSACTIONAL_PATTERNS = [
 ];
 
 function emptyCategoryOverrides(): CategoryOverrides {
-    return { messages: new Map(), threads: new Map(), senders: new Map() };
+    return { messages: new Map(), threads: new Map(), subjects: new Map() };
+}
+
+function normalizeCategorySubject(subject: string): string {
+    return subject.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function categorySubjectRuleKey(accountId: string, sender: string, subject: string): string | null {
+    const senderAddr = sender.trim().toLowerCase();
+    const normalizedSubject = normalizeCategorySubject(subject);
+    if (!senderAddr || !normalizedSubject) return null;
+    return `${accountId}:${senderAddr}|${normalizedSubject}`;
 }
 
 function parseCategoryOverrides(rows: any[]): CategoryOverrides {
@@ -1346,7 +1357,7 @@ function parseCategoryOverrides(rows: any[]): CategoryOverrides {
         if (!category) continue;
         if (scope === 'message') overrides.messages.set(String(key), category);
         else if (scope === 'thread') overrides.threads.set(String(key), category);
-        else if (scope === 'sender') overrides.senders.set(String(key).toLowerCase(), category);
+        else if (scope === 'subject') overrides.subjects.set(String(key), category);
     }
     return overrides;
 }
@@ -1354,6 +1365,22 @@ function parseCategoryOverrides(rows: any[]): CategoryOverrides {
 async function refreshCategoryOverrides(state: BridgeState) {
     const rows: any[] = (await invoke('category_overrides').catch(() => [])) ?? [];
     state.categoryOverrides = parseCategoryOverrides(rows);
+}
+
+export const ORIGAMI_CATEGORY_OVERRIDES_EVENT = 'origami:category-overrides-changed';
+
+export function notifyOrigamiCategoryOverridesChanged() {
+    try {
+        window.dispatchEvent(new Event(ORIGAMI_CATEGORY_OVERRIDES_EVENT));
+    } catch {
+        // window unavailable (should not happen in renderer)
+    }
+}
+
+export async function refreshOrigamiCategoryOverrides() {
+    const state = await loadState();
+    await refreshCategoryOverrides(state);
+    notifyOrigamiCategoryOverridesChanged();
 }
 
 function categoryForEnvelope(state: BridgeState, env: OrigamiEnvelope): CategoryLabelId {
@@ -1371,12 +1398,15 @@ function categoryForEnvelope(state: BridgeState, env: OrigamiEnvelope): Category
             const threadOverride = state.categoryOverrides.threads.get(`${accountId}:${env.threadId}`);
             if (threadOverride) return threadOverride;
         }
-    }
-    if (state.categoryOverrides.senders.size > 0) {
-        const senderAddr = env.from[0]?.addr?.toLowerCase();
-        if (senderAddr) {
-            const senderOverride = state.categoryOverrides.senders.get(senderAddr);
-            if (senderOverride) return senderOverride;
+        if (state.categoryOverrides.subjects.size > 0) {
+            const senderAddr = env.from[0]?.addr;
+            if (senderAddr) {
+                const subjectKey = categorySubjectRuleKey(accountId, senderAddr, env.subject);
+                const subjectOverride = subjectKey
+                    ? state.categoryOverrides.subjects.get(subjectKey)
+                    : undefined;
+                if (subjectOverride) return subjectOverride;
+            }
         }
     }
     const text = `${env.from.map((f) => `${f.name ?? ''} ${f.addr}`).join(' ')} ${env.subject}`.toLowerCase();
@@ -2615,11 +2645,8 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         // in their source folder after a bogus successful move response.
         if (isCategory || isLocalLabel || isCustomFolder) {
             if (isCategory && !path.endsWith('/unlabel')) {
-                const previousOverrides = {
-                    messages: new Map(state.categoryOverrides.messages),
-                    threads: new Map(state.categoryOverrides.threads),
-                    senders: new Map(state.categoryOverrides.senders),
-                };
+                const previousRows: [string, string, string][] =
+                    (await invoke('category_overrides').catch(() => [])) ?? [];
                 const isConversation = path.includes('/conversations/');
                 const entries: { folderId: string; serverUid: number; conversationId?: string }[] = [];
                 const seen = new Set<string>();
@@ -2643,9 +2670,12 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                 if (entries.length > 0) {
                     await invoke('set_category_overrides', { entries, category: labelId });
                     await refreshCategoryOverrides(state);
+                    notifyOrigamiCategoryOverridesChanged();
                 }
                 const token = registerUndo(async () => {
-                    state.categoryOverrides = previousOverrides;
+                    await invoke('replace_category_overrides', { rows: previousRows });
+                    await refreshCategoryOverrides(state);
+                    notifyOrigamiCategoryOverridesChanged();
                 });
                 return responsesFor(ids, token);
             }

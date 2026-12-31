@@ -535,6 +535,28 @@ pub fn set_category_overrides_impl(
         .map_err(err)
 }
 
+pub fn replace_category_overrides_impl(
+    state: &AppState,
+    rows: Vec<(String, String, String)>,
+) -> CmdResult<u64> {
+    state.store.replace_category_overrides(&rows).map_err(err)
+}
+
+pub fn delete_category_override_impl(
+    state: &AppState,
+    scope: String,
+    key: String,
+) -> CmdResult<u64> {
+    state
+        .store
+        .delete_category_override(&scope, &key)
+        .map_err(err)
+}
+
+pub fn clear_category_overrides_impl(state: &AppState) -> CmdResult<u64> {
+    state.store.clear_category_overrides().map_err(err)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountDateCountDto {
@@ -1600,9 +1622,7 @@ pub async fn move_messages_impl(
                         let mut used = HashSet::new();
                         for (old_uid, source) in &source_envelopes {
                             if let Some(destination) = destinations.iter().find(|candidate| {
-                                candidate
-                                    .server_uid
-                                    .is_some_and(|uid| !used.contains(&uid))
+                                candidate.server_uid.is_some_and(|uid| !used.contains(&uid))
                                     && same_moved_message(source, candidate)
                             }) {
                                 if let Some(new_uid) = destination.server_uid {

@@ -144,7 +144,7 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 20;
+const SCHEMA_VERSION: u32 = 21;
 
 /// A composer draft's link to its server copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -887,6 +887,12 @@ impl Store {
             )?;
             conn.pragma_update(None, "user_version", 20)?;
         }
+        if version < 21 {
+            // Category rules now match sender+subject; old sender-wide rules
+            // moved unrelated mail from the same sender.
+            conn.execute("DELETE FROM category_overrides WHERE scope = 'sender'", [])?;
+            conn.pragma_update(None, "user_version", 21)?;
+        }
         Ok(())
     }
 
@@ -1288,8 +1294,9 @@ impl Store {
 
     /// Persist a user category move for the given physical messages. Also
     /// records a thread override when `conversation_id` is provided, and
-    /// learns the sender's preference for similar future mail unless the move
-    /// is a transactional order/receipt being restored to Primary.
+    /// learns a sender+subject rule for similar mail unless the move is a
+    /// transactional order/receipt being restored to Primary. Sender-wide
+    /// rules are deliberately not used: one sender can send unrelated mail.
     pub fn set_category_overrides(
         &self,
         entries: &[(String, u32, Option<String>)],
@@ -1350,22 +1357,124 @@ impl Store {
                 let _ = thread_id;
             }
             let transactional = has_patterns(&from_json, &subject, CATEGORY_TRANSACTIONAL_PATTERNS);
-            let learn_sender = !(category == EnvelopeCategory::Primary && transactional);
-            if learn_sender {
+            let learn_subject = !(category == EnvelopeCategory::Primary && transactional);
+            if learn_subject {
                 if let Some(addr) = sender_addr(&from_json) {
-                    tx.execute(
-                        "INSERT INTO category_overrides (scope, key, category, updated_at)
-                         VALUES ('sender', ?1, ?2, ?3)
-                         ON CONFLICT(scope, key) DO UPDATE SET
-                           category = excluded.category, updated_at = excluded.updated_at",
-                        params![addr, category.as_id(), now],
-                    )?;
+                    if let Some(rule_key) = subject_rule_key(&account_id, &addr, &subject) {
+                        tx.execute(
+                            "INSERT INTO category_overrides (scope, key, category, updated_at)
+                             VALUES ('subject', ?1, ?2, ?3)
+                             ON CONFLICT(scope, key) DO UPDATE SET
+                               category = excluded.category, updated_at = excluded.updated_at",
+                            params![rule_key, category.as_id(), now],
+                        )?;
+                    }
                 }
             }
             updated += 1;
         }
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Atomically replace the whole category override table with a previous
+    /// snapshot (used by undo so restored rules survive after a restart).
+    pub fn replace_category_overrides(&self, rows: &[(String, String, String)]) -> Result<u64> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM category_overrides", [])?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let mut inserted = 0u64;
+        for (scope, key, category_id) in rows {
+            if !matches!(scope.as_str(), "message" | "thread" | "subject") {
+                continue;
+            }
+            if EnvelopeCategory::from_id(category_id).is_none() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO category_overrides (scope, key, category, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(scope, key) DO UPDATE SET
+                   category = excluded.category, updated_at = excluded.updated_at",
+                params![scope, key, category_id, now],
+            )?;
+            inserted += 1;
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Remove one override. Removing a sender+subject rule also removes the
+    /// direct message/thread overrides for matching mail so the whole rule
+    /// can be reversed from Settings.
+    pub fn delete_category_override(&self, scope: &str, key: &str) -> Result<u64> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut removed = tx.execute(
+            "DELETE FROM category_overrides WHERE scope = ?1 AND key = ?2",
+            params![scope, key],
+        )? as u64;
+        if scope == "subject" {
+            if let Some((account_id, sender, subject)) = parse_subject_rule_key(key) {
+                let mut stmt = tx.prepare(
+                    "SELECT m.id, m.message_id, m.thread_id, m.from_json, m.subject
+                       FROM messages m
+                       JOIN folders f ON f.id = m.folder_id
+                      WHERE f.account_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![account_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                let mut message_keys = Vec::new();
+                let mut thread_keys = Vec::new();
+                for row in rows {
+                    let (id, message_id, thread_id, from_json, candidate_subject) = row?;
+                    if sender_addr(&from_json).as_deref() != Some(sender)
+                        || normalize_category_subject(&candidate_subject) != subject
+                    {
+                        continue;
+                    }
+                    message_keys.push(logical_key(account_id, &id, message_id.as_deref()));
+                    if let Some(thread_id) = thread_id.as_deref() {
+                        thread_keys.push(format!("{account_id}:{thread_id}"));
+                    }
+                    thread_keys.push(format!("{account_id}:{id}"));
+                }
+                drop(stmt);
+                for message_key in message_keys {
+                    removed += tx.execute(
+                        "DELETE FROM category_overrides WHERE scope = 'message' AND key = ?1",
+                        params![message_key],
+                    )? as u64;
+                }
+                thread_keys.sort();
+                thread_keys.dedup();
+                for thread_key in thread_keys {
+                    removed += tx.execute(
+                        "DELETE FROM category_overrides WHERE scope = 'thread' AND key = ?1",
+                        params![thread_key],
+                    )? as u64;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Remove every learned rule and direct category move.
+    pub fn clear_category_overrides(&self) -> Result<u64> {
+        let conn = self.conn()?;
+        Ok(conn.execute("DELETE FROM category_overrides", [])? as u64)
     }
 
     /// Count distinct logical envelopes across folders, optionally inside
@@ -4482,11 +4591,34 @@ fn sender_addr(from_json: &str) -> Option<String> {
         .filter(|addr| !addr.is_empty())
 }
 
+fn normalize_category_subject(subject: &str) -> String {
+    subject
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn subject_rule_key(account_id: &str, sender: &str, subject: &str) -> Option<String> {
+    let sender = sender.trim().to_lowercase();
+    let subject = normalize_category_subject(subject);
+    if sender.is_empty() || subject.is_empty() {
+        return None;
+    }
+    Some(format!("{account_id}:{sender}|{subject}"))
+}
+
+fn parse_subject_rule_key(key: &str) -> Option<(&str, &str, &str)> {
+    let (account_id, rest) = key.split_once(':')?;
+    let (sender, subject) = rest.split_once('|')?;
+    Some((account_id, sender, subject))
+}
+
 #[derive(Debug, Default)]
 struct CategoryOverrides {
     messages: HashMap<String, EnvelopeCategory>,
     threads: HashMap<String, EnvelopeCategory>,
-    senders: HashMap<String, EnvelopeCategory>,
+    subjects: HashMap<String, EnvelopeCategory>,
 }
 
 impl CategoryOverrides {
@@ -4509,10 +4641,12 @@ impl CategoryOverrides {
                 return *category;
             }
         }
-        if !self.senders.is_empty() {
+        if !self.subjects.is_empty() {
             if let Some(addr) = sender_addr(from_json) {
-                if let Some(category) = self.senders.get(&addr) {
-                    return *category;
+                if let Some(key) = subject_rule_key(account_id, &addr, subject) {
+                    if let Some(category) = self.subjects.get(&key) {
+                        return *category;
+                    }
                 }
             }
         }
@@ -4532,14 +4666,12 @@ impl CategoryOverrides {
                 return *category;
             }
         }
-        if !self.senders.is_empty() {
-            if let Some(addr) = envelope
-                .from
-                .first()
-                .map(|address| address.addr.to_lowercase())
-            {
-                if let Some(category) = self.senders.get(&addr) {
-                    return *category;
+        if !self.subjects.is_empty() {
+            if let Some(addr) = envelope.from.first().map(|address| address.addr.as_str()) {
+                if let Some(key) = subject_rule_key(account_id, addr, &envelope.subject) {
+                    if let Some(category) = self.subjects.get(&key) {
+                        return *category;
+                    }
                 }
             }
         }
@@ -4582,8 +4714,8 @@ fn load_category_overrides(conn: &Connection) -> Result<CategoryOverrides> {
             "thread" => {
                 overrides.threads.insert(key, category);
             }
-            "sender" => {
-                overrides.senders.insert(key.to_lowercase(), category);
+            "subject" => {
+                overrides.subjects.insert(key, category);
             }
             _ => {}
         }
@@ -5752,7 +5884,7 @@ mod tests {
     }
 
     #[test]
-    fn category_overrides_persist_move_and_learn_sender_rule() {
+    fn category_overrides_persist_move_and_learn_subject_rule() {
         let store = Store::open_in_memory().unwrap();
         let account = store.upsert_account("a", "Alice", "a@example.org").unwrap();
         let inbox = store
@@ -5787,8 +5919,8 @@ mod tests {
         assert_eq!(updated, 1);
         assert_eq!(list_promotions().len(), 1);
 
-        // A future message from the same sender inherits the learned choice.
-        let mut second = make_envelope(2, "Welcome to your new workspace");
+        // Mail with the same sender and subject inherits the learned choice.
+        let mut second = make_envelope(2, "Try Grok Bot for $1");
         second.mailbox_id = inbox.clone();
         second.message_id = Some("<m2@example.org>".into());
         second.thread_id = Some("<m2@example.org>".into());
@@ -5799,12 +5931,24 @@ mod tests {
         store.upsert_envelope(&inbox, &second).unwrap();
         assert_eq!(list_promotions().len(), 2);
 
+        // Another subject from the same sender must not be swept into Promotions.
+        let mut unrelated = make_envelope(3, "Welcome to your new workspace");
+        unrelated.mailbox_id = inbox.clone();
+        unrelated.message_id = Some("<m3@example.org>".into());
+        unrelated.thread_id = Some("<m3@example.org>".into());
+        unrelated.from = vec![Address {
+            name: Some("Grok Bot".into()),
+            addr: "updates@email.grok.com".into(),
+        }];
+        store.upsert_envelope(&inbox, &unrelated).unwrap();
+        assert_eq!(list_promotions().len(), 2);
+
         // Transactional order mail moved to Primary must not learn a
-        // sender-wide Primary rule that would bury future promotions.
-        let mut order = make_envelope(3, "Order Delivery");
+        // subject-wide Primary rule that would bury future promotions.
+        let mut order = make_envelope(4, "Order Delivery");
         order.mailbox_id = inbox.clone();
-        order.message_id = Some("<m3@example.org>".into());
-        order.thread_id = Some("<m3@example.org>".into());
+        order.message_id = Some("<m4@example.org>".into());
+        order.thread_id = Some("<m4@example.org>".into());
         order.from = vec![Address {
             name: Some("Takealot".into()),
             addr: "orders@takealot.com".into(),
@@ -5812,19 +5956,43 @@ mod tests {
         store.upsert_envelope(&inbox, &order).unwrap();
         store
             .set_category_overrides(
-                &[(inbox.clone(), 3, Some("thread-3".into()))],
+                &[(inbox.clone(), 4, Some("thread-4".into()))],
                 EnvelopeCategory::Primary,
             )
             .unwrap();
         let overrides = store.list_category_overrides().unwrap();
-        assert!(!overrides
-            .iter()
-            .any(|(scope, key, _)| scope == "sender" && key == "orders@takealot.com"));
+        assert!(!overrides.iter().any(|(scope, key, _)| scope == "subject"
+            && key
+                == &subject_rule_key(&account, "orders@takealot.com", "Order Delivery").unwrap()));
         assert!(overrides
             .iter()
             .any(|(scope, key, category)| scope == "thread"
-                && *key == format!("{account}:thread-3")
+                && *key == format!("{account}:thread-4")
                 && category == "24"));
+
+        // Undo snapshot restores exact rows.
+        let snapshot = overrides.clone();
+        store.replace_category_overrides(&[]).unwrap();
+        assert!(store.list_category_overrides().unwrap().is_empty());
+        store.replace_category_overrides(&snapshot).unwrap();
+        assert_eq!(store.list_category_overrides().unwrap(), snapshot);
+
+        // Removing the subject rule also removes direct moves for matching mail.
+        let rule_key =
+            subject_rule_key(&account, "updates@email.grok.com", "Try Grok Bot for $1").unwrap();
+        let removed = store
+            .delete_category_override("subject", &rule_key)
+            .unwrap();
+        assert!(removed >= 2);
+        assert!(list_promotions().is_empty());
+        assert!(!store
+            .list_category_overrides()
+            .unwrap()
+            .iter()
+            .any(|(scope, key, _)| scope == "subject" && key == &rule_key));
+
+        assert!(store.clear_category_overrides().unwrap() > 0);
+        assert!(store.list_category_overrides().unwrap().is_empty());
     }
 
     #[test]

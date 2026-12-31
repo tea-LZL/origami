@@ -1156,9 +1156,7 @@ fn raw_response_ok(response: &str) -> bool {
 /// Turn an IMAP COPYUID triple into source→destination UID pairs.
 fn copyuid_pairs(copyuid: Option<(u32, Vec<u32>, Vec<u32>)>) -> Vec<(u32, u32)> {
     match copyuid {
-        Some((_, source_uids, destination_uids))
-            if source_uids.len() == destination_uids.len() =>
-        {
+        Some((_, source_uids, destination_uids)) if source_uids.len() == destination_uids.len() => {
             source_uids.into_iter().zip(destination_uids).collect()
         }
         _ => Vec::new(),

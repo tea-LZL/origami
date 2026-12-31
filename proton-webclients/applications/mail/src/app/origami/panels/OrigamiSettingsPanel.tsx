@@ -54,6 +54,7 @@ import {
     setStorageLimitGb,
 } from '../adapter';
 import { openOrigamiAccountsManager } from '../accountsManager';
+import OrigamiCategoryRulesSection from '../OrigamiCategoryRulesSection';
 import OrigamiUpdateSettings from '../OrigamiUpdateSettings';
 import desktopIconDark from '../desktop-icon-dark.png';
 import desktopIconLight from '../desktop-icon-light.png';
@@ -894,6 +895,8 @@ const OrigamiSettingsPanel = () => {
             <AccountsSettingsSection />
 
             <FoldersLabelsSettingsSection />
+
+            <OrigamiCategoryRulesSection />
 
             <FiltersSection />
 
