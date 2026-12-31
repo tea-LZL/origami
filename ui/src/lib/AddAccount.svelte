@@ -155,7 +155,7 @@
     loading = true;
     error = "";
     try {
-      const passwordAuth = isGmail || appPasswordKind ? "login" : auth;
+      const passwordAuth = isGmail || appPasswordKind || oauthProvider ? "login" : auth;
       const account: { id: string; dbId: string; name: string; email: string } =
         await invoke("add_account", {
           accountId: name,
@@ -257,7 +257,7 @@
         <form onsubmit={(e) => { e.preventDefault(); void savePassword(); }}>
           <label>Display name <input type="text" bind:value={name} /></label>
 
-          {#if !knownProvider || showAdvanced}
+          {#if (!knownProvider || showAdvanced) && !appPasswordKind}
             <label>
               Sign-in method
               <select

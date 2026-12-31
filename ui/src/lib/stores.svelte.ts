@@ -1685,9 +1685,11 @@ export async function markFolderAsRead(folder: Mailbox) {
 }
 
 export async function setSelectedKeyword(rawKeyword: string, enabled: boolean) {
-  const keyword = normalizeKeyword(rawKeyword);
+  // Removing an existing server/legacy tag must target the exact stored
+  // keyword even if it predates the stricter atom validation.
+  const keyword = enabled ? normalizeKeyword(rawKeyword) : rawKeyword.trim();
   if (!keyword) return;
-  if (!isValidImapKeyword(keyword)) {
+  if (enabled && !isValidImapKeyword(keyword)) {
     patch({
       lastError:
         "Tag names may only use ASCII letters, numbers, and punctuation without spaces, parentheses, %, *, ], quotes, or backslashes.",

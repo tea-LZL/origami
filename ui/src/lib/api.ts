@@ -326,6 +326,7 @@ export const api = {
     oauthAccessToken?: string;
     oauthRefreshToken?: string;
     signature?: string;
+    oauthProvider?: "google" | "microsoft";
   }) => invoke<void>("update_account", args),
 };
 

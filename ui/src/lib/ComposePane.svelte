@@ -97,6 +97,7 @@
   } from "./stores.svelte";
   import Select from "./Select.svelte";
   import RecipientInput from "./RecipientInput.svelte";
+  import { parseRecipientList, recipientLabel } from "./recipients";
   import ActionIcon from "./ActionIcon.svelte";
 
   let {
@@ -507,7 +508,10 @@
         {/if}
         <h2>{windowMode
           ? (session.draft.subject.trim()
-            || session.draft.to.split(/[,\s]+/).map((s) => s.trim()).find(Boolean)
+            || (() => {
+              const recipient = parseRecipientList(session.draft.to)[0];
+              return recipient ? recipientLabel(recipient) : "";
+            })()
             || composeTitle(session))
           : composeTitle(session)}</h2>
       </div>

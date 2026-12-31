@@ -2276,6 +2276,43 @@ fn search_count_matches_page_total() {
 }
 
 #[test]
+fn search_count_category_matches_page_for_duplicate_message_ids() {
+    let (store, _account, folder) = setup();
+    let mut first = envelope(1, "sale invoice one");
+    first.message_id = Some("<shared@example.org>".into());
+    first.size = 100;
+    let mut second = envelope(2, "sale invoice two");
+    second.message_id = Some("<shared@example.org>".into());
+    second.size = 200;
+    store.upsert_envelope(&folder, &first).unwrap();
+    store.upsert_envelope(&folder, &second).unwrap();
+    let parsed = ParsedMessage {
+        text: Some("invoice".to_string()),
+        ..Default::default()
+    };
+    store
+        .set_parsed_message_and_index(&folder, 1, &parsed, "thread-1")
+        .unwrap();
+    store
+        .set_parsed_message_and_index(&folder, 2, &parsed, "thread-2")
+        .unwrap();
+
+    let page = store
+        .search_page_category(
+            "invoice",
+            1,
+            10,
+            origami_core::store::EnvelopeCategory::Promotions,
+        )
+        .unwrap();
+    let count = store
+        .search_count_category("invoice", origami_core::store::EnvelopeCategory::Promotions)
+        .unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(count, page.len() as u32);
+}
+
+#[test]
 fn search_count_matches_page_for_label_copies() {
     let (store, account, inbox) = setup();
     let archive = store

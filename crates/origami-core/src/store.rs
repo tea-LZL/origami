@@ -3373,39 +3373,25 @@ impl Store {
         let overrides = load_category_overrides(&conn)?;
         let (clauses, values) = Self::search_where_mode(query, SearchMode::Page);
         let sql = format!(
-            "SELECT m.id, m.message_id, m.thread_id, m.from_json, m.subject, f.account_id
+            "SELECT m.id, m.folder_id, m.server_uid, m.message_id, m.thread_id, m.subject,
+                    m.from_json, m.to_json, m.date, m.received_at, m.size, m.flags_json,
+                    m.keywords_json, m.has_attachment, a.id, m.rowid
                FROM messages m
                JOIN folders f ON f.id = m.folder_id
                JOIN accounts a ON a.id = f.account_id
               WHERE 1 = 1{clauses}"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })?;
-        let mut seen = HashSet::new();
+        let rows = stmt.query_map(params_from_iter(values), read_envelope_row)?;
+        let mut physical = Vec::new();
         for row in rows {
-            let (id, message_id, thread_id, from_json, subject, account_id) = row?;
-            if overrides.resolve_text(
-                &from_json,
-                &subject,
-                &account_id,
-                &id,
-                message_id.as_deref(),
-                thread_id.as_deref(),
-            ) == category
-            {
-                seen.insert(logical_key(&account_id, &id, message_id.as_deref()));
+            let row = row?;
+            if overrides.resolve_envelope(&row.account_id, &row.envelope) == category {
+                physical.push((row.account_id, row.envelope));
             }
         }
-        u32::try_from(seen.len()).map_err(|_| Error::Backend("search count exceeds u32".into()))
+        let logical = deduplicate_envelopes(physical);
+        u32::try_from(logical.len()).map_err(|_| Error::Backend("search count exceeds u32".into()))
     }
 
     fn search_count_mode(&self, query: &str, mode: SearchMode) -> Result<u32> {

@@ -837,6 +837,18 @@ async fn load_parsed_message(
     server_uid: u32,
 ) -> CmdResult<ParsedMessage> {
     let key = display_key(folder_id, server_uid);
+    let initial_hash = state.store.blob_hash(folder_id, server_uid).map_err(err)?;
+    let usable_hash = match initial_hash.as_deref() {
+        Some(hash) if state.engine.blobs().contains(hash) => Some(hash.to_string()),
+        Some(_) => {
+            state
+                .store
+                .clear_blob_hash(folder_id, server_uid)
+                .map_err(err)?;
+            None
+        }
+        None => None,
+    };
     if let Some(parsed) = state.display_lru.lock().unwrap().get(&key) {
         return Ok(parsed);
     }
@@ -859,21 +871,15 @@ async fn load_parsed_message(
 
         let (account_config_id, _account_db_id, mailbox) =
             state.resolve_folder(folder_id).map_err(err)?;
-        match state.store.blob_hash(folder_id, server_uid).map_err(err)? {
-            Some(hash) if state.engine.blobs().contains(&hash) => {
+        match usable_hash {
+            Some(hash) => {
                 let raw = state.engine.blobs().get(&hash).map_err(err)?;
                 state
                     .engine
                     .cache_parsed_message(folder_id, server_uid, &hash, &raw)
                     .map_err(err)
             }
-            Some(_) | None => {
-                if state.store.blob_hash(folder_id, server_uid).map_err(err)?.is_some() {
-                    state
-                        .store
-                        .clear_blob_hash(folder_id, server_uid)
-                        .map_err(err)?;
-                }
+            None => {
                 let mut attempt = 0;
                 loop {
                     let backend = state.backend(&account_config_id).await.map_err(err)?;
@@ -1510,20 +1516,20 @@ pub async fn store_keywords_batch(
 ) -> CmdResult<()> {
     let (account_config_id, account_db_id, mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
+    if let Some(invalid) = updates
+        .iter()
+        .flat_map(|update| update.keywords.iter())
+        .find(|keyword| !origami_core::rules::is_valid_imap_keyword(keyword))
+    {
+        return Err(format!(
+            "invalid tag `{invalid}`: tags may only use ASCII letters, numbers, and punctuation without spaces, parentheses, {{, }}, %, *, ], quotes, or backslashes"
+        ));
+    }
     let backend = state.backend(&account_config_id).await.ok();
     let mut local_flags: Vec<(u32, Vec<Flag>)> = Vec::new();
     let mut local_keywords: Vec<(u32, Vec<String>)> = Vec::new();
 
     for update in updates {
-        if let Some(invalid) = update
-            .keywords
-            .iter()
-            .find(|keyword| !origami_core::rules::is_valid_imap_keyword(keyword))
-        {
-            return Err(format!(
-                "invalid tag `{invalid}`: tags may only use ASCII letters, numbers, and punctuation without spaces, parentheses, %, *, ], quotes, or backslashes"
-            ));
-        }
         let stored = if let Some(backend) = &backend {
             backend
                 .store_flags_and_keywords(
@@ -2778,6 +2784,25 @@ pub async fn update_account_impl(
         _ => return Err("OAuth access and refresh tokens must be updated together".into()),
     }
 
+    let uses_oauth = existing.imap.as_ref().is_some_and(|imap| {
+        matches!(
+            imap.auth,
+            origami_core::config::AuthMechanism::Xoauth2
+                | origami_core::config::AuthMechanism::Oauthbearer
+        )
+    }) || existing.smtp.as_ref().is_some_and(|smtp| {
+        matches!(
+            smtp.auth,
+            origami_core::config::AuthMechanism::Xoauth2
+                | origami_core::config::AuthMechanism::Oauthbearer
+        )
+    });
+    if uses_oauth && existing.oauth_provider().is_none() {
+        return Err(
+            "OAuth provider is required for OAuth accounts; choose Google or Microsoft".into(),
+        );
+    }
+
     // Update the keyring secret if a new password is given.
     if let Some(pw) = password {
         origami_core::config::write_keyring_secret(&account_id, &pw).map_err(err)?;
@@ -3560,27 +3585,34 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
         return Ok(());
     }
     let (account_id, account) = state.account(saved.account_id.as_deref()).map_err(err)?;
-    let raw = origami_core::compose::build_draft_message(&Draft {
-        from_name: Some(account.name.clone()),
-        from_addr: account.email.clone(),
-        to: draft_recipients(&saved.draft.to),
-        cc: draft_recipients(&saved.draft.cc),
-        bcc: draft_recipients(&saved.draft.bcc),
-        subject: saved.draft.subject,
-        html: saved.draft.html,
-        text: None,
-        in_reply_to: saved.threading.in_reply_to,
-        references: saved.threading.references,
-        attachments: saved
-            .attachments
-            .into_iter()
-            .map(|attachment| DraftAttachment {
-                name: attachment.name,
-                mime: attachment.mime,
-                data_base64: attachment.data_base64,
-            })
-            .collect(),
-    })
+    let remote_hash = origami_core::blob::hex_sha256(json.as_bytes());
+    // Content-addressed Message-ID: retries after a failed reconciliation
+    // find the already-appended copy instead of appending another one.
+    let draft_message_id = format!("origami-draft-{id}-{remote_hash}@origami.local");
+    let raw = origami_core::compose::build_draft_message_with_id(
+        &Draft {
+            from_name: Some(account.name.clone()),
+            from_addr: account.email.clone(),
+            to: draft_recipients(&saved.draft.to),
+            cc: draft_recipients(&saved.draft.cc),
+            bcc: draft_recipients(&saved.draft.bcc),
+            subject: saved.draft.subject,
+            html: saved.draft.html,
+            text: None,
+            in_reply_to: saved.threading.in_reply_to,
+            references: saved.threading.references,
+            attachments: saved
+                .attachments
+                .into_iter()
+                .map(|attachment| DraftAttachment {
+                    name: attachment.name,
+                    mime: attachment.mime,
+                    data_base64: attachment.data_base64,
+                })
+                .collect(),
+        },
+        &draft_message_id,
+    )
     .map_err(err)?;
     let backend = state.backend(&account_id).await.map_err(err)?;
     let mailboxes = backend.list_mailboxes().await.map_err(err)?;
@@ -3593,43 +3625,79 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
         .await
         .map_err(err)?
         .uid_validity;
-    let before_max_uid = if backend.supports_uidplus() {
-        None
+    let old_remote = state.store.draft_remote(&id).map_err(err)?;
+    let existing_uid = origami_core::sync::with_network_timeout(
+        backend.search_message_id(&drafts.name, &format!("<{draft_message_id}>")),
+    )
+    .await
+    .ok()
+    .and_then(|uids| uids.into_iter().max());
+    let new_uid = if let Some(uid) = existing_uid {
+        uid
     } else {
-        Some(
-            backend
-                .search_all_uids(&drafts.name)
+        let before_uids: std::collections::HashSet<u32> =
+            origami_core::sync::with_network_timeout(backend.search_all_uids(&drafts.name))
                 .await
                 .map_err(err)?
                 .into_iter()
-                .max()
-                .unwrap_or(0),
-        )
-    };
-    let new_uid = match backend
-        .append_message(&drafts.name, &raw, &[Flag::Draft])
+                .collect();
+        match origami_core::sync::with_network_timeout(backend.append_message(
+            &drafts.name,
+            &raw,
+            &[Flag::Draft],
+        ))
         .await
         .map_err(err)?
-    {
-        Some(uid) => uid,
-        None => {
-            // Servers without UIDPLUS return no APPENDUID even though the
-            // append succeeded. Find the new UID instead of treating the sync
-            // as failed and appending a duplicate on retry.
-            let after = backend.search_all_uids(&drafts.name).await.map_err(err)?;
-            let before_max = before_max_uid.unwrap_or(0);
-            after
-                .into_iter()
-                .filter(|uid| *uid > before_max)
-                .max()
-                .ok_or(
-                    "Drafts server did not return APPENDUID and the appended draft was not found",
-                )?
+        {
+            Some(uid) => uid,
+            None => {
+                // Servers without UIDPLUS return no APPENDUID even though the
+                // append succeeded. Match the unique draft Message-ID among newly
+                // appended UIDs instead of guessing the highest UID, which could
+                // belong to a concurrent append from another device.
+                let after =
+                    origami_core::sync::with_network_timeout(backend.search_all_uids(&drafts.name))
+                        .await
+                        .map_err(err)?;
+                let candidates: Vec<u32> = after
+                    .into_iter()
+                    .filter(|uid| !before_uids.contains(uid))
+                    .collect();
+                if candidates.is_empty() {
+                    return Err(
+                        "Drafts server did not return APPENDUID and the appended draft was not found"
+                            .into(),
+                    );
+                }
+                let envelopes = origami_core::sync::with_network_timeout(
+                    backend.fetch_envelopes_by_uids(&drafts.name, &candidates),
+                )
+                .await
+                .map_err(err)?;
+                envelopes
+                    .iter()
+                    .filter(|envelope| {
+                        envelope
+                            .message_id
+                            .as_deref()
+                            .map(|message_id| {
+                                message_id
+                                    .trim()
+                                    .trim_matches(['<', '>'])
+                                    .eq_ignore_ascii_case(&draft_message_id)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|envelope| envelope.server_uid)
+                    .max()
+                    .or_else(|| (candidates.len() == 1).then_some(candidates[0]))
+                    .ok_or(
+                        "Drafts server did not return APPENDUID and the appended draft was not found",
+                    )?
+            }
         }
     };
 
-    let remote_hash = origami_core::blob::hex_sha256(json.as_bytes());
-    let old_remote = state.store.draft_remote(&id).map_err(err)?;
     // Point the row at the new copy before deleting the old one: a concurrent
     // Drafts sync that sees the old UID vanish must not reconcile this row.
     state

@@ -186,15 +186,25 @@ fn replace_cid_reference(html: &str, cid: &str, url: &str) -> String {
 
 /// Build a raw RFC 822 message from a draft.
 pub fn build_message(draft: &Draft) -> Result<Vec<u8>> {
-    build_message_inner(draft, true)
+    build_message_inner(draft, true, None)
 }
 
 /// Build a Drafts-mailbox message; incomplete drafts may omit recipients.
 pub fn build_draft_message(draft: &Draft) -> Result<Vec<u8>> {
-    build_message_inner(draft, false)
+    build_message_inner(draft, false, None)
 }
 
-fn build_message_inner(draft: &Draft, require_recipients: bool) -> Result<Vec<u8>> {
+/// Build a Drafts-mailbox message with a caller-chosen Message-ID so a
+/// non-UIDPLUS append can be reconciled back to the exact uploaded draft.
+pub fn build_draft_message_with_id(draft: &Draft, message_id: &str) -> Result<Vec<u8>> {
+    build_message_inner(draft, false, Some(message_id))
+}
+
+fn build_message_inner(
+    draft: &Draft,
+    require_recipients: bool,
+    message_id: Option<&str>,
+) -> Result<Vec<u8>> {
     if require_recipients && draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
         return Err(Error::Backend("draft has no recipients".into()));
     }
@@ -204,6 +214,9 @@ fn build_message_inner(draft: &Draft, require_recipients: bool) -> Result<Vec<u8
         .unwrap_or_else(|| html_to_text(&draft.html));
 
     let mut builder = mail_builder::MessageBuilder::new();
+    if let Some(message_id) = message_id {
+        builder = builder.message_id(message_id);
+    }
     builder = match &draft.from_name {
         Some(name) => builder.from((name.as_str(), draft.from_addr.as_str())),
         None => builder.from(draft.from_addr.as_str()),
@@ -513,5 +526,25 @@ aGVsbG8=\r\n\
         assert!(adopted.body.contains("data:image/png;base64,aGVsbG8="));
         assert!(!adopted.body.contains("cid:logo@example.org"));
         assert!(adopted.attachments.is_empty());
+    }
+
+    #[test]
+    fn draft_message_can_carry_a_stable_unique_message_id() {
+        let draft = Draft {
+            from_name: Some("Me".into()),
+            from_addr: "me@example.org".into(),
+            to: vec!["you@example.org".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "draft id".into(),
+            html: "<p>body</p>".into(),
+            text: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let raw = build_draft_message_with_id(&draft, "origami-draft-1@origami.local").unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("Message-ID: <origami-draft-1@origami.local>"));
     }
 }

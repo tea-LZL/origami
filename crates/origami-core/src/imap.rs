@@ -160,6 +160,25 @@ impl ImapBackend {
         .await
     }
 
+    /// UIDs whose Message-ID header contains the given value.
+    pub async fn search_message_id(&self, mailbox: &str, message_id: &str) -> Result<Vec<u32>> {
+        let mailbox = mailbox.to_string();
+        let message_id = message_id.to_string();
+        self.run(move |client| {
+            select_blocking(client, &mailbox)?;
+            let header = AString::try_from("Message-ID".to_string()).map_err(backend_err)?;
+            let value = AString::try_from(message_id).map_err(backend_err)?;
+            let criteria: Vec1<SearchKey<'static>> = vec![SearchKey::Header(header, value)]
+                .try_into()
+                .map_err(|_| Error::Backend("empty search criteria".into()))?;
+            let uids = client
+                .search(criteria, ImapMessageSearchOptions { uid: true })
+                .map_err(backend_err)?;
+            Ok(uids.iter().map(|uid| uid.get()).collect())
+        })
+        .await
+    }
+
     /// All current UIDs in a mailbox, without fetching message metadata.
     /// Used to reconcile expunged or moved-away messages whose UIDs are not
     /// necessarily above the local high-water mark.
