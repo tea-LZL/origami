@@ -75,6 +75,7 @@
         "./store/contacts/contactsReducers": "./src/store/contacts/contactsReducers.ts",
         "./store/conversations/conversationsTypes": "./src/store/conversations/conversationsTypes.ts",
         "./store/messages/draft/messagesDraftActions": "./src/store/messages/draft/messagesDraftActions.ts",
+        "./store/messages/draft/messagesDraftReducers": "./src/store/messages/draft/messagesDraftReducers.ts",
         "./store/messages/expire/messagesExpireActions": "./src/store/messages/expire/messagesExpireActions.ts",
         "./store/messages/helpers/messagesReducer": "./src/store/messages/helpers/messagesReducer.ts",
         "./store/messages/images/messagesImagesActions": "./src/store/messages/images/messagesImagesActions.ts",

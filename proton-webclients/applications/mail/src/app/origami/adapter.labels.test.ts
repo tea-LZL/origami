@@ -102,6 +102,27 @@ describe('Origami adapter label membership', () => {
         expect(labelIds).toEqual(expect.arrayContaining(['6']));
     });
 
+    it('marks every physical copy read when resolving an action by Message-ID', async () => {
+        let mailboxEvents = 0;
+        const onMailboxChanged = () => {
+            mailboxEvents += 1;
+        };
+        window.addEventListener('origami:mailbox-changed', onMailboxChanged);
+        const response = await fetch('/api/mail/v4/messages/read', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ IDs: ['label-test@example.org'] }),
+        });
+        expect(response.status).toBe(200);
+        const flagCalls = calls.filter((call) => call.cmd === 'store_flags');
+        expect(flagCalls.map((call) => call.args.folderId)).toEqual(
+            expect.arrayContaining(['inbox', 'archive'])
+        );
+        expect(flagCalls.every((call) => call.args.flags.includes('Seen'))).toBe(true);
+        expect(mailboxEvents).toBe(1);
+        window.removeEventListener('origami:mailbox-changed', onMailboxChanged);
+    });
+
     it('uses the distinct list count for All Mail counts instead of summing folders', async () => {
         const response = await fetch('/api/mail/v4/conversations/count');
         const body = await response.json();

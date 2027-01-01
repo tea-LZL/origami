@@ -3462,6 +3462,30 @@ pub struct SavedComposerDraftDto {
     pub draft: serde_json::Value,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedComposerDraftSummaryDto {
+    pub id: String,
+    pub account_id: Option<String>,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub html: String,
+    pub attachment_count: usize,
+    pub has_remote: bool,
+    pub compose_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedComposerDraftSummarySource {
+    account_id: Option<String>,
+    draft: PersistedDraftFields,
+    #[serde(default)]
+    attachments: Vec<serde::de::IgnoredAny>,
+}
+
 /// One unreadable row must not hide every other saved draft; skip it.
 fn parse_saved_composer_drafts(rows: Vec<(String, String)>) -> Vec<SavedComposerDraftDto> {
     rows.into_iter()
@@ -3469,6 +3493,29 @@ fn parse_saved_composer_drafts(rows: Vec<(String, String)>) -> Vec<SavedComposer
             serde_json::from_str(&json)
                 .ok()
                 .map(|draft| SavedComposerDraftDto { id, draft })
+        })
+        .collect()
+}
+
+fn parse_saved_composer_draft_summaries(
+    rows: Vec<(String, String)>,
+    has_remote: impl Fn(&str) -> bool,
+) -> Vec<SavedComposerDraftSummaryDto> {
+    rows.into_iter()
+        .filter_map(|(id, json)| {
+            let saved: SavedComposerDraftSummarySource = serde_json::from_str(&json).ok()?;
+            Some(SavedComposerDraftSummaryDto {
+                has_remote: has_remote(&id),
+                id,
+                account_id: saved.account_id,
+                to: saved.draft.to,
+                cc: saved.draft.cc,
+                bcc: saved.draft.bcc,
+                subject: saved.draft.subject,
+                html: saved.draft.html,
+                attachment_count: saved.attachments.len(),
+                compose_mode: saved.draft.compose_mode,
+            })
         })
         .collect()
 }
@@ -3484,6 +3531,22 @@ pub fn list_composer_drafts_impl(state: &AppState) -> CmdResult<Vec<SavedCompose
     ))
 }
 
+#[tauri::command]
+pub fn list_composer_draft_summaries(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<SavedComposerDraftSummaryDto>> {
+    list_composer_draft_summaries_impl(state.inner())
+}
+
+pub fn list_composer_draft_summaries_impl(
+    state: &AppState,
+) -> CmdResult<Vec<SavedComposerDraftSummaryDto>> {
+    let rows = state.store.list_drafts().map_err(err)?;
+    Ok(parse_saved_composer_draft_summaries(rows, |id| {
+        state.store.draft_remote(id).ok().flatten().is_some()
+    }))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedComposerDraft {
@@ -3496,12 +3559,15 @@ struct PersistedComposerDraft {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PersistedDraftFields {
     to: String,
     cc: String,
     bcc: String,
     subject: String,
     html: String,
+    #[serde(default)]
+    compose_mode: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -3517,6 +3583,8 @@ struct PersistedAttachment {
     name: String,
     mime: String,
     data_base64: String,
+    #[serde(default)]
+    content_id: Option<String>,
 }
 
 fn split_recipient_segments(value: &str) -> Vec<String> {
@@ -3608,6 +3676,7 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
                     name: attachment.name,
                     mime: attachment.mime,
                     data_base64: attachment.data_base64,
+                    content_id: attachment.content_id,
                 })
                 .collect(),
         },
@@ -4536,6 +4605,27 @@ mod tests {
         );
         let from_view = opened_parsed_message(&mut lru, &store, &inbox, 31).unwrap();
         assert_eq!(from_view.text.as_deref(), Some("from the open view"));
+    }
+
+    #[test]
+    fn saved_draft_summaries_omit_attachment_payloads_and_flag_remote_copies() {
+        let json = r#"{"accountId":"acc-1","draft":{"to":"a@example.org","cc":"","bcc":"","subject":"S","html":"<p>x</p>","composeMode":"plain"},"attachments":[{"name":"big.bin","mime":"application/octet-stream","dataBase64":"QUJD"}]}"#;
+
+        let summaries = parse_saved_composer_draft_summaries(
+            vec![("d1".to_string(), json.to_string())],
+            |id| id == "d1",
+        );
+
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.id, "d1");
+        assert_eq!(summary.account_id.as_deref(), Some("acc-1"));
+        assert_eq!(summary.attachment_count, 1);
+        assert!(summary.has_remote);
+        assert_eq!(summary.compose_mode.as_deref(), Some("plain"));
+        let serialized = serde_json::to_string(summary).unwrap();
+        assert!(!serialized.contains("attachments"));
+        assert!(!serialized.contains("QUJD"));
     }
 
     #[test]

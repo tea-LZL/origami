@@ -128,6 +128,11 @@ jobs:
             src/app/origami/adapter.labels.test.ts \
             src/app/origami/adapter.categories.test.ts \
             src/app/origami/OrigamiCategoryRulesSection.test.tsx \
+            src/app/origami/adapter.composer.test.ts \
+            src/app/origami/adapter.drafts.test.ts \
+            src/app/origami/attachmentUploader.lift.test.ts \
+            src/app/origami/encryptionPreferences.origami.test.ts \
+            src/app/components/composer/tests/composerDraftReopen.test.ts \
             src/app/components/categoryView/categoriesTabs/TabBadge.test.tsx \
             src/app/components/list/tip/useTips.test.tsx \
             src/app/components/list/banners/auto-delete/AutoDeleteBanner.test.tsx \

@@ -95,6 +95,33 @@ describe('Origami update adapter bridge', () => {
         expect(adapter.getOrigamiUpdateState().status).toBe('failed');
     });
 
+    it('keeps the manual checking state for at least one second', async () => {
+        vi.useFakeTimers();
+        try {
+            const { bridge, emit } = makeBridge();
+            (window as any).__ORIGAMI_SHELL__ = bridge;
+            const adapter = await import('./adapter');
+
+            const promise = adapter.checkOrigamiUpdates();
+            expect(adapter.getOrigamiUpdateState()).toMatchObject({
+                supported: true,
+                status: 'checking',
+            });
+
+            emit({ ...baseState, status: 'available', latestVersion: '0.13.0' });
+            await vi.advanceTimersByTimeAsync(999);
+            expect(adapter.getOrigamiUpdateState().status).toBe('checking');
+
+            await vi.advanceTimersByTimeAsync(1);
+            await expect(promise).resolves.toMatchObject({
+                status: 'available',
+                latestVersion: '0.13.0',
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('swallows startup failures and reports manual check/install errors', async () => {
         const { bridge } = makeBridge({
             getUpdateState: vi.fn(() => Promise.reject(new Error('offline'))),

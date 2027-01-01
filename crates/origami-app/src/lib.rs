@@ -397,6 +397,7 @@ pub fn run() {
             commands::list_correspondents,
             commands::save_composer_draft,
             commands::list_composer_drafts,
+            commands::list_composer_draft_summaries,
             commands::sync_composer_draft,
             commands::delete_composer_draft,
             commands::send_message,

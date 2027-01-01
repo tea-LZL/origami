@@ -906,9 +906,6 @@ const OrigamiSettingsPanel = () => {
                     {info.name ?? 'Origami'} {info.coreVersion ? `· core ${info.coreVersion}` : ''}
                     {info.shellVersion ? ` · shell ${info.shellVersion}` : ''}
                 </p>
-                <p className="color-weak text-sm m-0">
-                    Proton-style interface running on the local Origami core.
-                </p>
                 <OrigamiUpdateSettings />
             </DrawerAppSection>
         </div>

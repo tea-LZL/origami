@@ -60,13 +60,22 @@ describe('OrigamiUpdateSettings', () => {
         vi.clearAllMocks();
     });
 
-    it('shows the current version and checks for updates on demand', () => {
+    it('does not repeat the current version and checks for updates on demand', () => {
         render(<OrigamiUpdateSettings />);
 
         expect(mocks.start).toHaveBeenCalledTimes(1);
-        expect(screen.getByTestId('origami-update-settings')).toHaveTextContent('0.12.2');
+        expect(screen.getByTestId('origami-update-settings')).not.toHaveTextContent('Current version');
+        expect(screen.getByTestId('origami-update-settings')).not.toHaveTextContent('0.12.2');
         fireEvent.click(screen.getByTestId('origami-update-settings:check'));
         expect(mocks.check).toHaveBeenCalledWith();
+    });
+
+    it('shows the checking state with a loading button', () => {
+        mocks.state.current = { ...baseState, status: 'checking' };
+        render(<OrigamiUpdateSettings />);
+
+        expect(screen.getByTestId('origami-update-settings')).toHaveTextContent('Checking for updates…');
+        expect(screen.getByTestId('origami-update-settings:check')).toBeDisabled();
     });
 
     it('installs an available update', () => {
