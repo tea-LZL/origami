@@ -60,7 +60,12 @@ pub enum SyncEvent {
     #[serde(rename_all = "camelCase")]
     SendFinished {
         account_id: String,
+        #[serde(default)]
+        entry_id: Option<i64>,
         delivered: bool,
+        /// True when the outbox row is terminal and will not auto-retry.
+        #[serde(default)]
+        terminal: bool,
         error: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
@@ -1933,15 +1938,15 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub fn queue_send_message(&self, account_db_id: &str, raw: &[u8]) -> Result<()> {
-        self.store.outbox_add(
+    pub fn queue_send_message(&self, account_db_id: &str, raw: &[u8]) -> Result<i64> {
+        let entry_id = self.store.outbox_add(
             account_db_id,
             &OutboxOp::SendMessage {
                 raw_base64: base64::engine::general_purpose::STANDARD.encode(raw),
             },
         )?;
         self.emit_outbox_changed(account_db_id);
-        Ok(())
+        Ok(entry_id)
     }
 
     pub fn queue_append_sent(&self, account_db_id: &str, raw: &[u8]) -> Result<()> {
@@ -2149,10 +2154,26 @@ impl SyncEngine {
         config: &AccountConfig,
     ) {
         let message = self.redacted_error(error, config);
-        if outbox_failure_is_terminal(error, entry.attempts + 1) {
+        let terminal = outbox_failure_is_terminal(error, entry.attempts + 1);
+        if terminal {
             let _ = self.store.outbox_fail_permanent(entry.id, &message);
         } else {
             let _ = self.store.outbox_mark_failed(entry.id, &message);
+        }
+        if matches!(entry.op, OutboxOp::SendMessage { .. }) {
+            let account_id = self
+                .store
+                .account_config_id(&entry.account_id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.emit(SyncEvent::SendFinished {
+                account_id,
+                entry_id: Some(entry.id),
+                delivered: false,
+                terminal,
+                error: Some(message),
+            });
         }
     }
 
@@ -2181,14 +2202,7 @@ impl SyncEngine {
             with_network_timeout(sender.send_message(&raw)).await
         }
         .await;
-        if let Err(error) = send {
-            self.emit(SyncEvent::SendFinished {
-                account_id: account_config_id.to_string(),
-                delivered: false,
-                error: Some(self.redacted_error(&error, config)),
-            });
-            return Err(error);
-        }
+        send?;
 
         // SMTP has accepted the message. From here the queue must move to
         // "sent" without a window where the Sent copy can be lost. The SMTP
@@ -2219,7 +2233,9 @@ impl SyncEngine {
         crate::crash_point("smtp-after-finish");
         self.emit(SyncEvent::SendFinished {
             account_id: account_config_id.to_string(),
+            entry_id: Some(entry_id),
             delivered: true,
+            terminal: false,
             error: None,
         });
         Ok(())
@@ -2402,12 +2418,7 @@ impl SyncEngine {
                     )
                     .await
                 {
-                    let message = self.redacted_error(&error, config);
-                    if outbox_failure_is_terminal(&error, entry.attempts + 1) {
-                        let _ = self.store.outbox_fail_permanent(entry.id, &message);
-                    } else {
-                        let _ = self.store.outbox_mark_failed(entry.id, &message);
-                    }
+                    self.record_outbox_failure(&entry, &error, config);
                 }
             }
         }
@@ -2852,7 +2863,7 @@ fn jitter_seed(salt: u32) -> u64 {
 /// Poison rule for outbox replay failures: permanent errors go terminal
 /// immediately; transient errors retry until `MAX_OUTBOX_ATTEMPTS` then stop
 /// (no infinite retry).
-fn outbox_failure_is_terminal(error: &Error, attempts_after_this: u32) -> bool {
+pub fn outbox_failure_is_terminal(error: &Error, attempts_after_this: u32) -> bool {
     !is_transient(error) || attempts_after_this >= MAX_OUTBOX_ATTEMPTS
 }
 

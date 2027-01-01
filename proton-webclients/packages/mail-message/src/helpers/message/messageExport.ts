@@ -38,6 +38,19 @@ const restorePasswordFromResults = (
     PasswordHint: originalMessage.PasswordHint,
 });
 
+/** Origami lift: its adapter persists local draft options that the Proton
+ *  API strips or keeps client-side only (password, expiration draft flag). */
+const origamiDraftFields = (message: MessageState) => ({
+    // Send explicit nulls for cleared options: JSON omits `undefined`, which
+    // made the adapter retain stale password/expiration state on updates.
+    OrigamiPassword: message.data.Password ?? null,
+    OrigamiPasswordHint: message.data.PasswordHint ?? null,
+    OrigamiExpiresIn:
+        message.draftFlags?.expiresIn instanceof Date
+            ? message.draftFlags.expiresIn.toISOString()
+            : null,
+});
+
 const encryptBody = async (content: string, messageKeys: PublicPrivateKey) => {
     const { message: data } = await CryptoProxy.encryptMessage({
         textData: content,
@@ -117,7 +130,12 @@ export const createMessage = async (
     const { Message: updatedMessage } = await api(
         createDraft({
             Action: getMessageAction(message.draftFlags?.action),
-            Message: { ...message.data, Body, ...removePasswordFromRequests },
+            Message: {
+                ...message.data,
+                Body,
+                ...removePasswordFromRequests,
+                ...origamiDraftFields(message),
+            },
             ParentID: message.draftFlags?.ParentID,
             AttachmentKeyPackets,
         })
@@ -153,7 +171,12 @@ export const updateMessage = async (
     }
     const { Message: updatedMessage } = await api({
         ...updateDraft(message.data?.ID, {
-            Message: { ...message.data, Body, ...removePasswordFromRequests },
+            Message: {
+                ...message.data,
+                Body,
+                ...removePasswordFromRequests,
+                ...origamiDraftFields(message),
+            },
             AttachmentKeyPackets,
         }),
         silence: true,

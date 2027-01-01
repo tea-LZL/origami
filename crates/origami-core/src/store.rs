@@ -144,7 +144,7 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 21;
+const SCHEMA_VERSION: u32 = 22;
 
 /// A composer draft's link to its server copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -893,6 +893,21 @@ impl Store {
             conn.execute("DELETE FROM category_overrides WHERE scope = 'sender'", [])?;
             conn.pragma_update(None, "user_version", 21)?;
         }
+        if version < 22 {
+            // Durable snapshots of composer drafts queued for send, keyed by
+            // outbox row. These hold attachments that exceed browser storage
+            // quotas and must survive renderer reloads until terminal failure.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS send_snapshots (
+                     entry_id      INTEGER PRIMARY KEY,
+                     snapshot_json TEXT NOT NULL,
+                     updated_at    INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_messages_thread_id
+                     ON messages(thread_id);",
+            )?;
+            conn.pragma_update(None, "user_version", 22)?;
+        }
         Ok(())
     }
 
@@ -1046,6 +1061,12 @@ impl Store {
             params![account_id],
         )?;
         // The outbox keys on the app-owned UUID and has no foreign key.
+        // Queued-send snapshots follow their outbox rows.
+        tx.execute(
+            "DELETE FROM send_snapshots
+              WHERE entry_id IN (SELECT id FROM outbox WHERE account_id = ?1)",
+            params![account_id],
+        )?;
         tx.execute(
             "DELETE FROM outbox WHERE account_id = ?1",
             params![account_id],
@@ -2767,6 +2788,149 @@ impl Store {
         ))
     }
 
+    /// Resolve logical envelopes by id, thread id, or normalized Message-ID.
+    /// Used for local-label views whose assignments are stored in the renderer,
+    /// so labelled messages outside the Inbox still load after moves/copies.
+    pub fn get_envelopes_by_ids(&self, ids: &[String]) -> Result<Vec<Envelope>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets: Vec<(String, u32)> = {
+            let conn = self.conn()?;
+            // Local-label assignments store an app-owned envelope id or an
+            // account-scoped thread/Message-ID token. Thread ids and Message-IDs
+            // are globally derived, so they must always carry their account scope.
+            let mut direct =
+                conn.prepare("SELECT folder_id, server_uid FROM messages WHERE id = ?1")?;
+            let mut legacy_thread = conn.prepare(
+                "SELECT m.folder_id, m.server_uid
+                   FROM messages m JOIN folders f ON f.id = m.folder_id
+                  WHERE m.thread_id = ?1
+                    AND (SELECT COUNT(DISTINCT f2.account_id)
+                           FROM messages m2 JOIN folders f2 ON f2.id = m2.folder_id
+                          WHERE m2.thread_id = ?1) = 1",
+            )?;
+            let mut scoped_thread = conn.prepare(
+                "SELECT m.folder_id, m.server_uid
+                   FROM messages m JOIN folders f ON f.id = m.folder_id
+                  WHERE f.account_id = ?1 AND m.thread_id = ?2",
+            )?;
+            let mut scoped_message = conn.prepare(
+                "SELECT m.folder_id, m.server_uid
+                   FROM messages m JOIN folders f ON f.id = m.folder_id
+                  WHERE f.account_id = ?1
+                    AND lower(trim(trim(m.message_id), '<>')) = ?2",
+            )?;
+            let mut targets = Vec::new();
+            for id in ids {
+                let rows = if let Some(rest) = id.strip_prefix("origami-thread:") {
+                    let Some((account_db_id, thread_id)) = rest.split_once(':') else {
+                        continue;
+                    };
+                    scoped_thread
+                        .query_map(params![account_db_id, thread_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                } else if let Some(rest) = id.strip_prefix("origami-mid:") {
+                    let Some((account_db_id, message_id)) = rest.split_once(':') else {
+                        continue;
+                    };
+                    let normalized = message_id
+                        .trim()
+                        .trim_matches(['<', '>'])
+                        .to_ascii_lowercase();
+                    scoped_message
+                        .query_map(params![account_db_id, normalized], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    let mut resolved = direct
+                        .query_map(params![id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if resolved.is_empty() {
+                        // Backward-compatible read-only fallback for a legacy
+                        // raw thread token, but only when the store proves a
+                        // single owning account. New writes are always scoped.
+                        resolved = legacy_thread
+                            .query_map(params![id], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                    }
+                    resolved
+                };
+                for (folder_id, uid) in rows {
+                    if !targets.contains(&(folder_id.clone(), uid)) {
+                        targets.push((folder_id, uid));
+                    }
+                }
+            }
+            targets
+        };
+        let mut out = Vec::new();
+        let mut seen_sources = std::collections::HashSet::new();
+        for (folder_id, uid) in targets {
+            let Some(anchor) = self.get_envelope(&folder_id, uid)? else {
+                continue;
+            };
+            let sources = self.logical_sources_for_message(&folder_id, uid)?;
+            let envelope = self.get_envelope_from_sources(&sources)?.unwrap_or(anchor);
+            let mut key: Vec<(String, u32)> = envelope
+                .sources
+                .iter()
+                .map(|source| (source.mailbox_id.clone(), source.server_uid))
+                .collect();
+            key.sort();
+            if seen_sources.insert(key) {
+                out.push(envelope);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.received_at));
+        Ok(out)
+    }
+
+    /// Counts for a local-label token set, without serializing envelopes to
+    /// the renderer. Used by the frequently polled counts endpoints.
+    pub fn count_envelopes_by_ids(&self, ids: &[String]) -> Result<(u32, u32)> {
+        let envelopes = self.get_envelopes_by_ids(ids)?;
+        let total = envelopes.len() as u32;
+        let unread = envelopes
+            .iter()
+            .filter(|envelope| !envelope.flags.contains(&Flag::Seen))
+            .count() as u32;
+        Ok((total, unread))
+    }
+
+    /// Resolve legacy raw thread-id label tokens against the database, not the
+    /// renderer's partial envelope cache. Returns only tokens that exist and
+    /// every owning account DB id so ambiguous threads can be scoped safely.
+    pub fn thread_account_db_ids(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.account_id
+               FROM messages m JOIN folders f ON f.id = m.folder_id
+              WHERE m.thread_id = ?1
+              ORDER BY f.account_id",
+        )?;
+        let mut out = Vec::new();
+        for thread_id in thread_ids {
+            let accounts = stmt
+                .query_map(params![thread_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !accounts.is_empty() {
+                out.push((thread_id.clone(), accounts));
+            }
+        }
+        Ok(out)
+    }
+
     /// Load one logical envelope from its physical folder/UID references.
     /// Missing references are ignored because a provider may expunge one
     /// label between the list and the open operation.
@@ -3976,6 +4140,34 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically capture the current remote link and delete a composer draft.
+    /// A concurrent upload that links just before this call is captured here;
+    /// one that links after sees no row and removes its uploaded copy.
+    pub fn delete_draft_returning_remote(&self, id: &str) -> Result<Option<DraftRemote>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let remote = tx
+            .query_row(
+                "SELECT account_id, remote_mailbox, remote_uid, remote_uid_validity
+                   FROM drafts
+                  WHERE id = ?1 AND account_id IS NOT NULL
+                    AND remote_mailbox IS NOT NULL AND remote_uid IS NOT NULL",
+                params![id],
+                |row| {
+                    Ok(DraftRemote {
+                        account_id: row.get(0)?,
+                        mailbox: row.get(1)?,
+                        uid: row.get::<_, i64>(2)? as u32,
+                        uid_validity: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
+                    })
+                },
+            )
+            .optional()?;
+        tx.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(remote)
+    }
+
     pub fn draft_remote(&self, id: &str) -> Result<Option<DraftRemote>> {
         let conn = self.conn()?;
         Ok(conn
@@ -4136,6 +4328,10 @@ impl Store {
         tx.execute(
             "DELETE FROM outbox WHERE id = ?1 AND account_id = ?2",
             params![entry_id, account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM send_snapshots WHERE entry_id = ?1",
+            params![entry_id],
         )?;
         crate::crash_point("sent-copy-queued-before-commit");
         tx.commit()?;
@@ -4303,9 +4499,66 @@ impl Store {
         u32::try_from(count).map_err(|_| Error::Backend("outbox count exceeds u32".into()))
     }
 
+    /// Persist a composer draft snapshot for a queued send entry.
+    pub fn save_send_snapshot(&self, entry_id: i64, snapshot_json: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO send_snapshots (entry_id, snapshot_json, updated_at)
+             VALUES (?1, ?2, unixepoch())
+             ON CONFLICT(entry_id) DO UPDATE SET
+                 snapshot_json = excluded.snapshot_json,
+                 updated_at = excluded.updated_at",
+            params![entry_id, snapshot_json],
+        )?;
+        Ok(())
+    }
+
+    /// All durable composer snapshots, oldest outbox entry first.
+    pub fn list_send_snapshots(&self) -> Result<Vec<(i64, String)>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT entry_id, snapshot_json FROM send_snapshots ORDER BY entry_id")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_send_snapshot(&self, entry_id: i64) -> Result<()> {
+        self.conn()?.execute(
+            "DELETE FROM send_snapshots WHERE entry_id = ?1",
+            params![entry_id],
+        )?;
+        Ok(())
+    }
+
+    /// Drop snapshots whose outbox row no longer exists (success/discard/account
+    /// removal or an older crash), keeping lifecycle cleanup authoritative.
+    pub fn delete_orphan_send_snapshots(&self) -> Result<usize> {
+        let removed = self.conn()?.execute(
+            "DELETE FROM send_snapshots WHERE entry_id NOT IN (SELECT id FROM outbox)",
+            [],
+        )?;
+        Ok(removed)
+    }
+
+    /// Age bound for retained failed-send snapshots (plaintext attachments and
+    /// draft passwords should not live forever if the user never acts).
+    pub fn prune_send_snapshots_before(&self, cutoff: i64) -> Result<usize> {
+        let removed = self.conn()?.execute(
+            "DELETE FROM send_snapshots WHERE updated_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(removed)
+    }
+
     pub fn outbox_remove(&self, id: i64) -> Result<()> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM send_snapshots WHERE entry_id = ?1",
+            params![id],
+        )?;
         Ok(())
     }
 
@@ -4341,14 +4594,32 @@ impl Store {
         Ok(())
     }
 
+    /// Reopen one failed outbox row only when it belongs to the given account.
+    pub fn outbox_reopen_for_account(&self, id: i64, config_id: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let updated = conn.execute(
+            "UPDATE outbox SET failed_at = NULL, attempts = 0, last_error = NULL
+              WHERE id = ?1
+                AND account_id = (SELECT id FROM accounts WHERE config_id = ?2)",
+            params![id, config_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     /// Delete a terminal-failed op the user no longer wants retried. Pending
     /// ops are never discarded.
     pub fn outbox_discard_failed(&self, id: i64) -> Result<()> {
         let conn = self.conn()?;
-        conn.execute(
+        let removed = conn.execute(
             "DELETE FROM outbox WHERE id = ?1 AND failed_at IS NOT NULL",
             params![id],
         )?;
+        if removed > 0 {
+            conn.execute(
+                "DELETE FROM send_snapshots WHERE entry_id = ?1",
+                params![id],
+            )?;
+        }
         Ok(())
     }
 }

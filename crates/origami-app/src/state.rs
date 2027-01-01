@@ -68,6 +68,9 @@ pub struct AppState {
     pub(crate) display_fetch_gates: DisplayFetchGates,
     pub(crate) dropped_paths: DroppedPaths,
     pub(crate) backends: BackendPool,
+    /// Per-draft async locks serialize draft sync against delete/send so an
+    /// in-flight upload cannot resurrect a deleted draft or race a second sync.
+    draft_sync_locks: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     pub startup_notice: Option<String>,
     prefetch_started: std::sync::Once,
     shutdown_done: AtomicBool,
@@ -243,6 +246,7 @@ impl AppState {
             display_fetch_gates: DisplayFetchGates::default(),
             dropped_paths: DroppedPaths::default(),
             backends: BackendPool::default(),
+            draft_sync_locks: Mutex::new(HashMap::new()),
             startup_notice,
             prefetch_started: std::sync::Once::new(),
             shutdown_done: AtomicBool::new(false),
@@ -454,6 +458,17 @@ impl AppState {
     // -----------------------------------------------------------------
 
     /// Find an account by config id, or the default.
+    pub fn draft_sync_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.draft_sync_locks.lock().unwrap();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn account(&self, id: Option<&str>) -> Result<(String, AccountConfig)> {
         let config = self.read_config();
         let (k, v) = account_from_config(&config, id)?;

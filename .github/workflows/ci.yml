@@ -123,9 +123,15 @@ jobs:
           ./node_modules/.bin/vitest --run \
             src/app/origami/OrigamiUpdateToaster.test.tsx \
             src/app/origami/OrigamiUpdateSettings.test.tsx \
+            src/app/origami/OrigamiDownloadToaster.test.tsx \
+            src/app/origami/OrigamiSendFailureToaster.test.tsx \
             src/app/origami/adapter.update.test.ts \
             src/app/origami/adapter.undo.test.ts \
             src/app/origami/adapter.labels.test.ts \
+            src/app/origami/adapter.labelsMigration.test.ts \
+            src/app/origami/adapter.contacts.test.ts \
+            src/app/origami/adapter.download.test.ts \
+            src/app/origami/adapter.events.test.ts \
             src/app/origami/adapter.categories.test.ts \
             src/app/origami/OrigamiCategoryRulesSection.test.tsx \
             src/app/origami/adapter.composer.test.ts \

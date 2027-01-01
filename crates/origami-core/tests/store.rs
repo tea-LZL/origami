@@ -116,6 +116,255 @@ fn envelope_upsert_insert_then_update() {
 }
 
 #[test]
+fn account_config_id_resolves_db_ids_for_accounts() {
+    let store = Store::open_in_memory().unwrap();
+    let db_id = store
+        .upsert_account("acc-config", "Test", "t@example.org")
+        .unwrap();
+    assert_ne!(db_id, "acc-config");
+    assert_eq!(
+        store.account_config_id(&db_id).unwrap().as_deref(),
+        Some("acc-config")
+    );
+    assert_eq!(store.account_config_id("missing").unwrap(), None);
+}
+
+#[test]
+fn envelopes_by_ids_match_message_thread_and_scoped_message_id() {
+    let (store, account, folder) = setup();
+    let message = envelope(1, "labelled");
+    let (id, _) = store.upsert_envelope(&folder, &message).unwrap();
+
+    let by_id = store
+        .get_envelopes_by_ids(std::slice::from_ref(&id))
+        .unwrap();
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0].subject, "labelled");
+
+    let scoped_thread = format!("origami-thread:{account}:thread-1@example.org");
+    let by_thread = store.get_envelopes_by_ids(&[scoped_thread]).unwrap();
+    assert_eq!(by_thread.len(), 1);
+    assert_eq!(by_thread[0].id, id);
+    // A legacy raw thread id resolves only while the store proves it belongs
+    // to a single account; once duplicated in another account it is ambiguous.
+    assert_eq!(
+        store
+            .get_envelopes_by_ids(&["thread-1@example.org".to_string()])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let scoped = format!("origami-mid:{account}:<MSG-1@EXAMPLE.ORG>");
+    let by_message_id = store.get_envelopes_by_ids(&[scoped]).unwrap();
+    assert_eq!(by_message_id.len(), 1);
+    assert_eq!(by_message_id[0].id, id);
+    let counts = store
+        .count_envelopes_by_ids(&[format!("origami-mid:{account}:msg-1@example.org")])
+        .unwrap();
+    assert_eq!(counts, (1, 0));
+
+    // Unscoped Message-IDs do not leak across accounts.
+    assert!(store
+        .get_envelopes_by_ids(&["<MSG-1@EXAMPLE.ORG>".to_string()])
+        .unwrap()
+        .is_empty());
+
+    // Another account with the same Message-ID is not returned for this token.
+    let other_account = store
+        .upsert_account("other", "Other", "o@example.org")
+        .unwrap();
+    let other_folder = store
+        .upsert_folder(&other_account, "INBOX", MailboxRole::Inbox)
+        .unwrap();
+    let mut duplicate = envelope(9, "other account");
+    duplicate.message_id = Some("msg-1@example.org".to_string());
+    duplicate.thread_id = Some("thread-1@example.org".to_string());
+    store.upsert_envelope(&other_folder, &duplicate).unwrap();
+    let scoped = format!("origami-mid:{account}:msg-1@example.org");
+    let resolved = store.get_envelopes_by_ids(&[scoped]).unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].subject, "labelled");
+    let other_scoped = format!("origami-mid:{other_account}:msg-1@example.org");
+    let other_resolved = store.get_envelopes_by_ids(&[other_scoped]).unwrap();
+    assert_eq!(other_resolved.len(), 1);
+    assert_eq!(other_resolved[0].subject, "other account");
+    let other_thread = format!("origami-thread:{other_account}:thread-1@example.org");
+    let other_thread_resolved = store.get_envelopes_by_ids(&[other_thread]).unwrap();
+    assert_eq!(other_thread_resolved.len(), 1);
+    assert_eq!(other_thread_resolved[0].subject, "other account");
+    assert!(store
+        .get_envelopes_by_ids(&["thread-1@example.org".to_string()])
+        .unwrap()
+        .is_empty());
+    let owners = store
+        .thread_account_db_ids(&["thread-1@example.org".to_string()])
+        .unwrap();
+    assert_eq!(owners.len(), 1);
+    assert!(owners[0].1.contains(&account));
+    assert!(owners[0].1.contains(&other_account));
+
+    // Unread counting.
+    let mut unread = envelope(2, "unread");
+    unread.flags = vec![];
+    let (unread_id, _) = store.upsert_envelope(&folder, &unread).unwrap();
+    assert_eq!(
+        store
+            .count_envelopes_by_ids(std::slice::from_ref(&unread_id))
+            .unwrap()
+            .0,
+        1
+    );
+    assert_eq!(store.count_envelopes_by_ids(&[unread_id]).unwrap().1, 1);
+
+    assert!(store
+        .get_envelopes_by_ids(&["missing-id".to_string()])
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn send_snapshots_roundtrip_and_delete() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_send_snapshot(7, r#"{"message":{"ID":"draft-1"},"attachments":[]}"#)
+        .unwrap();
+    store
+        .save_send_snapshot(7, r#"{"message":{"ID":"draft-1"},"attachments":[]}"#)
+        .unwrap();
+    let rows = store.list_send_snapshots().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, 7);
+    store.delete_send_snapshot(7).unwrap();
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+}
+
+#[test]
+fn send_snapshots_follow_outbox_removal_discard_finish_and_account_delete() {
+    let (store, account, _folder) = setup();
+    let make_op = || OutboxOp::SendMessage {
+        raw_base64: String::new(),
+    };
+
+    let removed = store.outbox_add(&account, &make_op()).unwrap();
+    store.save_send_snapshot(removed, "{}").unwrap();
+    store.outbox_remove(removed).unwrap();
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+
+    let discarded = store.outbox_add(&account, &make_op()).unwrap();
+    store.save_send_snapshot(discarded, "{}").unwrap();
+    store.outbox_fail_permanent(discarded, "boom").unwrap();
+    store.outbox_discard_failed(discarded).unwrap();
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+
+    let finished = store.outbox_add(&account, &make_op()).unwrap();
+    store.save_send_snapshot(finished, "{}").unwrap();
+    store
+        .finish_send_with_append(&account, finished, "cmF3")
+        .unwrap();
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+
+    let account_deleted = store.outbox_add(&account, &make_op()).unwrap();
+    store.save_send_snapshot(account_deleted, "{}").unwrap();
+    store.delete_account_data("test", Some(&account)).unwrap();
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+}
+
+#[test]
+fn send_snapshots_prune_orphans_and_expired_rows() {
+    let (store, account, _folder) = setup();
+    store.save_send_snapshot(99, "{}").unwrap();
+    assert_eq!(store.delete_orphan_send_snapshots().unwrap(), 1);
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+
+    let id = store
+        .outbox_add(
+            &account,
+            &OutboxOp::SendMessage {
+                raw_base64: String::new(),
+            },
+        )
+        .unwrap();
+    store.save_send_snapshot(id, "{}").unwrap();
+    assert_eq!(store.prune_send_snapshots_before(i64::MAX).unwrap(), 1);
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+    assert_eq!(store.delete_orphan_send_snapshots().unwrap(), 0);
+}
+
+#[test]
+fn delete_draft_returning_remote_is_atomic_and_outbox_reopen_scopes_account() {
+    let (store, account, _folder) = setup();
+    store.save_draft("draft-a", "{}").unwrap();
+    store
+        .set_draft_remote("draft-a", "test", "Drafts", 7, None, Some(2))
+        .unwrap();
+    let remote = store
+        .delete_draft_returning_remote("draft-a")
+        .unwrap()
+        .expect("remote link");
+    assert_eq!(remote.mailbox, "Drafts");
+    assert_eq!(remote.uid, 7);
+    assert!(store.load_draft("draft-a").unwrap().is_none());
+    assert!(store
+        .delete_draft_returning_remote("missing")
+        .unwrap()
+        .is_none());
+
+    let entry = store
+        .outbox_add(
+            &account,
+            &OutboxOp::SendMessage {
+                raw_base64: String::new(),
+            },
+        )
+        .unwrap();
+    store.outbox_fail_permanent(entry, "boom").unwrap();
+    assert!(!store.outbox_reopen_for_account(entry, "other").unwrap());
+    let still_failed = store.outbox_list(&account).unwrap();
+    assert!(still_failed[0].failed_at.is_some());
+    assert!(store.outbox_reopen_for_account(entry, "test").unwrap());
+    assert!(store.outbox_list(&account).unwrap()[0].failed_at.is_none());
+}
+
+#[test]
+fn migration_v21_creates_send_snapshots_without_touching_outbox() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db.sqlite3");
+    let (entry, account) = {
+        let store = Store::open(&path).unwrap();
+        let account = store
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let entry = store
+            .outbox_add(
+                &account,
+                &OutboxOp::SendMessage {
+                    raw_base64: String::new(),
+                },
+            )
+            .unwrap();
+        store.save_send_snapshot(entry, "{}").unwrap();
+        (entry, account)
+    };
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE send_snapshots;
+             DROP INDEX IF EXISTS idx_messages_thread_id;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 21_i64).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert!(store.list_send_snapshots().unwrap().is_empty());
+    let rows = store.outbox_list(&account).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, entry);
+    store.save_send_snapshot(entry, "{}").unwrap();
+    assert_eq!(store.list_send_snapshots().unwrap().len(), 1);
+}
+
+#[test]
 fn envelopes_page_newest_first() {
     let (store, _account, folder) = setup();
     for uid in 1..=5 {

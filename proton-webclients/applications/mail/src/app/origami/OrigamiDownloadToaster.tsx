@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 
 import {
     getOrigamiDownloadProgress,
+    retryOrigamiDownload,
     startOrigamiDownload,
     stopOrigamiDownload,
     subscribeOrigamiDownloadProgress,
@@ -23,11 +24,18 @@ const OrigamiDownloadToaster = () => {
 
     if (!progress || progress.total <= 0) return null;
 
-    const percent = progress.done
-        ? 100
-        : Math.max(0, Math.min(100, (progress.downloaded / progress.total) * 100));
+    const failedCount = progress.done ? progress.failed ?? 0 : 0;
+    const percent =
+        progress.done && failedCount === 0
+            ? 100
+            : Math.max(0, Math.min(100, (progress.downloaded / progress.total) * 100));
     const percentText = percent.toFixed(1);
-    const title = progress.done ? 'Messages downloaded' : 'Downloading messages';
+    const title =
+        failedCount > 0
+            ? 'Some messages could not be downloaded'
+            : progress.done
+              ? 'Messages downloaded'
+              : 'Downloading messages';
 
     return (
         <div
@@ -69,8 +77,32 @@ const OrigamiDownloadToaster = () => {
                 data-testid="origami-download-count"
                 style={{ fontVariantNumeric: 'tabular-nums' }}
             >
-                {progress.downloaded.toLocaleString()} / {progress.total.toLocaleString()} ({percentText}%)
+                {failedCount > 0
+                    ? `${failedCount} message${failedCount === 1 ? '' : 's'} could not be cached`
+                    : `${progress.downloaded.toLocaleString()} / ${progress.total.toLocaleString()} (${percentText}%)`}
             </div>
+            {failedCount > 0 && (
+                <div className="flex items-center gap-2 mt-2">
+                    <button
+                        type="button"
+                        data-testid="origami-download-toast:retry"
+                        onClick={() => retryOrigamiDownload()}
+                        className="button button-solid-norm"
+                        style={{ padding: '6px 12px' }}
+                    >
+                        Retry
+                    </button>
+                    <button
+                        type="button"
+                        data-testid="origami-download-toast:dismiss"
+                        onClick={() => stopOrigamiDownload()}
+                        className="button button-ghost-weak"
+                        style={{ padding: '6px 12px' }}
+                    >
+                        Dismiss
+                    </button>
+                </div>
+            )}
             <div
                 data-testid="origami-download-progress"
                 role="progressbar"
@@ -92,9 +124,12 @@ const OrigamiDownloadToaster = () => {
                         height: '100%',
                         width: `${percent}%`,
                         borderRadius: 999,
-                        background: progress.done
-                            ? 'var(--signal-success, #3b9b62)'
-                            : 'var(--interaction-norm, #1d65c1)',
+                        background:
+                            failedCount > 0
+                                ? 'var(--signal-danger, #dc3251)'
+                                : progress.done
+                                  ? 'var(--signal-success, #3b9b62)'
+                                  : 'var(--interaction-norm, #1d65c1)',
                         transition: 'width .3s ease',
                     }}
                 />

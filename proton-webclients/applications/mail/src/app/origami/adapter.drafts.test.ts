@@ -6,13 +6,14 @@ const folders = [
 ];
 let savedDrafts = new Map<string, any>();
 let remoteDraftIds = new Set<string>();
+let remoteDraftEnvelopes: any[] = [];
 const calls: { cmd: string; args: any }[] = [];
 
 async function fakeInvoke(cmd: string, args: any = {}) {
     calls.push({ cmd, args });
     switch (cmd) {
         case 'list_accounts':
-            return [{ id: 'acc-1', dbId: 'acc-1', name: 'Tealzl', email: 'tealzl@purelymail.com' }];
+            return [{ id: 'acc-config', dbId: 'acc-1', name: 'Tealzl', email: 'tealzl@purelymail.com' }];
         case 'list_folders':
             return folders;
         case 'storage_usage':
@@ -22,6 +23,10 @@ async function fakeInvoke(cmd: string, args: any = {}) {
         case 'category_counts':
             return [];
         case 'list_envelopes':
+            if (args.folderId === 'drafts' && remoteDraftEnvelopes.length > 0) {
+                return remoteDraftEnvelopes;
+            }
+            return [];
         case 'list_label_envelopes':
             return [];
         case 'count_label_envelopes':
@@ -46,6 +51,28 @@ async function fakeInvoke(cmd: string, args: any = {}) {
         case 'delete_composer_draft':
             savedDrafts.delete(args.id);
             return null;
+        case 'sync_composer_draft':
+            return null;
+        case 'adopt_server_draft': {
+            if (args.folderId !== 'drafts' || args.serverUid !== 77) {
+                throw new Error('unexpected adopt_server_draft arguments');
+            }
+            const record = {
+                accountId: 'acc-config',
+                draft: {
+                    to: 'tea@tealzl.com',
+                    cc: '',
+                    bcc: '',
+                    subject: 'Adopted server draft',
+                    html: '<p>From server</p>',
+                    composeMode: 'rich',
+                },
+                attachments: [],
+                threading: {},
+            };
+            savedDrafts.set('adopted-remote', record);
+            return { id: 'adopted-remote', draft: record };
+        }
         default:
             return null;
     }
@@ -87,6 +114,7 @@ describe('Origami adapter drafts folder', () => {
     beforeEach(async () => {
         calls.length = 0;
         remoteDraftIds = new Set();
+        remoteDraftEnvelopes = [];
         const draftsFolder = folders.find((folder) => folder.role === 'Drafts');
         if (draftsFolder) {
             draftsFolder.total = 0;
@@ -194,6 +222,11 @@ describe('Origami adapter drafts folder', () => {
             ID: DRAFT_ID,
             Subject: 'Updated draft',
         });
+        await new Promise((resolve) => setTimeout(resolve, 320));
+        expect(savedDrafts.get(DRAFT_ID)?.accountId).toBe('acc-config');
+        expect(calls).toContainEqual(
+            expect.objectContaining({ cmd: 'sync_composer_draft', args: { id: DRAFT_ID } })
+        );
 
         const events = await (
             await fetch('/api/core/v5/events/origami-0?Trigger=Code')
@@ -365,5 +398,183 @@ describe('Origami adapter drafts folder', () => {
         const labelIds = conversations.Conversations[0].Labels.map((label: any) => label.ID);
         expect(labelIds).toContain('8');
         expect(labelIds).not.toContain('5');
+    });
+
+    it('syncs newly created composer drafts to the server', async () => {
+        const response = await fetch('/api/mail/v4/messages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                Message: {
+                    ID: 'draft-new-sync',
+                    AddressID: 'acc-1',
+                    Sender: { Name: 'Tealzl', Address: 'tealzl@purelymail.com' },
+                    ToList: [{ Name: 'tea', Address: 'tea@tealzl.com' }],
+                    CCList: [],
+                    BCCList: [],
+                    Subject: 'Sync me',
+                    Body: '<p>Sync</p>',
+                    Attachments: [],
+                },
+            }),
+        });
+        expect(response.status).toBe(200);
+        await new Promise((resolve) => setTimeout(resolve, 320));
+        expect(savedDrafts.get('draft-new-sync')?.accountId).toBe('acc-config');
+        expect(calls).toContainEqual(
+            expect.objectContaining({
+                cmd: 'sync_composer_draft',
+                args: { id: 'draft-new-sync' },
+            })
+        );
+    });
+
+    it('coalesces rapid autosaves into one draft sync', async () => {
+        await fetch('/api/mail/v4/messages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                Message: {
+                    ID: 'draft-coalesce',
+                    AddressID: 'acc-1',
+                    Sender: { Name: 'Tealzl', Address: 'tealzl@purelymail.com' },
+                    ToList: [{ Name: 'tea', Address: 'tea@tealzl.com' }],
+                    CCList: [],
+                    BCCList: [],
+                    Subject: 'v1',
+                    Body: '<p>v1</p>',
+                    Attachments: [],
+                },
+            }),
+        });
+        for (const subject of ['v2', 'v3']) {
+            await fetch('/api/mail/v4/messages/draft-coalesce', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    Message: {
+                        ID: 'draft-coalesce',
+                        Subject: subject,
+                        ToList: [{ Name: 'tea', Address: 'tea@tealzl.com' }],
+                        CCList: [],
+                        BCCList: [],
+                        Body: `<p>${subject}</p>`,
+                        Attachments: [],
+                    },
+                }),
+            });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 320));
+        expect(
+            calls.filter(
+                (call) =>
+                    call.cmd === 'sync_composer_draft' && call.args?.id === 'draft-coalesce'
+            ).length
+        ).toBe(1);
+    });
+
+    it('adopts a server draft lazily when it is opened instead of listing duplicates', async () => {
+        remoteDraftEnvelopes = [
+            {
+                id: 'env-remote-draft',
+                mailboxId: 'drafts',
+                subject: 'Remote draft',
+                from: [{ name: 'Tealzl', addr: 'tealzl@purelymail.com' }],
+                to: [{ name: 'tea', addr: 'tea@tealzl.com' }],
+                receivedAt: 1798750100,
+                date: null,
+                flags: ['Seen', 'Draft'],
+                hasAttachment: false,
+                size: 50,
+                messageId: '<remote-draft@example.org>',
+                threadId: 'remote-thread',
+                keywords: [],
+                sources: [{ mailboxId: 'drafts', serverUid: 77 }],
+            },
+        ];
+
+        const list = await (await fetch('/api/mail/v4/messages?LabelID=8&PageSize=50')).json();
+        expect(calls.some((call) => call.cmd === 'adopt_server_draft')).toBe(false);
+        expect(list.Messages.find((message: any) => message.ID === 'env-remote-draft')).toMatchObject({
+            ID: 'env-remote-draft',
+            Subject: 'Remote draft',
+        });
+
+        const opened = await (await fetch('/api/mail/v4/messages/env-remote-draft')).json();
+        expect(calls).toContainEqual(
+            expect.objectContaining({
+                cmd: 'adopt_server_draft',
+                args: { folderId: 'drafts', serverUid: 77 },
+            })
+        );
+        expect(opened.Message).toMatchObject({
+            ID: 'env-remote-draft',
+            Subject: 'Adopted server draft',
+            Body: '<p>From server</p>',
+        });
+
+        const updated = await (
+            await fetch('/api/mail/v4/messages/env-remote-draft', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    Message: {
+                        ID: 'env-remote-draft',
+                        ToList: [{ Name: 'tea', Address: 'tea@tealzl.com' }],
+                        CCList: [],
+                        BCCList: [],
+                        Subject: 'Edited remote',
+                        Body: '<p>Edited</p>',
+                    },
+                }),
+            })
+        ).json();
+        expect(updated.Message.ID).toBe('env-remote-draft');
+        expect(savedDrafts.get('adopted-remote')?.draft.subject).toBe('Edited remote');
+
+        const after = await (await fetch('/api/mail/v4/messages?LabelID=8&PageSize=50')).json();
+        expect(after.Messages.map((message: any) => message.ID)).toContain('adopted-remote');
+        expect(after.Messages.map((message: any) => message.ID)).not.toContain('env-remote-draft');
+
+        calls.length = 0;
+        const deleted = await fetch('/api/mail/v4/messages/delete', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ IDs: ['env-remote-draft'] }),
+        });
+        expect(deleted.status).toBe(200);
+        expect(calls).toContainEqual(
+            expect.objectContaining({
+                cmd: 'delete_composer_draft',
+                args: { id: 'adopted-remote' },
+            })
+        );
+        expect(savedDrafts.has('adopted-remote')).toBe(false);
+    });
+
+    it('lists many remote drafts without blocking on adoption calls', async () => {
+        remoteDraftEnvelopes = Array.from({ length: 30 }, (_, index) => ({
+            id: `env-remote-many-${index}`,
+            mailboxId: 'drafts',
+            subject: `Remote ${index}`,
+            from: [{ name: 'Tealzl', addr: 'tealzl@purelymail.com' }],
+            to: [{ name: 'tea', addr: 'tea@tealzl.com' }],
+            receivedAt: 1798750100 + index,
+            date: null,
+            flags: ['Seen', 'Draft'],
+            hasAttachment: false,
+            size: 50,
+            messageId: `<remote-many-${index}@example.org>`,
+            threadId: `remote-many-thread-${index}`,
+            keywords: [],
+            sources: [{ mailboxId: 'drafts', serverUid: 200 + index }],
+        }));
+        calls.length = 0;
+        const list = await (await fetch('/api/mail/v4/messages?LabelID=8&PageSize=50')).json();
+        expect(
+            list.Messages.filter((message: any) => message.ID.startsWith('env-remote-many-'))
+        ).toHaveLength(30);
+        expect(calls.some((call) => call.cmd === 'adopt_server_draft')).toBe(false);
+        expect(calls.some((call) => call.cmd === 'get_message_any')).toBe(false);
     });
 });

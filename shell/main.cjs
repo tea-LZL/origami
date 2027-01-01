@@ -46,6 +46,41 @@ protocol.registerSchemesAsPrivileged([
 let child = null;
 let nextId = 1;
 const pending = new Map();
+const pendingSidecarEvents = [];
+let pendingSidecarResync = false;
+let rendererReady = false;
+
+function resyncEventMessage() {
+    return { event: 'sync-event', payload: { type: 'resync' } };
+}
+
+function queuePendingSidecarEvent(msg) {
+    if (pendingSidecarEvents.length >= 200) {
+        pendingSidecarEvents.shift();
+        pendingSidecarResync = true;
+    }
+    pendingSidecarEvents.push(msg);
+}
+
+function forwardSidecarEvent(msg) {
+    if (rendererReady && winRef && !winRef.isDestroyed()) {
+        winRef.webContents.send('origami:sidecar-event', msg);
+        return;
+    }
+    queuePendingSidecarEvent(msg);
+}
+
+function flushPendingSidecarEvents() {
+    if (!rendererReady || !winRef || winRef.isDestroyed()) return;
+    const queued = pendingSidecarEvents.splice(0);
+    if (pendingSidecarResync) {
+        pendingSidecarResync = false;
+        winRef.webContents.send('origami:sidecar-event', resyncEventMessage());
+    }
+    for (const msg of queued) {
+        winRef.webContents.send('origami:sidecar-event', msg);
+    }
+}
 
 function startSidecar() {
     child = spawn(SIDECAR, [], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -66,6 +101,10 @@ function startSidecar() {
             msg = JSON.parse(line);
         } catch {
             console.error('sidecar: non-JSON stdout line:', line.slice(0, 200));
+            return;
+        }
+        if (msg && typeof msg === 'object' && typeof msg.event === 'string') {
+            forwardSidecarEvent(msg);
             return;
         }
         const entry = pending.get(msg.id);
@@ -323,6 +362,20 @@ function renderDesktopEntry(iconPath) {
     ].join('\n');
 }
 
+/** True when running the shell directly from the repository checkout
+ *  (`electron shell/`). Dev runs must never create or rewrite the user's
+ *  desktop launcher/icon, otherwise the launcher starts the checkout
+ *  instead of the installed Arch package. */
+function isRepoDevShell() {
+    const appPath = app.getAppPath();
+    if (!appPath) return false;
+    const parent = path.resolve(appPath, '..');
+    return (
+        fs.existsSync(path.join(parent, 'Cargo.toml')) &&
+        fs.existsSync(path.join(parent, 'proton-webclients'))
+    );
+}
+
 function applyDesktopIcon(mode, { persist = false, createDesktopEntry = false } = {}) {
     const normalized = normalizeDesktopIconMode(mode);
     const iconPath = resolveDesktopIconPath(normalized);
@@ -340,6 +393,7 @@ function applyDesktopIcon(mode, { persist = false, createDesktopEntry = false } 
     } catch {
         // window/tray icon update is best-effort on Linux
     }
+    if (isRepoDevShell()) return normalized;
     try {
         const home = app.getPath('home');
         const iconDir = path.join(home, '.local', 'share', 'origami', 'desktop-icons');
@@ -358,9 +412,19 @@ function applyDesktopIcon(mode, { persist = false, createDesktopEntry = false } 
             let next = /^Icon=.*$/m.test(content)
                 ? content.replace(/^Icon=.*$/m, `Icon=${selectedIcon}`)
                 : `${content.trimEnd()}\nIcon=${selectedIcon}\n`;
-            // Repair an entry generated before app-path detection was fixed.
-            if (content.includes(`Exec="${process.execPath}" %u`)) {
-                next = next.replace(/^Exec=.*$/m, `Exec=${desktopExecLine()}`);
+            // Repair launchers written by a dev checkout or an older layout,
+            // without clobbering a user-customized Exec wrapper.
+            const execMatch = /^Exec=(.*)$/m.exec(content);
+            const execLine = execMatch?.[1] ?? '';
+            const staleDevExec =
+                !execMatch ||
+                execLine.includes(`"${process.execPath}" %u`) ||
+                /\belectron[^\s"]*["']?\s+["']?[^\s"']*\/shell(?:["'\s]|$)/i.test(execLine) ||
+                /["']?[^\s"']*\/shell["']?\s+%u(?:\s|$)/i.test(execLine);
+            if (staleDevExec) {
+                next = /^Exec=.*$/m.test(next)
+                    ? next.replace(/^Exec=.*$/m, `Exec=${desktopExecLine()}`)
+                    : `${next.trimEnd()}\nExec=${desktopExecLine()}\n`;
             }
             if (next !== content) fs.writeFileSync(entry, next);
             updated = true;
@@ -437,6 +501,10 @@ function createWindow() {
         },
     });
     winRef = win;
+    rendererReady = false;
+    win.webContents.on('did-start-loading', () => {
+        rendererReady = false;
+    });
     // Closing the window keeps Origami syncing in the background; quit from
     // the tray menu (or app.quit) to stop the sidecar and exit.
     win.on('close', (event) => {
@@ -589,6 +657,12 @@ app.whenReady().then(() => {
             if (!path.extname(pathname)) filePath = path.join(DIST, 'index.html');
         }
         return net.fetch(pathToFileURL(filePath).href);
+    });
+    ipcMain.on('origami:sidecar-ready', (event) => {
+        if (!winRef || winRef.isDestroyed()) return;
+        if (event && event.sender && event.sender !== winRef.webContents) return;
+        rendererReady = true;
+        flushPendingSidecarEvents();
     });
     ipcMain.handle('origami:invoke', (_event, cmd, args) => invoke(cmd, args));
     ipcMain.handle('origami:update-get-state', () => updateManager.getState());

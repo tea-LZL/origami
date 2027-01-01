@@ -9,6 +9,10 @@ contextBridge.exposeInMainWorld('__TAURI_INTERNALS__', {
 
 const updateStateListeners = new Set();
 let updateStateForwarder = null;
+const sidecarEventListeners = new Set();
+let sidecarEventForwarder = null;
+const pendingSidecarMessages = [];
+let pendingSidecarResync = false;
 
 function ensureUpdateStateForwarder() {
     if (updateStateForwarder) return;
@@ -22,6 +26,51 @@ function ensureUpdateStateForwarder() {
         }
     };
     ipcRenderer.on('origami:update-state', updateStateForwarder);
+}
+
+function sidecarPayload(message) {
+    return message && typeof message === 'object' && message.event
+        ? message.payload
+        : message;
+}
+
+function dispatchSidecarPayload(payload) {
+    for (const listener of [...sidecarEventListeners]) {
+        try {
+            listener(payload);
+        } catch {
+            // a renderer listener must not break sidecar event delivery
+        }
+    }
+}
+
+function flushPendingSidecarMessages() {
+    if (sidecarEventListeners.size === 0) return;
+    if (pendingSidecarMessages.length === 0 && !pendingSidecarResync) return;
+    const queued = pendingSidecarMessages.splice(0);
+    if (pendingSidecarResync) {
+        pendingSidecarResync = false;
+        dispatchSidecarPayload({ type: 'resync' });
+    }
+    for (const message of queued) {
+        dispatchSidecarPayload(sidecarPayload(message));
+    }
+}
+
+function ensureSidecarEventForwarder() {
+    if (sidecarEventForwarder) return;
+    sidecarEventForwarder = (_event, message) => {
+        if (sidecarEventListeners.size === 0) {
+            if (pendingSidecarMessages.length >= 200) {
+                pendingSidecarMessages.shift();
+                pendingSidecarResync = true;
+            }
+            pendingSidecarMessages.push(message);
+            return;
+        }
+        dispatchSidecarPayload(sidecarPayload(message));
+    };
+    ipcRenderer.on('origami:sidecar-event', sidecarEventForwarder);
 }
 
 // Small Electron shell helpers the renderer can rely on regardless of
@@ -44,7 +93,21 @@ contextBridge.exposeInMainWorld('__ORIGAMI_SHELL__', {
             updateStateListeners.delete(listener);
         };
     },
+    onSidecarEvent: (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        ensureSidecarEventForwarder();
+        sidecarEventListeners.add(listener);
+        flushPendingSidecarMessages();
+        return () => {
+            sidecarEventListeners.delete(listener);
+        };
+    },
 });
+
+// Register IPC buffering before the renderer can subscribe, then tell main
+// the renderer is ready to receive events that were queued during window load.
+ensureSidecarEventForwarder();
+ipcRenderer.send('origami:sidecar-ready');
 
 // Dev verification (`electron . --e2e`): let the injected driver ask
 // the main process for screenshots and clipboard state.

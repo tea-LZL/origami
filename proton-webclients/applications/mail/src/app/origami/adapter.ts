@@ -202,6 +202,28 @@ async function fixtureInvoke(cmd: string, args: any = {}): Promise<any> {
             const q = String(args.query ?? '').toLowerCase();
             return FIXTURE_ENVELOPES.filter((e) => e.subject.toLowerCase().includes(q));
         }
+        case 'get_envelopes_by_ids': {
+            const ids = new Set((args.ids ?? []).map(String));
+            return FIXTURE_ENVELOPES.filter(
+                (e) =>
+                    ids.has(e.id) ||
+                    (e.threadId ? ids.has(e.threadId) : false) ||
+                    (e.messageId ? ids.has(`origami-mid:db-1:${e.messageId.replace(/^<+|>+$/g, '').toLowerCase()}`) : false)
+            );
+        }
+        case 'count_envelopes_by_ids': {
+            const ids = new Set((args.ids ?? []).map(String));
+            const matches = FIXTURE_ENVELOPES.filter(
+                (e) =>
+                    ids.has(e.id) ||
+                    (e.threadId ? ids.has(e.threadId) : false) ||
+                    (e.messageId ? ids.has(`origami-mid:db-1:${e.messageId.replace(/^<+|>+$/g, '').toLowerCase()}`) : false)
+            );
+            return {
+                total: matches.length,
+                unread: matches.filter((e) => !e.flags.includes('Seen')).length,
+            };
+        }
         case 'search_count':
             return FIXTURE_ENVELOPES.length;
         case 'app_info':
@@ -254,6 +276,73 @@ export function setOrigamiPref(key: string, value: unknown): boolean {
         // storage unavailable/quota; pref simply does not persist
         return false;
     }
+}
+
+const ADDRESS_BOOK_KEY = 'origami-address-book';
+
+interface SavedContact {
+    name?: string;
+    addr: string;
+}
+
+function loadOrigamiAddressBook(): SavedContact[] {
+    try {
+        const parsed = JSON.parse(localStorage.getItem(ADDRESS_BOOK_KEY) || '[]');
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+            .filter((entry) => entry && typeof entry.addr === 'string' && entry.addr.trim())
+            .map((entry) => ({
+                name:
+                    typeof entry.name === 'string' && entry.name.trim()
+                        ? entry.name.trim()
+                        : undefined,
+                addr: entry.addr.trim(),
+            }));
+    } catch {
+        return [];
+    }
+}
+
+function persistOrigamiAddressBook(contacts: SavedContact[]) {
+    try {
+        localStorage.setItem(ADDRESS_BOOK_KEY, JSON.stringify(contacts));
+    } catch {
+        // storage unavailable; address book changes stay in memory only
+    }
+}
+
+function rememberRecipientsInAddressBook(lists: any[][]) {
+    const book = loadOrigamiAddressBook();
+    const byAddr = new Map(book.map((entry) => [entry.addr.toLowerCase(), entry]));
+    let changed = false;
+    for (const list of lists) {
+        for (const recipient of list ?? []) {
+            const addr = String(
+                typeof recipient === 'string' ? recipient : recipient?.Address ?? ''
+            ).trim();
+            if (!addr || !addr.includes('@')) continue;
+            const name = String(
+                typeof recipient === 'string' ? '' : recipient?.Name ?? ''
+            ).trim();
+            const key = addr.toLowerCase();
+            const existing = byAddr.get(key);
+            if (existing) {
+                if (name && !existing.name) {
+                    existing.name = name;
+                    changed = true;
+                }
+                continue;
+            }
+            const entry: SavedContact = {
+                addr,
+                ...(name && name.toLowerCase() !== key ? { name } : {}),
+            };
+            book.push(entry);
+            byAddr.set(key, entry);
+            changed = true;
+        }
+    }
+    if (changed) persistOrigamiAddressBook(book);
 }
 
 // Local storage limit shown in the sidebar meter (GB, default 10).
@@ -777,12 +866,17 @@ export interface OrigamiDownloadProgress {
     downloaded: number;
     remaining: number;
     done: boolean;
+    /** Remaining messages that could not be cached when the retry cap was hit. */
+    failed?: number;
 }
+
+const MAX_STALLED_DOWNLOAD_ATTEMPTS = 3;
 
 let downloadProgressState: OrigamiDownloadProgress | null = null;
 const downloadProgressListeners = new Set<() => void>();
 let downloadLoopStarted = false;
 let downloadCancelled = false;
+let downloadRunToken = 0;
 let downloadTimer: ReturnType<typeof setTimeout> | null = null;
 let downloadPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -839,26 +933,32 @@ function toDownloadProgress(status: any, fallbackTotal = 0, done = false): Origa
 /** Progressively cache message bodies for offline use and local content
  *  search. Shows live progress through the Origami download toaster. */
 export function startOrigamiDownload() {
-    if (downloadLoopStarted || downloadCancelled) return;
+    if (downloadLoopStarted) return;
     if (typeof window !== 'undefined' && (window as any).__ORIGAMI_E2E__) return;
+    downloadCancelled = false;
+    const token = ++downloadRunToken;
     downloadLoopStarted = true;
+    const isActive = () => token === downloadRunToken && !downloadCancelled;
     const run = async () => {
         try {
+            if (!isActive()) return;
             const status = await invoke('download_progress').catch(() => null);
+            if (!isActive()) return;
             const initial = toDownloadProgress(status);
             if (!initial || initial.remaining <= 0) return;
             let progress = initial;
+            let stalledAttempts = 0;
             setDownloadProgress(progress);
             // A batch can take a few seconds on a slow IMAP connection. Poll the
             // lightweight progress counter while it runs so the toast keeps
             // moving instead of looking frozen between batch responses.
             let pollInFlight = false;
             const pollProgress = () => {
-                if (pollInFlight || downloadCancelled || downloadProgressState?.done) return;
+                if (pollInFlight || !isActive() || downloadProgressState?.done) return;
                 pollInFlight = true;
                 void invoke('download_progress')
                     .then((status) => {
-                        if (downloadCancelled || downloadProgressState?.done) return;
+                        if (!isActive() || downloadProgressState?.done) return;
                         const next = toDownloadProgress(status, progress.total);
                         if (
                             next &&
@@ -875,20 +975,28 @@ export function startOrigamiDownload() {
                     });
             };
             downloadPollTimer = setInterval(pollProgress, 1_000);
-            while (!downloadCancelled && progress.remaining > 0) {
+            while (isActive() && progress.remaining > 0) {
+                const beforeDownloaded = progress.downloaded;
                 const result = await invoke('prefetch_history', { limit: 100 }).catch(() => null);
-                if (downloadCancelled) break;
+                if (!isActive()) break;
                 const next = toDownloadProgress(result, progress.total);
                 if (next) {
                     progress = next;
                     setDownloadProgress(progress);
                 }
                 if (progress.remaining <= 0) break;
+                if (progress.downloaded > beforeDownloaded) {
+                    stalledAttempts = 0;
+                } else {
+                    stalledAttempts += 1;
+                    if (stalledAttempts >= MAX_STALLED_DOWNLOAD_ATTEMPTS) break;
+                }
                 const waitMs = !result || (result.failed && !result.cached) ? 10_000 : 100;
                 await downloadSleep(waitMs);
             }
+            if (!isActive()) return;
             stopDownloadPoll();
-            if (!downloadCancelled && progress.remaining <= 0) {
+            if (progress.remaining <= 0) {
                 const completed: OrigamiDownloadProgress = {
                     ...progress,
                     downloaded: progress.total,
@@ -897,12 +1005,22 @@ export function startOrigamiDownload() {
                 };
                 setDownloadProgress(completed);
                 setTimeout(() => {
-                    if (downloadProgressState?.done) setDownloadProgress(null);
+                    if (token === downloadRunToken && downloadProgressState?.done && !downloadProgressState.failed) {
+                        setDownloadProgress(null);
+                    }
                 }, 2_500);
+            } else if (stalledAttempts >= MAX_STALLED_DOWNLOAD_ATTEMPTS) {
+                setDownloadProgress({
+                    ...progress,
+                    done: true,
+                    failed: progress.remaining,
+                });
             }
         } finally {
-            stopDownloadPoll();
-            downloadLoopStarted = false;
+            if (token === downloadRunToken) {
+                stopDownloadPoll();
+                downloadLoopStarted = false;
+            }
         }
     };
     downloadTimer = setTimeout(() => {
@@ -913,12 +1031,19 @@ export function startOrigamiDownload() {
 
 export function stopOrigamiDownload() {
     downloadCancelled = true;
+    downloadRunToken++;
+    downloadLoopStarted = false;
     if (downloadTimer) {
         clearTimeout(downloadTimer);
         downloadTimer = null;
     }
     stopDownloadPoll();
     setDownloadProgress(null);
+}
+
+export function retryOrigamiDownload() {
+    stopOrigamiDownload();
+    startOrigamiDownload();
 }
 
 export type OrigamiUpdateStatus =
@@ -1448,6 +1573,550 @@ export async function refreshOrigamiCategoryOverrides() {
     notifyOrigamiCategoryOverridesChanged();
 }
 
+export interface OrigamiOutboxEntry {
+    id: number;
+    kind: string;
+    detail: string;
+    createdAt: number;
+    attempts: number;
+    lastError?: string | null;
+    failedAt?: number | null;
+}
+
+export interface OrigamiSendFailure {
+    accountId: string;
+    accountName: string;
+    entries: OrigamiOutboxEntry[];
+}
+
+let sendFailures: OrigamiSendFailure[] = [];
+const sendFailureListeners = new Set<() => void>();
+interface PendingSentSnapshot {
+    message: any;
+    attachments: ComposerAttachment[];
+    accountId?: string;
+}
+interface PendingSendOutcome {
+    accountId: string;
+    delivered: boolean;
+    terminal: boolean;
+    error?: string | null;
+}
+const pendingSentDrafts = new Map<number, PendingSentSnapshot>();
+const earlySendOutcomes = new Map<number, PendingSendOutcome>();
+const pendingSendRegistrations = new Map<number, Promise<boolean>>();
+const settledSendEntries = new Set<number>();
+const sendEntryTasks = new Map<number, Promise<void>>();
+const legacyPendingSentDrafts = new Map<string, PendingSentSnapshot>();
+let snapshotsLoaded = false;
+let snapshotsLoadPromise: Promise<void> | null = null;
+const RESTORED_SEND_STORAGE = 'origami-restored-send-drafts';
+const restoredDraftByEntry = new Map<number, string>();
+try {
+    const stored = JSON.parse(localStorage.getItem(RESTORED_SEND_STORAGE) || '{}');
+    if (stored && typeof stored === 'object') {
+        for (const [entryId, draftId] of Object.entries(stored)) {
+            const numericId = Number(entryId);
+            if (
+                Number.isFinite(numericId) &&
+                numericId > 0 &&
+                typeof draftId === 'string' &&
+                draftId
+            ) {
+                restoredDraftByEntry.set(numericId, draftId);
+            }
+        }
+    }
+} catch {
+    // ignore corrupt/unavailable storage; restored drafts remain in place
+}
+let sidecarEventsBound = false;
+let syncMailboxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let syncMailboxRefreshAgain = false;
+const outboxRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function setSendFailures(next: OrigamiSendFailure[]) {
+    sendFailures = next;
+    for (const listener of [...sendFailureListeners]) {
+        try {
+            listener();
+        } catch {
+            // a subscriber must not break send-failure delivery
+        }
+    }
+}
+
+export function getOrigamiSendFailures(): OrigamiSendFailure[] {
+    return sendFailures;
+}
+
+export function subscribeOrigamiSendFailures(listener: () => void): () => void {
+    sendFailureListeners.add(listener);
+    return () => {
+        sendFailureListeners.delete(listener);
+    };
+}
+
+function persistRestoredDraftMap() {
+    try {
+        const payload = Object.fromEntries(
+            [...restoredDraftByEntry.entries()].map(([entryId, draftId]) => [
+                String(entryId),
+                draftId,
+            ])
+        );
+        if (Object.keys(payload).length === 0) {
+            localStorage.removeItem(RESTORED_SEND_STORAGE);
+        } else {
+            localStorage.setItem(RESTORED_SEND_STORAGE, JSON.stringify(payload));
+        }
+    } catch {
+        // ignore quota/unavailable storage
+    }
+}
+
+function rememberRestoredDraft(entryId: number, draftId: string) {
+    restoredDraftByEntry.set(entryId, draftId);
+    persistRestoredDraftMap();
+}
+
+function forgetRestoredDraft(entryId: number) {
+    restoredDraftByEntry.delete(entryId);
+    persistRestoredDraftMap();
+}
+
+function rememberEarlyOutcome(entryId: number, outcome: PendingSendOutcome) {
+    earlySendOutcomes.set(entryId, outcome);
+    if (earlySendOutcomes.size > 200) {
+        const oldest = earlySendOutcomes.keys().next().value;
+        if (oldest !== undefined) earlySendOutcomes.delete(oldest);
+    }
+}
+
+async function ensurePendingSnapshotsLoaded() {
+    if (snapshotsLoaded) return;
+    if (snapshotsLoadPromise) return snapshotsLoadPromise;
+    snapshotsLoadPromise = (async () => {
+        try {
+            const rows = await origamiInvoke('list_send_snapshots');
+            if (Array.isArray(rows)) {
+                for (const row of rows) {
+                    const entryId = Number(row?.entryId);
+                    const snapshot = row?.snapshot;
+                    if (!Number.isFinite(entryId) || entryId <= 0) continue;
+                    if (snapshot && typeof snapshot === 'object' && snapshot.message) {
+                        pendingSentDrafts.set(entryId, snapshot as PendingSentSnapshot);
+                    }
+                }
+            }
+            snapshotsLoaded = true;
+        } catch (error) {
+            logRoute(`list_send_snapshots failed ${String(error)}`);
+        } finally {
+            snapshotsLoadPromise = null;
+        }
+    })();
+    return snapshotsLoadPromise;
+}
+
+async function loadPendingSnapshot(entryId: number): Promise<PendingSentSnapshot | null> {
+    const registration = pendingSendRegistrations.get(entryId);
+    if (registration) {
+        await registration.catch(() => false);
+    }
+    const existing = pendingSentDrafts.get(entryId);
+    if (existing) return existing;
+    await ensurePendingSnapshotsLoaded();
+    return pendingSentDrafts.get(entryId) ?? null;
+}
+
+async function savePendingSnapshot(
+    entryId: number,
+    snapshot: PendingSentSnapshot
+): Promise<boolean> {
+    try {
+        await origamiInvoke('save_send_snapshot', { entryId, snapshot });
+        pendingSentDrafts.set(entryId, snapshot);
+        return true;
+    } catch (error) {
+        logRoute(`save_send_snapshot failed ${String(error)}`);
+        return false;
+    }
+}
+
+async function removePendingSnapshot(entryId: number): Promise<boolean> {
+    pendingSentDrafts.delete(entryId);
+    try {
+        await origamiInvoke('delete_send_snapshot', { entryId });
+        return true;
+    } catch (error) {
+        logRoute(`delete_send_snapshot failed ${String(error)}`);
+        return false;
+    }
+}
+
+function runSendEntryTask(entryId: number, task: () => Promise<void>): Promise<void> {
+    const previous = sendEntryTasks.get(entryId) ?? Promise.resolve();
+    let next: Promise<void>;
+    next = previous
+        .catch(() => {})
+        .then(task)
+        .catch((error) => {
+            logRoute(`send entry ${entryId} handling failed ${String(error)}`);
+        })
+        .finally(() => {
+            if (sendEntryTasks.get(entryId) === next) sendEntryTasks.delete(entryId);
+        });
+    sendEntryTasks.set(entryId, next);
+    return next;
+}
+
+function registerPendingSnapshot(
+    entryId: number,
+    snapshot: PendingSentSnapshot
+): Promise<boolean> {
+    const task = savePendingSnapshot(entryId, snapshot);
+    pendingSendRegistrations.set(entryId, task);
+    void task.then((saved) => {
+        if (pendingSendRegistrations.get(entryId) === task) {
+            pendingSendRegistrations.delete(entryId);
+        }
+        if (!saved) {
+            earlySendOutcomes.delete(entryId);
+            return;
+        }
+        const early = earlySendOutcomes.get(entryId);
+        if (!early) return;
+        earlySendOutcomes.delete(entryId);
+        void runSendEntryTask(entryId, async () => {
+            const stored = await loadPendingSnapshot(entryId);
+            if (stored) await applyPendingSendOutcome(entryId, early, stored);
+        });
+    });
+    return task;
+}
+
+async function applyPendingSendOutcome(
+    entryId: number,
+    outcome: PendingSendOutcome,
+    snapshot?: PendingSentSnapshot
+) {
+    if (outcome.delivered) {
+        if (snapshot || (await loadPendingSnapshot(entryId))) {
+            await removePendingSnapshot(entryId);
+        }
+        const restoredId = restoredDraftByEntry.get(entryId);
+        if (restoredId) await removeRestoredDraft(entryId, restoredId);
+        settledSendEntries.add(entryId);
+        return;
+    }
+    if (!outcome.terminal) return;
+    const stored = snapshot ?? (await loadPendingSnapshot(entryId));
+    if (!stored) return;
+    const restoredId = await restoreDraftFromSnapshot(stored, entryId);
+    if (!restoredId) return;
+    rememberRestoredDraft(entryId, restoredId);
+    settledSendEntries.add(entryId);
+    await removePendingSnapshot(entryId);
+}
+
+async function removeRestoredDraft(entryId: number, draftId: string) {
+    cancelComposerDraftSync(draftId);
+    try {
+        const state = await loadState();
+        state.localDrafts.delete(draftId);
+        state.composerAttachments.delete(draftId);
+        state.envelopeById.delete(draftId);
+        queueDraftListEvent(EVENT_ACTION_DELETE, { ID: draftId });
+        notifyOrigamiMailboxChanged();
+    } catch (error) {
+        logRoute(`restored draft state cleanup failed ${String(error)}`);
+    }
+    try {
+        await invoke('delete_composer_draft', { id: draftId });
+        forgetRestoredDraft(entryId);
+    } catch (error) {
+        logRoute(`delete restored draft failed ${String(error)}`);
+    }
+}
+
+export async function refreshOrigamiSendFailures(accountId?: string): Promise<void> {
+    await ensurePendingSnapshotsLoaded();
+    let accountsRaw: any[];
+    try {
+        accountsRaw = (await origamiInvoke('list_accounts')) ?? [];
+    } catch {
+        // account list unavailable (e.g. fixture/browser harness); keep last state
+        return;
+    }
+    const list = Array.isArray(accountsRaw) ? accountsRaw : [];
+    const knownByAccount = new Map(sendFailures.map((item) => [item.accountId, item]));
+    const ids = accountId
+        ? [accountId]
+        : list.map((account) => String(account?.id ?? '')).filter(Boolean);
+    const groups: OrigamiSendFailure[] = [];
+    const seenEntryIds = new Set<number>();
+    let allOutboxesFetched = true;
+    for (const id of ids) {
+        const account = list.find((item) => String(item?.id ?? '') === id);
+        let rows: any[];
+        try {
+            rows = (await origamiInvoke('list_outbox', { accountId: id })) ?? [];
+        } catch {
+            allOutboxesFetched = false;
+            // Preserve known failures when the fetch fails for an account
+            // that still exists; removed accounts must not stick forever.
+            const accountStillExists = list.some(
+                (item) => String(item?.id ?? '') === id
+            );
+            const known = knownByAccount.get(id);
+            if (known && accountStillExists) groups.push(known);
+            continue;
+        }
+        const allRows = Array.isArray(rows) ? rows : [];
+        for (const row of allRows) {
+            const rowId = Number(row?.id);
+            if (Number.isFinite(rowId) && rowId > 0) seenEntryIds.add(rowId);
+        }
+        const entries = allRows.filter(
+            (row) => row && row.kind === 'Send' && row.failedAt !== null && row.failedAt !== undefined
+        );
+        if (entries.length > 0) {
+            const known = knownByAccount.get(id);
+            groups.push({
+                accountId: id,
+                accountName: String(account?.name || account?.email || known?.accountName || id),
+                entries,
+            });
+            for (const entry of entries) {
+                const entryId = Number(entry.id);
+                if (!Number.isFinite(entryId) || entryId <= 0) continue;
+                void runSendEntryTask(entryId, async () => {
+                    const snapshot = await loadPendingSnapshot(entryId);
+                    if (!snapshot) return;
+                    await applyPendingSendOutcome(
+                        entryId,
+                        { accountId: id, delivered: false, terminal: true },
+                        snapshot
+                    );
+                });
+            }
+        }
+    }
+    if (!accountId && allOutboxesFetched && ids.length > 0) {
+        // A send that completed while the renderer/app was closed has no
+        // outbox row anymore; drop its durable snapshot (and attachments).
+        for (const entryId of [...pendingSentDrafts.keys()]) {
+            if (seenEntryIds.has(entryId) || pendingSendRegistrations.has(entryId)) continue;
+            void runSendEntryTask(entryId, async () => {
+                await removePendingSnapshot(entryId);
+                settledSendEntries.add(entryId);
+            });
+        }
+        // Retry cleanup for restored drafts whose earlier delete failed and
+        // whose outbox row is now gone (usually a successful retry).
+        for (const [entryId, draftId] of [...restoredDraftByEntry.entries()]) {
+            if (seenEntryIds.has(entryId)) continue;
+            void runSendEntryTask(entryId, async () => {
+                await removeRestoredDraft(entryId, draftId);
+            });
+        }
+    }
+    if (accountId) {
+        // Preserve failures for other accounts when refreshing just one.
+        const others = sendFailures.filter((item) => item.accountId !== accountId);
+        const next = [...others, ...groups].sort((a, b) => a.accountId.localeCompare(b.accountId));
+        setSendFailures(next);
+    } else {
+        setSendFailures(groups);
+    }
+}
+
+export async function retryOrigamiSendFailure(accountId: string, id: number): Promise<void> {
+    const previousGroup = sendFailures.find((group) => group.accountId === accountId);
+    const previousEntry = previousGroup?.entries.find((entry) => entry.id === id) ?? null;
+    let retryFailed = false;
+    try {
+        await origamiInvoke('retry_outbox', { accountId, entryId: id });
+    } catch (error) {
+        retryFailed = true;
+        logRoute(`retry outbox failed ${String(error)}`);
+    }
+    await refreshOrigamiSendFailures(accountId);
+    if (retryFailed && previousEntry) {
+        const stillVisible = sendFailures.some((group) =>
+            group.entries.some((entry) => entry.id === id)
+        );
+        if (!stillVisible) {
+            const existingGroup = sendFailures.find((group) => group.accountId === accountId);
+            if (existingGroup) {
+                setSendFailures(
+                    sendFailures.map((group) =>
+                        group.accountId === accountId
+                            ? {
+                                  ...group,
+                                  entries: [...group.entries, previousEntry].sort((a, b) => a.id - b.id),
+                              }
+                            : group
+                    )
+                );
+            } else {
+                setSendFailures(
+                    [
+                        ...sendFailures,
+                        {
+                            accountId,
+                            accountName: previousGroup?.accountName || accountId,
+                            entries: [previousEntry],
+                        },
+                    ].sort((a, b) => a.accountId.localeCompare(b.accountId))
+                );
+            }
+        }
+    }
+}
+
+export async function discardOrigamiSendFailure(accountId: string, id: number): Promise<void> {
+    try {
+        await origamiInvoke('discard_outbox_entry', { id });
+        await removePendingSnapshot(id);
+        settledSendEntries.add(id);
+    } catch (error) {
+        logRoute(`discard outbox entry failed ${String(error)}`);
+    }
+    await refreshOrigamiSendFailures(accountId);
+}
+
+export function startOrigamiSendFailures(): void {
+    startOrigamiSidecarEvents();
+    void refreshOrigamiSendFailures();
+}
+
+function scheduleMailboxRefreshFromSync() {
+    if (syncMailboxRefreshTimer) {
+        syncMailboxRefreshAgain = true;
+        return;
+    }
+    syncMailboxRefreshTimer = setTimeout(async () => {
+        syncMailboxRefreshTimer = null;
+        try {
+            const state = await loadState();
+            await refreshFolders(state);
+        } catch {
+            // keep cached folders if the core is unavailable
+        }
+        notifyOrigamiMailboxChanged();
+        if (syncMailboxRefreshAgain) {
+            syncMailboxRefreshAgain = false;
+            scheduleMailboxRefreshFromSync();
+        }
+    }, 150);
+}
+
+function scheduleOutboxFailureRefresh(accountId?: string, delay = 100) {
+    const key = accountId ?? '*';
+    if (outboxRefreshTimers.has(key)) return;
+    const timer = setTimeout(() => {
+        outboxRefreshTimers.delete(key);
+        void refreshOrigamiSendFailures(accountId);
+    }, delay);
+    outboxRefreshTimers.set(key, timer);
+}
+
+function handleOrigamiSidecarEvent(event: any) {
+    if (!event || typeof event !== 'object') return;
+    const type = String(event.type ?? '');
+    if (type === 'resync') {
+        scheduleMailboxRefreshFromSync();
+        void refreshOrigamiSendFailures();
+        return;
+    }
+    if (type === 'outboxChanged') {
+        scheduleOutboxFailureRefresh(
+            typeof event.accountId === 'string' ? event.accountId : undefined,
+            150
+        );
+        scheduleMailboxRefreshFromSync();
+        return;
+    }
+    if (type === 'sendFinished') {
+        const accountId = typeof event.accountId === 'string' ? event.accountId : '';
+        const rawEntryId = Number(event.entryId);
+        const entryId = Number.isFinite(rawEntryId) && rawEntryId > 0 ? rawEntryId : null;
+        const outcome: PendingSendOutcome = {
+            accountId,
+            delivered: event.delivered === true,
+            terminal: event.terminal === true,
+            error: typeof event.error === 'string' ? event.error : null,
+        };
+        if (entryId !== null) {
+            if (pendingSendRegistrations.has(entryId)) {
+                rememberEarlyOutcome(entryId, outcome);
+            } else {
+                void runSendEntryTask(entryId, async () => {
+                    const snapshot = await loadPendingSnapshot(entryId);
+                    if (snapshot) {
+                        await applyPendingSendOutcome(entryId, outcome, snapshot);
+                        return;
+                    }
+                    const restoredId = restoredDraftByEntry.get(entryId);
+                    if (restoredId) {
+                        if (outcome.delivered) {
+                            await removeRestoredDraft(entryId, restoredId);
+                            settledSendEntries.add(entryId);
+                        }
+                        return;
+                    }
+                    if (settledSendEntries.has(entryId)) return;
+                    rememberEarlyOutcome(entryId, outcome);
+                });
+            }
+        } else if (accountId) {
+            const snapshot = legacyPendingSentDrafts.get(accountId);
+            if (snapshot) {
+                if (outcome.delivered || outcome.terminal) {
+                    legacyPendingSentDrafts.delete(accountId);
+                }
+                void applySnapshotOutcome(snapshot, outcome);
+            }
+        }
+        if (outcome.delivered === false && outcome.terminal) {
+            scheduleOutboxFailureRefresh(accountId || undefined, 100);
+        }
+        scheduleMailboxRefreshFromSync();
+        return;
+    }
+    if (type === 'folderSynced') {
+        const stats = event.stats ?? {};
+        if (
+            (Number(stats.added) || 0) === 0 &&
+            (Number(stats.changed) || 0) === 0 &&
+            (Number(stats.removed) || 0) === 0
+        ) {
+            return;
+        }
+        scheduleMailboxRefreshFromSync();
+        return;
+    }
+    if (
+        type === 'newEnvelope' ||
+        type === 'flagsChanged' ||
+        type === 'accountSynced' ||
+        type === 'rulesApplied' ||
+        type === 'error'
+    ) {
+        scheduleMailboxRefreshFromSync();
+    }
+}
+
+export function startOrigamiSidecarEvents(): void {
+    if (sidecarEventsBound) return;
+    const bridge = getShellBridge();
+    if (!bridge || typeof bridge.onSidecarEvent !== 'function') return;
+    sidecarEventsBound = true;
+    bridge.onSidecarEvent(handleOrigamiSidecarEvent);
+}
+
 function categoryForEnvelope(state: BridgeState, env: OrigamiEnvelope): CategoryLabelId {
     const folderId = env.sources[0]?.mailboxId ?? env.mailboxId;
     const accountId = state.folders.find((folder) => folder.id === folderId)?.accountId;
@@ -1529,7 +2198,7 @@ async function loadState(): Promise<BridgeState> {
                     push(`origami:${folder.id}`, folder.id);
                 }
             }
-            return {
+            const state: BridgeState = {
                 accounts,
                 folders,
                 envelopeById: new Map(),
@@ -1542,6 +2211,8 @@ async function loadState(): Promise<BridgeState> {
                 categoryOverrides,
                 storageUsed,
             };
+            await migrateLegacyLabelAssignments(state);
+            return state;
         })();
     }
     return statePromise;
@@ -1646,6 +2317,168 @@ function isUnread(env: OrigamiEnvelope): boolean {
     return !env.flags.includes('Seen');
 }
 
+function normalizedMessageKey(messageId: string | null | undefined): string {
+    return String(messageId ?? '')
+        .trim()
+        .replace(/^<+|>+$/g, '')
+        .toLowerCase();
+}
+
+const LOCAL_MESSAGE_TOKEN_PREFIX = 'origami-mid:';
+const LOCAL_THREAD_TOKEN_PREFIX = 'origami-thread:';
+
+function envelopeAccountDbId(state: BridgeState, env: OrigamiEnvelope): string {
+    const folder =
+        state.folders.find((candidate) => candidate.id === env.mailboxId) ??
+        state.folders.find((candidate) =>
+            env.sources.some((source) => source.mailboxId === candidate.id)
+        );
+    return folder?.accountId ?? primaryAccount(state).dbId;
+}
+
+function localLabelMessageToken(state: BridgeState, env: OrigamiEnvelope): string | null {
+    const key = normalizedMessageKey(env.messageId);
+    if (!key) return null;
+    return `${LOCAL_MESSAGE_TOKEN_PREFIX}${envelopeAccountDbId(state, env)}:${key}`;
+}
+
+function localLabelThreadToken(state: BridgeState, env: OrigamiEnvelope): string | null {
+    const threadId = String(env.threadId ?? '').trim();
+    if (!threadId) return null;
+    return `${LOCAL_THREAD_TOKEN_PREFIX}${envelopeAccountDbId(state, env)}:${threadId}`;
+}
+
+function localLabelMatchesEnvelope(
+    state: BridgeState,
+    assigned: string[],
+    env: OrigamiEnvelope
+): boolean {
+    if (assigned.includes(env.id)) return true;
+    const threadToken = localLabelThreadToken(state, env);
+    if (threadToken && assigned.includes(threadToken)) return true;
+    const messageToken = localLabelMessageToken(state, env);
+    return Boolean(messageToken && assigned.includes(messageToken));
+}
+
+const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Resolve pre-account-scope raw thread-id label tokens against the store so
+ *  cold renderer caches cannot hide or misattribute persisted labels. */
+async function migrateLegacyLabelAssignments(state: BridgeState) {
+    const rawTokens = new Set<string>();
+    for (const assigned of Object.values(state.labelAssignments)) {
+        for (const token of assigned ?? []) {
+            const value = String(token);
+            if (
+                value.startsWith(LOCAL_MESSAGE_TOKEN_PREFIX) ||
+                value.startsWith(LOCAL_THREAD_TOKEN_PREFIX) ||
+                UUID_LIKE.test(value)
+            ) {
+                continue;
+            }
+            rawTokens.add(value);
+        }
+    }
+    if (rawTokens.size === 0) return;
+    try {
+        const rows: any[] = await invoke('resolve_legacy_label_threads', {
+            threadIds: [...rawTokens],
+        });
+        if (!Array.isArray(rows)) return;
+        const replacements = new Map<string, string[]>();
+        for (const row of rows) {
+            const threadId = String(row?.threadId ?? '');
+            const accounts = Array.isArray(row?.accountDbIds)
+                ? row.accountDbIds.map(String).filter(Boolean)
+                : [];
+            if (!threadId || accounts.length === 0) continue;
+            replacements.set(
+                threadId,
+                [...new Set(accounts)].map(
+                    (accountDbId) =>
+                        `${LOCAL_THREAD_TOKEN_PREFIX}${accountDbId}:${threadId}`
+                )
+            );
+        }
+        if (replacements.size === 0) return;
+        let changed = false;
+        for (const [labelId, assigned] of Object.entries(state.labelAssignments)) {
+            const next: string[] = [];
+            for (const token of assigned ?? []) {
+                const replacement = replacements.get(String(token));
+                if (replacement) {
+                    next.push(...replacement);
+                    changed = true;
+                } else {
+                    next.push(String(token));
+                }
+            }
+            state.labelAssignments[labelId] = [...new Set(next)];
+        }
+        if (changed) setOrigamiPref('label-assignments', state.labelAssignments);
+    } catch (error) {
+        logRoute(`resolve_legacy_label_threads failed ${String(error)}`);
+    }
+}
+
+function localLabelAssignmentTokens(
+    state: BridgeState,
+    ids: string[],
+    kind: 'messages' | 'conversations'
+): string[] {
+    const raw = new Set(ids.map((id) => String(id)));
+    const tokens = new Set<string>();
+    const consumed = new Set<string>();
+    const threadAccounts = new Map<string, Set<string>>();
+    if (kind === 'conversations') {
+        for (const env of state.envelopeById.values()) {
+            if (!env.threadId || !raw.has(env.threadId)) continue;
+            const accountId = envelopeAccountDbId(state, env);
+            if (accountFilterDbId && accountId !== accountFilterDbId) continue;
+            const accounts = threadAccounts.get(env.threadId) ?? new Set<string>();
+            accounts.add(accountId);
+            threadAccounts.set(env.threadId, accounts);
+        }
+    }
+    const chosenThreadAccount = (threadId: string): string | null => {
+        if (accountFilterDbId) return accountFilterDbId;
+        const accounts = [...(threadAccounts.get(threadId) ?? [])];
+        return accounts.length > 0 ? accounts[0] : null;
+    };
+    for (const env of state.envelopeById.values()) {
+        const accountId = envelopeAccountDbId(state, env);
+        const threadToken = localLabelThreadToken(state, env);
+        const messageToken = localLabelMessageToken(state, env);
+        if (kind === 'messages') {
+            if (
+                raw.has(env.id) ||
+                (messageToken && raw.has(messageToken))
+            ) {
+                tokens.add(env.id);
+                if (messageToken) tokens.add(messageToken);
+            }
+            continue;
+        }
+        const matchesFilter = !accountFilterDbId || accountId === accountFilterDbId;
+        const matchesRawThread =
+            Boolean(env.threadId) &&
+            raw.has(env.threadId!) &&
+            matchesFilter &&
+            chosenThreadAccount(env.threadId!) === accountId;
+        const matchesScopedThread = Boolean(threadToken && raw.has(threadToken));
+        const matchesEnv = raw.has(env.id) && matchesFilter;
+        if (matchesRawThread) consumed.add(env.threadId!);
+        if (matchesRawThread || matchesScopedThread || matchesEnv) {
+            if (threadToken) tokens.add(threadToken);
+            else if (matchesEnv) tokens.add(env.id);
+        }
+    }
+    for (const id of raw) {
+        if (!consumed.has(id)) tokens.add(id);
+    }
+    return [...tokens];
+}
+
 function labelsForEnvelope(state: BridgeState, env: OrigamiEnvelope) {
     const ids = new Set<string>();
     for (const source of env.sources) {
@@ -1665,8 +2498,7 @@ function labelsForEnvelope(state: BridgeState, env: OrigamiEnvelope) {
     }
     for (const label of state.localLabels) {
         const id = `origami-label:${label.id}`;
-        const assigned = state.labelAssignments[id] ?? [];
-        if (assigned.includes(env.id) || (env.threadId && assigned.includes(env.threadId))) {
+        if (localLabelMatchesEnvelope(state, state.labelAssignments[id] ?? [], env)) {
             ids.add(id);
         }
     }
@@ -1722,10 +2554,138 @@ function conversationFromEnvelopes(state: BridgeState, envs: OrigamiEnvelope[]) 
     };
 }
 
-async function messageFromEnvelope(state: BridgeState, env: OrigamiEnvelope) {
+const ADOPTED_REMOTE_DRAFTS_STORAGE = 'origami-adopted-remote-drafts';
+const adoptedRemoteDraftIds = new Map<string, string>();
+try {
+    const stored = JSON.parse(localStorage.getItem(ADOPTED_REMOTE_DRAFTS_STORAGE) || '{}');
+    if (stored && typeof stored === 'object') {
+        for (const [envId, draftId] of Object.entries(stored)) {
+            if (typeof envId === 'string' && typeof draftId === 'string' && envId && draftId) {
+                adoptedRemoteDraftIds.set(envId, draftId);
+            }
+        }
+    }
+} catch {
+    // ignore corrupt/unavailable storage; adoption still works in memory
+}
+
+function persistAdoptedRemoteDraftMap() {
+    try {
+        const payload = Object.fromEntries(adoptedRemoteDraftIds.entries());
+        if (Object.keys(payload).length === 0) {
+            localStorage.removeItem(ADOPTED_REMOTE_DRAFTS_STORAGE);
+        } else {
+            localStorage.setItem(ADOPTED_REMOTE_DRAFTS_STORAGE, JSON.stringify(payload));
+        }
+    } catch {
+        // quota/unavailable storage: in-memory mapping still covers this session
+    }
+}
+
+function rememberAdoptedRemoteDraft(envId: string, draftId: string) {
+    adoptedRemoteDraftIds.set(envId, draftId);
+    persistAdoptedRemoteDraftMap();
+}
+
+function forgetAdoptedRemoteDraftsForTarget(targetId: string) {
+    let changed = false;
+    for (const [envId, draftId] of [...adoptedRemoteDraftIds.entries()]) {
+        if (draftId === targetId) {
+            adoptedRemoteDraftIds.delete(envId);
+            changed = true;
+        }
+    }
+    if (changed) persistAdoptedRemoteDraftMap();
+}
+
+function resolveDraftTargetId(id: string): string {
+    return adoptedRemoteDraftIds.get(id) ?? id;
+}
+
+function draftPreviewFromEnvelope(
+    state: BridgeState,
+    env: OrigamiEnvelope,
+    mailbox: OrigamiMailbox | undefined
+) {
+    const sender = env.from[0] ? recip(env.from[0]) : { Name: '', Address: '' };
+    return {
+        ID: env.id,
+        ConversationID: env.threadId ?? env.id,
+        Subject: env.subject,
+        Unread: isUnread(env) ? 1 : 0,
+        Sender: sender,
+        ToList: env.to.map(recip),
+        CCList: [],
+        BCCList: [],
+        Time: envelopeTime(env),
+        Size: env.size,
+        IsReplied: 0,
+        IsRepliedAll: 0,
+        IsForwarded: 0,
+        AddressID: mailbox?.accountId ?? primaryAccount(state).dbId,
+        LabelIDs: labelsForEnvelope(state, env).map((l) => l.ID),
+        ExternalID: env.messageId ?? '',
+        NumAttachments: env.hasAttachment ? 1 : 0,
+        Flags: 0,
+        SnoozeTime: 0,
+        DisplaySnoozedReminder: false,
+        NewsletterSubscriptionID: null,
+        Body: '',
+        Header: '',
+        ParsedHeaders: { 'x-origami-plain': '1' },
+        Attachments: [],
+        AttachmentsMetadata: [],
+        MIMEType: 'text/html',
+        ReplyTo: sender,
+        ReplyTos: env.from.map(recip),
+    };
+}
+
+async function adoptServerDraftEnvelope(
+    state: BridgeState,
+    env: OrigamiEnvelope
+): Promise<any | null> {
+    const cachedId = adoptedRemoteDraftIds.get(env.id);
+    if (cachedId) {
+        const local = state.localDrafts.get(cachedId);
+        if (local) return local;
+    }
+    const source = env.sources[0];
+    if (!source) return null;
+    try {
+        const adopted: any = await invoke('adopt_server_draft', {
+            folderId: source.mailboxId,
+            serverUid: source.serverUid,
+        });
+        if (!adopted?.id) return null;
+        const record = persistedDraftRecord(state, adopted, 0);
+        if (!record) return null;
+        cachePersistedDraftRecord(state, record);
+        rememberAdoptedRemoteDraft(env.id, record.id);
+        return record.message;
+    } catch (error) {
+        logRoute(`adopt_server_draft failed ${String(error)}`);
+        return null;
+    }
+}
+
+async function messageFromEnvelope(
+    state: BridgeState,
+    env: OrigamiEnvelope,
+    options: { adoptDraft?: boolean } = {}
+) {
     if (env.sources.length === 0) {
         const localDraft = state.localDrafts.get(env.id);
         if (localDraft) return localDraft;
+    }
+    const draftMailbox = state.folders.find((f) => f.id === env.mailboxId);
+    const isDraftEnv = draftMailbox?.role === 'Drafts' || env.flags.includes('Draft');
+    if (isDraftEnv && env.sources.length > 0) {
+        if (options.adoptDraft === false) {
+            return draftPreviewFromEnvelope(state, env, draftMailbox);
+        }
+        const adopted = await adoptServerDraftEnvelope(state, env);
+        if (adopted) return adopted;
     }
     let dto: any = null;
     try {
@@ -1742,8 +2702,8 @@ async function messageFromEnvelope(state: BridgeState, env: OrigamiEnvelope) {
         MIMEType: a.mime,
         Size: a.size,
     }));
-    const mailbox = state.folders.find((f) => f.id === env.mailboxId);
-    const isDraftEnvelope = mailbox?.role === 'Drafts' || env.flags.includes('Draft');
+    const mailbox = draftMailbox;
+    const isDraftEnvelope = isDraftEnv;
     let flags = isDraftEnvelope ? 0 : 1; // FLAG_RECEIVED unless draft
     if (mailbox?.role === 'Sent') flags |= 2;
     if (env.flags.includes('Answered')) flags |= 32;
@@ -1810,6 +2770,8 @@ async function messageFromEnvelope(state: BridgeState, env: OrigamiEnvelope) {
         })),
         AttachmentsMetadata: attachMeta,
         MIMEType: 'text/html',
+        InReplyTo: Array.isArray(headers.inReplyTo) ? headers.inReplyTo[0] ?? null : null,
+        References: Array.isArray(headers.references) ? headers.references : [],
         ReplyTo: env.from[0] ? recip(env.from[0]) : { Name: '', Address: '' },
         ReplyTos: env.from.map(recip),
     };
@@ -2000,6 +2962,24 @@ function persistedDraftRecord(
     const size =
         html.length +
         attachments.reduce((sum, attachment) => sum + attachment.size, 0);
+    const rawFlags = Number(fields.flags ?? 0);
+    const draftFlags = Number.isFinite(rawFlags) && rawFlags > 0 ? Math.floor(rawFlags) : 0;
+    const expirationTime = Number(fields.expirationTime ?? 0) || 0;
+    let expiresInTime = 0;
+    if (fields.expiresIn) {
+        const parsed = new Date(fields.expiresIn);
+        if (!Number.isNaN(parsed.getTime())) {
+            expiresInTime = Math.floor(parsed.getTime() / 1000);
+        }
+    }
+    if (expiresInTime <= 0 && expirationTime > 0) {
+        expiresInTime = expirationTime;
+    }
+    const password = typeof fields.password === 'string' ? fields.password : '';
+    const passwordHint =
+        typeof fields.passwordHint === 'string' ? fields.passwordHint : '';
+    const threading =
+        saved.threading && typeof saved.threading === 'object' ? saved.threading : {};
     const envelope: OrigamiEnvelope = {
         id,
         mailboxId,
@@ -2037,7 +3017,7 @@ function persistedDraftRecord(
         LabelIDs: [SYSTEM_LABELS.Drafts.id, ALL_DRAFTS_ID],
         ExternalID: '',
         NumAttachments: attachments.length,
-        Flags: 0,
+        Flags: draftFlags,
         SnoozeTime: 0,
         DisplaySnoozedReminder: false,
         NewsletterSubscriptionID: null,
@@ -2049,6 +3029,11 @@ function persistedDraftRecord(
         MIMEType: composeMode === 'plain' ? 'text/plain' : 'text/html',
         ReplyTo: recip(sender),
         ReplyTos: [recip(sender)],
+        ...(password ? { Password: password } : {}),
+        ...(passwordHint ? { PasswordHint: passwordHint } : {}),
+        ...(expiresInTime > 0 ? { ExpirationTime: expiresInTime } : {}),
+        InReplyTo: typeof threading.inReplyTo === 'string' ? threading.inReplyTo : null,
+        References: Array.isArray(threading.references) ? threading.references : [],
     };
     return {
         id,
@@ -2138,9 +3123,12 @@ async function envelopesForLabel(state: BridgeState, labelId: string): Promise<O
         return all.filter((e) => e.flags.includes('Flagged'));
     }
     if (labelId.startsWith('origami-label:')) {
-        const all = await envelopesForLabel(state, ALL_MAIL_ID);
-        const assigned = new Set(state.labelAssignments[labelId] ?? []);
-        return all.filter((e) => assigned.has(e.id) || (e.threadId && assigned.has(e.threadId)));
+        const assigned = [...new Set(state.labelAssignments[labelId] ?? [])];
+        if (assigned.length === 0) return [];
+        const list: OrigamiEnvelope[] =
+            (await invoke('get_envelopes_by_ids', { ids: assigned }).catch(() => [])) ?? [];
+        for (const env of list) state.envelopeById.set(env.id, env);
+        return filterByDate(filterByAccount(state, list));
     }
     const mailboxIds = state.mailboxByLabelId.get(labelId) ?? [];
     const out: OrigamiEnvelope[] = [];
@@ -2151,18 +3139,24 @@ async function envelopesForLabel(state: BridgeState, labelId: string): Promise<O
     }
     if (labelId === SYSTEM_LABELS.Drafts.id) {
         const records = await listPersistedDraftRecords(state);
+        const recordsById = new Map(records.map((record) => [record.id, record]));
         for (const record of records) cachePersistedDraftRecord(state, record);
         const linkedIds = records.map((record) => record.id);
         const remote = out.filter((env) => {
+            const adoptedId = adoptedRemoteDraftIds.get(env.id);
+            if (adoptedId && recordsById.has(adoptedId)) return false;
             if (!env.messageId || linkedIds.length === 0) return true;
             const normalized = env.messageId.replace(/^<+|>+$/g, '');
             return !linkedIds.some((id) => normalized.startsWith(`origami-draft-${id}-`));
         });
-        const local = records.map((record) => record.envelope);
-        return filterByAccount(
-            state,
-            [...remote, ...local].sort((a, b) => envelopeTime(b) - envelopeTime(a))
-        );
+        const local = [...recordsById.values()].map((record) => record.envelope);
+        const seen = new Set<string>();
+        const merged = [...remote, ...local].filter((env) => {
+            if (seen.has(env.id)) return false;
+            seen.add(env.id);
+            return true;
+        });
+        return filterByAccount(state, merged.sort((a, b) => envelopeTime(b) - envelopeTime(a)));
     }
     return filterByAccount(state, out);
 }
@@ -2235,7 +3229,10 @@ function totalForLabel(state: BridgeState, labelId: string, unreadOnly: boolean)
 }
 
 function folderIdsForListLabel(state: BridgeState, labelId: string): string[] {
-    const resolvedLabels = labelId === ALL_MAIL_ID ? ALL_MAIL_MEMBER_LABELS : [labelId];
+    const resolvedLabels =
+        labelId === ALL_MAIL_ID || labelId === STARRED_ID
+            ? ALL_MAIL_MEMBER_LABELS
+            : [labelId];
     const folderIds = new Set(
         resolvedLabels.flatMap((resolvedLabel) => state.mailboxByLabelId.get(resolvedLabel) ?? [])
     );
@@ -2458,12 +3455,56 @@ async function countsWithCategories(state: BridgeState) {
     const base = countsFor(state).filter((row) => !CATEGORY_LABEL_ID_SET.has(row.LabelID));
     const folderIds = folderIdsForListLabel(state, SYSTEM_LABELS.Inbox.id);
     const allMailFolderIds = folderIdsForListLabel(state, ALL_MAIL_ID);
-    const [rows, allMailTotal, allMailUnread, draftSummaries] = await Promise.all([
-        invoke('category_counts', { folderIds }).catch(() => []),
-        invoke('count_label_envelopes', { folderIds: allMailFolderIds }).catch(() => null),
-        invoke('count_label_envelopes', { folderIds: allMailFolderIds, unreadOnly: true }).catch(() => null),
-        listPersistedDraftSummaries(state),
-    ]);
+    const localLabelCounts = await Promise.all(
+        state.localLabels.map(async (label) => {
+            const id = `origami-label:${label.id}`;
+            const ids = [...new Set(state.labelAssignments[id] ?? [])];
+            if (ids.length === 0) return [id, { total: 0, unread: 0 }] as const;
+            if (!accountFilterDbId) {
+                const counted = await invoke('count_envelopes_by_ids', { ids }).catch(
+                    () => null
+                );
+                if (
+                    counted &&
+                    Number.isFinite(Number(counted.total)) &&
+                    Number.isFinite(Number(counted.unread))
+                ) {
+                    return [
+                        id,
+                        {
+                            total: Math.max(0, Number(counted.total)),
+                            unread: Math.max(0, Number(counted.unread)),
+                        },
+                    ] as const;
+                }
+            }
+            const envs: OrigamiEnvelope[] =
+                (await invoke('get_envelopes_by_ids', { ids }).catch(() => [])) ?? [];
+            const filtered = filterByAccount(state, Array.isArray(envs) ? envs : []);
+            return [
+                id,
+                { total: filtered.length, unread: filtered.filter(isUnread).length },
+            ] as const;
+        })
+    );
+    const [rows, allMailTotal, allMailUnread, starredTotal, starredUnread, draftSummaries] =
+        await Promise.all([
+            invoke('category_counts', { folderIds }).catch(() => []),
+            invoke('count_label_envelopes', { folderIds: allMailFolderIds }).catch(() => null),
+            invoke('count_label_envelopes', { folderIds: allMailFolderIds, unreadOnly: true }).catch(
+                () => null
+            ),
+            invoke('count_label_envelopes', {
+                folderIds: allMailFolderIds,
+                starredOnly: true,
+            }).catch(() => null),
+            invoke('count_label_envelopes', {
+                folderIds: allMailFolderIds,
+                starredOnly: true,
+                unreadOnly: true,
+            }).catch(() => null),
+            listPersistedDraftSummaries(state),
+        ]);
     // Drafts with a remote copy are already included in the core folder totals.
     // Only local-only drafts need to be added, otherwise synced drafts count twice.
     const localOnlyDrafts = draftSummaries.filter(
@@ -2495,6 +3536,22 @@ async function countsWithCategories(state: BridgeState) {
             allMail.Total = allMailTotal;
             allMail.Unread = typeof allMailUnread === 'number' ? allMailUnread : allMail.Unread;
         }
+    }
+    let starred = base.find((row) => row.LabelID === STARRED_ID);
+    if (!starred) {
+        starred = { LabelID: STARRED_ID, Total: 0, Unread: 0 };
+        base.push(starred);
+    }
+    if (typeof starredTotal === 'number') starred.Total = starredTotal;
+    if (typeof starredUnread === 'number') starred.Unread = starredUnread;
+    for (const [labelId, counts] of localLabelCounts) {
+        let row = base.find((entry) => entry.LabelID === labelId);
+        if (!row) {
+            row = { LabelID: labelId, Total: 0, Unread: 0 };
+            base.push(row);
+        }
+        row.Total = counts.total;
+        row.Unread = counts.unread;
     }
     return base;
 }
@@ -2538,6 +3595,326 @@ function queueDraftListEvent(action: number, message: any) {
 
 function takePendingMessageEvents() {
     return pendingMessageEvents.splice(0);
+}
+
+const DRAFT_SYNC_DEBOUNCE_MS = 250;
+const composerDraftSyncState = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout> | null; running: boolean; dirty: boolean }
+>();
+
+function scheduleComposerDraftSync(id: string) {
+    let state = composerDraftSyncState.get(id);
+    if (!state) {
+        state = { timer: null, running: false, dirty: false };
+        composerDraftSyncState.set(id, state);
+    }
+    state.dirty = true;
+    if (state.timer || state.running) return;
+    state.timer = setTimeout(() => {
+        state!.timer = null;
+        void runComposerDraftSync(id);
+    }, DRAFT_SYNC_DEBOUNCE_MS);
+}
+
+async function runComposerDraftSync(id: string) {
+    const state = composerDraftSyncState.get(id);
+    if (!state || state.running) return;
+    state.running = true;
+    try {
+        do {
+            state.dirty = false;
+            try {
+                await invoke('sync_composer_draft', { id });
+            } catch (error) {
+                logRoute(`sync_composer_draft failed ${String(error)}`);
+            }
+        } while (state.dirty);
+    } finally {
+        state.running = false;
+        if (!state.dirty && !state.timer) composerDraftSyncState.delete(id);
+    }
+}
+
+function cancelComposerDraftSync(id: string) {
+    const state = composerDraftSyncState.get(id);
+    if (state?.timer) clearTimeout(state.timer);
+    composerDraftSyncState.delete(id);
+}
+
+const hasOwnField = (object: any, key: string) =>
+    Boolean(object && typeof object === 'object' && Object.prototype.hasOwnProperty.call(object, key));
+
+async function persistComposerDraft(
+    state: BridgeState,
+    id: string,
+    msg: any
+): Promise<boolean> {
+    try {
+        const fmt = (list: any[]) =>
+            (list ?? [])
+                .map((r: any) => (typeof r === 'string' ? r : r.Address ?? ''))
+                .filter(Boolean)
+                .join(', ');
+        const account = resolveDraftAccount(state, msg.AddressID);
+        const accountId = account?.id ?? primaryAccount(state).id;
+        let expiresIn: string | null = null;
+        const expiresRaw = hasOwnField(msg, 'OrigamiExpiresIn')
+            ? msg.OrigamiExpiresIn
+            : msg.draftFlags?.expiresIn;
+        if (expiresRaw instanceof Date && !Number.isNaN(expiresRaw.getTime())) {
+            expiresIn = expiresRaw.toISOString();
+        } else if (typeof expiresRaw === 'string' || typeof expiresRaw === 'number') {
+            const parsed = new Date(expiresRaw);
+            if (!Number.isNaN(parsed.getTime())) expiresIn = parsed.toISOString();
+        }
+        const rawPassword = hasOwnField(msg, 'OrigamiPassword')
+            ? msg.OrigamiPassword
+            : msg.Password;
+        const password =
+            typeof rawPassword === 'string' && rawPassword ? rawPassword : null;
+        const rawPasswordHint = hasOwnField(msg, 'OrigamiPasswordHint')
+            ? msg.OrigamiPasswordHint
+            : msg.PasswordHint;
+        const passwordHint =
+            typeof rawPasswordHint === 'string' && rawPasswordHint ? rawPasswordHint : null;
+        const rawInReplyTo = hasOwnField(msg, 'InReplyTo') ? msg.InReplyTo : msg.inReplyTo;
+        const inReplyTo =
+            typeof rawInReplyTo === 'string'
+                ? rawInReplyTo.trim().replace(/^<+|>+$/g, '') || null
+                : null;
+        const rawReferences = hasOwnField(msg, 'References')
+            ? msg.References
+            : msg.references;
+        const references = Array.isArray(rawReferences)
+            ? rawReferences
+                  .map((value: any) =>
+                      typeof value === 'string'
+                          ? value.trim().replace(/^<+|>+$/g, '')
+                          : ''
+                  )
+                  .filter(Boolean)
+            : [];
+        let expirationTime = Number(msg.ExpirationTime ?? 0) || 0;
+        if (expiresIn) {
+            const parsed = new Date(expiresIn);
+            if (!Number.isNaN(parsed.getTime())) {
+                expirationTime = Math.floor(parsed.getTime() / 1000);
+            }
+        } else if (hasOwnField(msg, 'OrigamiExpiresIn')) {
+            expirationTime = 0;
+        }
+        await invoke('save_composer_draft', {
+            id,
+            draft: {
+                accountId,
+                draft: {
+                    to: fmt(msg.ToList),
+                    cc: fmt(msg.CCList),
+                    bcc: fmt(msg.BCCList),
+                    subject: msg.Subject ?? '',
+                    html: typeof msg.Body === 'string' ? msg.Body : '',
+                    composeMode: msg.MIMEType === 'text/plain' ? 'plain' : 'rich',
+                    flags: Number(msg.Flags ?? 0) || 0,
+                    password,
+                    passwordHint,
+                    expirationTime,
+                    expiresIn,
+                },
+                attachments: (state.composerAttachments.get(id) ?? []).map((a) => ({
+                    name: a.name,
+                    mime: a.mime,
+                    dataBase64: a.dataBase64,
+                    contentId: a.contentId || null,
+                    contentDisposition: a.contentId ? 'inline' : 'attachment',
+                })),
+                threading: {
+                    inReplyTo,
+                    references,
+                },
+            },
+        });
+        scheduleComposerDraftSync(id);
+        return true;
+    } catch (e) {
+        logRoute(`save_composer_draft failed ${String(e)}`);
+        return false;
+    }
+}
+
+async function restoreDraftFromSnapshot(
+    snapshot: PendingSentSnapshot,
+    entryId: number
+): Promise<string | null> {
+    try {
+        const state = await loadState();
+        const baseId = String(snapshot.message?.ID ?? `draft-${entryId}`);
+        const id = `${baseId}-failed-${entryId}`;
+        if (state.localDrafts.has(id)) return id;
+        const existingRecord = await findPersistedDraftRecord(state, id).catch(() => null);
+        if (existingRecord) {
+            cachePersistedDraftRecord(state, existingRecord);
+            return id;
+        }
+        const restored = {
+            ...snapshot.message,
+            ID: id,
+            ConversationID: normalizeDraftConversationId(id, null),
+            ParsedHeaders: { 'x-origami-plain': '1' },
+        };
+        const restoredAttachments = (snapshot.attachments ?? []).map(
+            (attachment, index) => ({
+                ...attachment,
+                id: `origami-att-${id}-${index}`,
+            })
+        );
+        const previousMetadata = Array.isArray(restored.Attachments)
+            ? restored.Attachments
+            : [];
+        const restoredMetadata = restoredAttachments.map((attachment, index) => ({
+            ...(previousMetadata[index] ?? {}),
+            ID: attachment.id,
+            Disposition: attachment.contentId ? 'inline' : 'attachment',
+            Name: attachment.name,
+            MIMEType: attachment.mime,
+            Size: attachment.size,
+            MessageID: id,
+            ConversationID: restored.ConversationID,
+        }));
+        restored.Attachments = restoredMetadata;
+        restored.AttachmentsMetadata = restoredMetadata;
+        restored.NumAttachments = restoredAttachments.length;
+        state.localDrafts.set(id, restored);
+        state.composerAttachments.set(id, restoredAttachments);
+        const saved = await persistComposerDraft(state, id, restored);
+        if (!saved) {
+            state.localDrafts.delete(id);
+            state.composerAttachments.delete(id);
+            return null;
+        }
+        queueDraftListEvent(EVENT_ACTION_UPDATE_FLAGS, draftListEventMessage(state, restored));
+        notifyOrigamiMailboxChanged();
+        return id;
+    } catch (error) {
+        logRoute(`restore failed send draft failed ${String(error)}`);
+        return null;
+    }
+}
+
+async function applySnapshotOutcome(snapshot: PendingSentSnapshot, outcome: PendingSendOutcome) {
+    if (outcome.delivered || !outcome.terminal) return;
+    await restoreDraftFromSnapshot(snapshot, 0);
+}
+
+function normalizeThreadingId(value: unknown): string {
+    return typeof value === 'string' ? value.trim().replace(/^<+|>+$/g, '') : '';
+}
+
+async function resolveParentThreading(
+    state: BridgeState,
+    parentId: unknown,
+    action: unknown
+): Promise<{ inReplyTo: string; references: string[] } | null> {
+    if (typeof parentId !== 'string' || !parentId.trim()) return null;
+    // MESSAGE_ACTIONS.FORWARD = 2; forwards keep the reference body but must
+    // not thread the new message as a reply.
+    if (Number(action) === 2) return null;
+    const parent = parentId.trim();
+    let env = state.envelopeById.get(parent);
+    if (!env) {
+        env = [...state.envelopeById.values()].find(
+            (candidate) =>
+                (candidate.threadId ?? candidate.id) === parent ||
+                normalizeMessageIdKey(candidate.messageId) === normalizeMessageIdKey(parent)
+        );
+    }
+    let headers: any = {};
+    if (env?.sources?.length) {
+        try {
+            headers = (await invoke('get_message_any', { sources: env.sources }))?.headers ?? {};
+        } catch {
+            headers = {};
+        }
+    }
+    const parentMessageId =
+        normalizeThreadingId(headers.messageId) ||
+        normalizeThreadingId(env?.messageId) ||
+        (!env && parent.includes('@') ? normalizeThreadingId(parent) : '');
+    if (!parentMessageId) return null;
+    const references: string[] = [];
+    const seen = new Set<string>();
+    const addReference = (value: unknown) => {
+        const id = normalizeThreadingId(value);
+        if (!id) return;
+        const key = id.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        references.push(id);
+    };
+    if (Array.isArray(headers.inReplyTo)) {
+        for (const reference of headers.inReplyTo) addReference(reference);
+    }
+    if (Array.isArray(headers.references)) {
+        for (const reference of headers.references) addReference(reference);
+    }
+    addReference(parentMessageId);
+    return { inReplyTo: parentMessageId, references };
+}
+
+function normalizeMessageIdKey(value: unknown): string {
+    return typeof value === 'string'
+        ? value.trim().replace(/^<+|>+$/g, '').toLowerCase()
+        : '';
+}
+
+function normalizeDraftOptionFields(msg: any, stored: any) {
+    const next = { ...stored };
+    if (hasOwnField(msg, 'OrigamiPassword')) {
+        if (typeof msg.OrigamiPassword === 'string' && msg.OrigamiPassword) {
+            next.OrigamiPassword = msg.OrigamiPassword;
+        } else {
+            delete next.OrigamiPassword;
+            delete next.Password;
+        }
+    } else if (hasOwnField(msg, 'Password')) {
+        if (typeof msg.Password === 'string' && msg.Password) {
+            next.OrigamiPassword = msg.Password;
+        } else {
+            delete next.OrigamiPassword;
+            delete next.Password;
+        }
+    }
+    if (hasOwnField(msg, 'OrigamiPasswordHint')) {
+        if (typeof msg.OrigamiPasswordHint === 'string' && msg.OrigamiPasswordHint) {
+            next.OrigamiPasswordHint = msg.OrigamiPasswordHint;
+        } else {
+            delete next.OrigamiPasswordHint;
+            delete next.PasswordHint;
+        }
+    } else if (hasOwnField(msg, 'PasswordHint')) {
+        if (typeof msg.PasswordHint === 'string' && msg.PasswordHint) {
+            next.OrigamiPasswordHint = msg.PasswordHint;
+        } else {
+            delete next.OrigamiPasswordHint;
+            delete next.PasswordHint;
+        }
+    }
+    if (hasOwnField(msg, 'OrigamiExpiresIn')) {
+        if (msg.OrigamiExpiresIn) {
+            next.OrigamiExpiresIn = msg.OrigamiExpiresIn;
+            const parsed = new Date(msg.OrigamiExpiresIn);
+            if (!Number.isNaN(parsed.getTime())) {
+                next.ExpirationTime = Math.floor(parsed.getTime() / 1000);
+            }
+        } else {
+            delete next.OrigamiExpiresIn;
+            delete next.ExpirationTime;
+        }
+    } else if (hasOwnField(msg, 'ExpirationTime') && !Number(msg.ExpirationTime ?? 0)) {
+        delete next.OrigamiExpiresIn;
+        delete next.ExpirationTime;
+    }
+    return next;
 }
 
 function draftListEventMessage(state: BridgeState, stored: any) {
@@ -3160,10 +4537,15 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                     Object.entries(state.labelAssignments).map(([key, value]) => [key, [...value]])
                 );
                 const set = new Set(state.labelAssignments[labelId] ?? []);
+                const tokens = localLabelAssignmentTokens(
+                    state,
+                    ids,
+                    path.includes('/conversations/') ? 'conversations' : 'messages'
+                );
                 if (path.endsWith('/unlabel')) {
-                    for (const id of ids) set.delete(id);
+                    for (const token of tokens) set.delete(token);
                 } else {
-                    for (const id of ids) set.add(id);
+                    for (const token of tokens) set.add(token);
                 }
                 state.labelAssignments[labelId] = [...set];
                 setOrigamiPref('label-assignments', state.labelAssignments);
@@ -3181,8 +4563,82 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     if (path.includes('mail/v4/incomingdefaults') && method === 'GET') {
         return { IncomingDefaults: [], Total: 0 };
     }
-    if (path.includes('contacts/v4/contacts/emails') && method === 'GET') {
-        return { ContactEmails: [], Total: 0 };
+    if (
+        path.endsWith('contacts/v4/contacts/emails') ||
+        path.includes('contacts/v4/contacts/emails?')
+    ) {
+        if (method === 'GET') {
+            const saved = loadOrigamiAddressBook();
+            const correspondents: any[] =
+                (await invoke('list_correspondents', { limit: 1000 }).catch(() => [])) ?? [];
+            const map = new Map<
+                string,
+                {
+                    ID: string;
+                    Email: string;
+                    Name: string;
+                    Type: string[];
+                    Defaults: number;
+                    Order: number;
+                    ContactID: string;
+                    LabelIDs: string[];
+                    LastUsedTime: number;
+                }
+            >();
+            for (const person of Array.isArray(correspondents) ? correspondents : []) {
+                const email = String(person?.addr ?? '').trim();
+                if (!email) continue;
+                const key = email.toLowerCase();
+                const lastSeen = Number(person?.lastSeen ?? person?.last_seen ?? 0);
+                const sent = Number(person?.sentCount ?? person?.sent_count ?? 0);
+                map.set(key, {
+                    ID: `origami-correspondent-${key}`,
+                    Email: email,
+                    Name: String(person?.name || email),
+                    Type: ['other'],
+                    Defaults: 0,
+                    Order: 0,
+                    ContactID: `origami-correspondent-${key}`,
+                    LabelIDs: [],
+                    LastUsedTime: Number.isFinite(lastSeen) && lastSeen > 0 ? lastSeen : sent,
+                });
+            }
+            for (const contact of saved) {
+                const email = String(contact.addr ?? '').trim();
+                if (!email) continue;
+                const key = email.toLowerCase();
+                const existing = map.get(key);
+                map.set(key, {
+                    ID: existing?.ID ?? `origami-contact-${key}`,
+                    Email: email,
+                    Name: String(contact.name || existing?.Name || email),
+                    Type: existing?.Type ?? ['other'],
+                    Defaults: existing?.Defaults ?? 0,
+                    Order: 0,
+                    ContactID: existing?.ContactID ?? `origami-contact-${key}`,
+                    LabelIDs: existing?.LabelIDs ?? [],
+                    LastUsedTime: existing?.LastUsedTime ?? 0,
+                });
+            }
+            const emailFilter = String(query.get('Email') ?? '').trim().toLowerCase();
+            const rows = [...map.values()].filter(
+                (row) => !emailFilter || row.Email.toLowerCase() === emailFilter
+            );
+            const total = rows.length;
+            const rawPage = Number(query.get('Page') ?? 0);
+            const rawPageSize = Number(query.get('PageSize') ?? 1000);
+            const page = Number.isFinite(rawPage) ? Math.max(0, Math.floor(rawPage)) : 0;
+            const pageSize =
+                Number.isFinite(rawPageSize) && rawPageSize > 0
+                    ? Math.min(1000, Math.floor(rawPageSize))
+                    : 1000;
+            const start = page * pageSize;
+            const ContactEmails = rows
+                .slice(start, start + pageSize)
+                .map((row, index) => ({ ...row, Order: start + index }));
+            return { ContactEmails, Total: total };
+        }
+        return {};
     }
     if (path.includes('calendar/v1/timezones') && method === 'GET') {
         return { TimeZones: [{ Timezone: 'UTC' }, { Timezone: 'Europe/Paris' }] };
@@ -3445,7 +4901,11 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             }
             return { Message: undefined };
         }
-        return { Message: await messageFromEnvelope(state, env) };
+        const message = await messageFromEnvelope(state, env);
+        if (message?.ID && message.ID !== id) {
+            return { Message: { ...message, ID: id } };
+        }
+        return { Message: message };
     }
 
     // Conversation list. Proton sends Page zero-based and batches follow-up
@@ -3456,7 +4916,13 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         const keyword = query.get('Keyword');
         const { labelId, categoryId, unreadOnly, readOnly, attachmentsOnly, starredOnly, pageSize, page } =
             parseListQuery(query);
-        const filters = { unreadOnly, readOnly, attachmentsOnly, starredOnly, categoryId };
+        const filters = {
+            unreadOnly,
+            readOnly,
+            attachmentsOnly,
+            starredOnly: starredOnly || labelId === STARRED_ID,
+            categoryId,
+        };
         let envs: OrigamiEnvelope[];
         let total: number;
         if (keyword) {
@@ -3477,7 +4943,6 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             total = typeof count === 'number' ? count : envs.length;
         } else if (
             labelId.startsWith('origami-label:') ||
-            labelId === STARRED_ID ||
             labelId === SYSTEM_LABELS.Drafts.id ||
             labelId === ALL_DRAFTS_ID
         ) {
@@ -3505,7 +4970,13 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         const keyword = query.get('Keyword');
         const { labelId, categoryId, unreadOnly, readOnly, attachmentsOnly, starredOnly, pageSize, page } =
             parseListQuery(query);
-        const filters = { unreadOnly, readOnly, attachmentsOnly, starredOnly, categoryId };
+        const filters = {
+            unreadOnly,
+            readOnly,
+            attachmentsOnly,
+            starredOnly: starredOnly || labelId === STARRED_ID,
+            categoryId,
+        };
         let envs: OrigamiEnvelope[];
         let total: number;
         if (keyword) {
@@ -3526,7 +4997,6 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             total = typeof count === 'number' ? count : envs.length;
         } else if (
             labelId.startsWith('origami-label:') ||
-            labelId === STARRED_ID ||
             labelId === SYSTEM_LABELS.Drafts.id ||
             labelId === ALL_DRAFTS_ID
         ) {
@@ -3539,7 +5009,10 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             total = Math.max(await totalForListLabel(state, labelId, filters), envs.length);
         }
         const slice = envs.slice(0, pageSize);
-        const messages = await Promise.all(slice.map((e) => messageFromEnvelope(state, e)));
+        for (const env of slice) state.envelopeById.set(env.id, env);
+        const messages = await Promise.all(
+            slice.map((e) => messageFromEnvelope(state, e, { adoptDraft: false }))
+        );
         const lastMessage = messages[messages.length - 1];
         if (lastMessage) {
             if (anchorNextPages.size > 500) anchorNextPages.clear();
@@ -3711,7 +5184,11 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         const labelID: string | undefined = body?.LabelID ?? body?.CurrentLabelID;
         // Draft deletes are handled by the drafts section below when
         // every ID is a local draft; fall through in that case.
-        const allLocalDrafts = kind === 'messages' && action === 'delete' && ids.length > 0 && ids.every((i) => state.localDrafts.has(i));
+        const allLocalDrafts =
+            kind === 'messages' &&
+            action === 'delete' &&
+            ids.length > 0 &&
+            ids.every((i) => state.localDrafts.has(resolveDraftTargetId(String(i))));
         if (!allLocalDrafts) {
             const envs = resolveEnvelopes(ids);
             const snapshots = snapshotEnvelopes(envs);
@@ -3820,38 +5297,16 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     // arrive plaintext (patched prepareAndEncryptBody); persist via
     // Origami's save_composer_draft and keep an in-memory copy so the
     // composer store can re-read the message by its server ID.
-    const persistDraft = async (id: string, msg: any) => {
-        try {
-            const fmt = (list: any[]) =>
-                (list ?? []).map((r: any) => (typeof r === 'string' ? r : r.Address ?? '')).filter(Boolean).join(', ');
-            await invoke('save_composer_draft', {
-                id,
-                draft: {
-                    accountId: msg.AddressID ?? primaryAccount(state).dbId,
-                    draft: {
-                        to: fmt(msg.ToList),
-                        cc: fmt(msg.CCList),
-                        bcc: fmt(msg.BCCList),
-                        subject: msg.Subject ?? '',
-                        html: typeof msg.Body === 'string' ? msg.Body : '',
-                        composeMode: msg.MIMEType === 'text/plain' ? 'plain' : 'rich',
-                    },
-                    attachments: (state.composerAttachments.get(id) ?? []).map((a) => ({
-                        name: a.name,
-                        mime: a.mime,
-                        dataBase64: a.dataBase64,
-                        contentId: a.contentId || null,
-                    })),
-                },
-            });
-        } catch (e) {
-            logRoute(`save_composer_draft failed ${String(e)}`);
-        }
-    };
+    const persistDraft = (id: string, msg: any) => persistComposerDraft(state, id, msg);
     if (path === 'mail/v4/messages' && method === 'POST') {
         const msg = body?.Message ?? {};
         const id = msg.ID || `draft-${Date.now()}`;
-        const stored = {
+        const parentThreading = await resolveParentThreading(
+            state,
+            body?.ParentID,
+            body?.Action
+        );
+        const baseStored = {
             ...msg,
             ID: id,
             ConversationID: normalizeDraftConversationId(id, msg.ConversationID),
@@ -3860,7 +5315,14 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             ParsedHeaders: { 'x-origami-plain': '1' },
             Attachments: msg.Attachments ?? [],
             NumAttachments: (msg.Attachments ?? []).length,
+            ...(parentThreading && !normalizeThreadingId(msg.InReplyTo)
+                ? {
+                      InReplyTo: parentThreading.inReplyTo,
+                      References: parentThreading.references,
+                  }
+                : {}),
         };
+        const stored = normalizeDraftOptionFields(msg, baseStored);
         state.localDrafts.set(id, stored);
         await persistDraft(id, stored);
         queueDraftListEvent(EVENT_ACTION_UPDATE_FLAGS, draftListEventMessage(state, stored));
@@ -3869,14 +5331,17 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     }
     if (path === 'mail/v4/messages/delete' && method === 'PUT') {
         const ids: string[] = body?.IDs ?? [];
-        for (const draftId of ids) {
+        const targetIds = ids.map((draftId) => resolveDraftTargetId(String(draftId)));
+        for (const draftId of targetIds) {
+            cancelComposerDraftSync(draftId);
             state.localDrafts.delete(draftId);
             state.composerAttachments.delete(draftId);
             state.envelopeById.delete(draftId);
+            forgetAdoptedRemoteDraftsForTarget(draftId);
             queueDraftListEvent(EVENT_ACTION_DELETE, { ID: draftId });
         }
         try {
-            for (const draftId of ids) await invoke('delete_composer_draft', { id: draftId });
+            for (const draftId of targetIds) await invoke('delete_composer_draft', { id: draftId });
         } catch {
             // fixture mode: nothing persisted
         }
@@ -3887,7 +5352,8 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     // the stored plaintext draft is sent through Origami's Rust layer).
     const sendMatch = path.match(/mail\/v4\/messages\/([^/]+)$/);
     if (sendMatch && method === 'POST') {
-        const id = decodeURIComponent(sendMatch[1]);
+        const requestedId = decodeURIComponent(sendMatch[1]);
+        const id = resolveDraftTargetId(requestedId);
         let draft = state.localDrafts.get(id);
         let attachments = state.composerAttachments.get(id) ?? [];
         if (!draft) {
@@ -3904,9 +5370,41 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
         const addrs = (list: any[]) =>
             (list ?? []).map((r: any) => (typeof r === 'string' ? r : r.Address ?? '')).filter(Boolean);
         const isPlain = draft.MIMEType === 'text/plain';
-        const body = typeof draft.Body === 'string' ? draft.Body : '';
+        const draftBody = typeof draft.Body === 'string' ? draft.Body : '';
+        const flags = Number(draft.Flags ?? 0) || 0;
+        const passwordSet =
+            (flags & 4) !== 0 ||
+            Boolean(draft.Password) ||
+            Boolean(draft.OrigamiPassword) ||
+            Boolean(draft.PasswordHint) ||
+            Boolean(draft.OrigamiPasswordHint);
+        const unsupported: string[] = [];
+        if (passwordSet) unsupported.push('password protection / external encryption');
+        if ((flags & 65536) !== 0) unsupported.push('read receipts');
+        if ((flags & 131072) !== 0) unsupported.push('attaching your public key');
+        if (
+            Number(body?.ExpiresIn ?? 0) > 0 ||
+            Number(draft.ExpirationTime ?? 0) > 0 ||
+            Boolean(draft.OrigamiExpiresIn)
+        ) {
+            unsupported.push('message expiration');
+        }
+        if (unsupported.length > 0) {
+            return {
+                __origamiHttpStatus: 422,
+                Code: 2001,
+                Error: `Origami cannot send ${unsupported.join(', ')} yet. Remove these options and try again.`,
+            };
+        }
+        const senderAddress = String(
+            draft.Sender?.Address ?? primaryAccount(state).email
+        ).toLowerCase();
+        const sendingAccount =
+            state.accounts.find((account) => account.email.toLowerCase() === senderAddress) ??
+            primaryAccount(state);
+        let sendResult: any = null;
         try {
-            await invoke('send_message', {
+            sendResult = await invoke('send_message', {
                 draft: {
                     fromName: draft.Sender?.Name ?? null,
                     fromAddr: draft.Sender?.Address ?? primaryAccount(state).email,
@@ -3914,10 +5412,14 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                     cc: addrs(draft.CCList),
                     bcc: addrs(draft.BCCList),
                     subject: draft.Subject ?? '',
-                    html: isPlain ? '' : body,
-                    text: isPlain ? body : null,
-                    inReplyTo: null,
-                    references: [],
+                    html: isPlain ? '' : draftBody,
+                    text: isPlain ? draftBody : null,
+                    inReplyTo: normalizeThreadingId(draft.InReplyTo) || null,
+                    references: Array.isArray(draft.References)
+                        ? draft.References
+                              .map((value: any) => normalizeThreadingId(value))
+                              .filter(Boolean)
+                        : [],
                     attachments: attachments.map((a) => ({
                         name: a.name,
                         mime: a.mime,
@@ -3932,14 +5434,38 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             logRoute(`send_message failed ${message}`);
             return { __origamiHttpStatus: 422, Code: 2001, Error: message };
         }
-        try {
-            await invoke('delete_composer_draft', { id });
-        } catch (e) {
-            logRoute(`delete_composer_draft failed ${String(e)}`);
+        rememberRecipientsInAddressBook([draft.ToList, draft.CCList, draft.BCCList]);
+        const pendingSnapshot: PendingSentSnapshot = {
+            message: { ...draft },
+            attachments: (attachments ?? []).map((attachment) => ({ ...attachment })),
+            accountId: sendingAccount.id,
+        };
+        const entryId = Number(sendResult?.entryId);
+        let keepDraftOnFailure = false;
+        if (Number.isFinite(entryId) && entryId > 0) {
+            const snapshotSaved = await registerPendingSnapshot(entryId, pendingSnapshot);
+            if (!snapshotSaved) {
+                // The send is already queued, but the only recoverable copy
+                // would not be durable. Keep the composer draft rather than
+                // deleting it and risking data loss on a later failure.
+                keepDraftOnFailure = true;
+                logRoute(`send snapshot not durable for entry ${entryId}; kept draft ${id}`);
+            }
+        } else {
+            legacyPendingSentDrafts.set(sendingAccount.id, pendingSnapshot);
         }
-        state.localDrafts.delete(id);
-        state.composerAttachments.delete(id);
-        state.envelopeById.delete(id);
+        if (!keepDraftOnFailure) {
+            cancelComposerDraftSync(id);
+            try {
+                await invoke('delete_composer_draft', { id });
+            } catch (e) {
+                logRoute(`delete_composer_draft failed ${String(e)}`);
+            }
+            state.localDrafts.delete(id);
+            state.composerAttachments.delete(id);
+            state.envelopeById.delete(id);
+            forgetAdoptedRemoteDraftsForTarget(id);
+        }
         notifyOrigamiMailboxChanged();
         return {
             Sent: {
@@ -3951,10 +5477,15 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
     }
     const draftUpdateMatch = path.match(/mail\/v4\/messages\/([^/]+)$/);
     if (draftUpdateMatch && method === 'PUT') {
-        const id = decodeURIComponent(draftUpdateMatch[1]);
+        const requestedId = decodeURIComponent(draftUpdateMatch[1]);
+        const id = resolveDraftTargetId(requestedId);
         const msg = body?.Message ?? {};
         const previous = state.localDrafts.get(id);
-        const stored = {
+        const parentThreading =
+            body?.ParentID !== undefined
+                ? await resolveParentThreading(state, body.ParentID, body.Action)
+                : null;
+        const baseStored = {
             ...(previous ?? {}),
             ...msg,
             ID: id,
@@ -3963,7 +5494,14 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
                 msg.ConversationID ?? previous?.ConversationID
             ),
             ParsedHeaders: { 'x-origami-plain': '1' },
+            ...(parentThreading && !normalizeThreadingId(msg.InReplyTo)
+                ? {
+                      InReplyTo: parentThreading.inReplyTo,
+                      References: parentThreading.references,
+                  }
+                : {}),
         };
+        const stored = normalizeDraftOptionFields(msg, baseStored);
         state.localDrafts.set(id, stored);
         await persistDraft(id, stored);
         const listFieldsChanged =
@@ -3977,7 +5515,7 @@ async function handleRoute(method: string, path: string, query: URLSearchParams,
             queueDraftListEvent(EVENT_ACTION_UPDATE_FLAGS, draftListEventMessage(state, stored));
             notifyOrigamiMailboxChanged();
         }
-        return { Message: stored };
+        return { Message: id === requestedId ? stored : { ...stored, ID: requestedId } };
     }
 
     // Remaining mutations are Phase 2; acknowledge so the UI stays up.
@@ -4008,6 +5546,7 @@ let installed = false;
 export function installOrigamiAdapter() {
     if (installed || typeof window === 'undefined') return;
     installed = true;
+    startOrigamiSidecarEvents();
     applyOrigamiTheme(resolveOrigamiTheme());
     try {
         window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {

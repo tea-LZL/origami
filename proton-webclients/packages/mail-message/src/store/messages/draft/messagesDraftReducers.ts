@@ -43,6 +43,10 @@ export const openDraft = (
         if (!messageState.draftFlags) {
             messageState.draftFlags = {};
         }
+        const expirationUnix = messageState.data?.ExpirationTime;
+        if (!messageState.draftFlags.expiresIn && expirationUnix && expirationUnix > 0) {
+            messageState.draftFlags.expiresIn = new Date(expirationUnix * 1000);
+        }
         messageState.draftFlags = {
             ...messageState.draftFlags,
             openDraftFromUndo: fromUndo,

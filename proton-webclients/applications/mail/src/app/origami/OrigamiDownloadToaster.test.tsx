@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => {
         listeners,
         notify,
         start: vi.fn(),
+        retry: vi.fn(),
         stop: vi.fn(() => {
             state.current = null;
             notify();
@@ -29,6 +30,7 @@ vi.mock('./adapter', () => ({
     getOrigamiDownloadProgress: mocks.get,
     subscribeOrigamiDownloadProgress: mocks.subscribe,
     startOrigamiDownload: mocks.start,
+    retryOrigamiDownload: mocks.retry,
     stopOrigamiDownload: mocks.stop,
 }));
 
@@ -75,5 +77,21 @@ describe('OrigamiDownloadToaster', () => {
 
         expect(mocks.stop).toHaveBeenCalledTimes(1);
         expect(screen.queryByTestId('origami-download-toast')).toBeNull();
+    });
+
+    it('shows a persistent failed summary with retry and dismiss actions', () => {
+        mocks.state.current = { total: 100, downloaded: 98, remaining: 2, done: true, failed: 2 };
+        render(<OrigamiDownloadToaster />);
+
+        expect(screen.getByTestId('origami-download-toast')).toHaveTextContent(
+            'Some messages could not be downloaded'
+        );
+        expect(screen.getByTestId('origami-download-count')).toHaveTextContent(
+            '2 messages could not be cached'
+        );
+        fireEvent.click(screen.getByTestId('origami-download-toast:retry'));
+        expect(mocks.retry).toHaveBeenCalledTimes(1);
+        fireEvent.click(screen.getByTestId('origami-download-toast:dismiss'));
+        expect(mocks.stop).toHaveBeenCalledTimes(1);
     });
 });

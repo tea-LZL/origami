@@ -64,6 +64,15 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             opt(args, "unreadOnly"),
         )
         .await),
+        "get_envelopes_by_ids" => {
+            ok(commands::get_envelopes_by_ids_impl(state, req(args, "ids")?).await)
+        }
+        "count_envelopes_by_ids" => {
+            ok(commands::count_envelopes_by_ids_impl(state, req(args, "ids")?).await)
+        }
+        "resolve_legacy_label_threads" => {
+            ok(commands::resolve_legacy_label_threads_impl(state, req(args, "threadIds")?).await)
+        }
         "list_label_envelopes" => ok(commands::list_label_envelopes_impl(
             state,
             req(args, "folderIds")?,
@@ -170,10 +179,29 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
         )),
         "list_composer_drafts" => ok(commands::list_composer_drafts_impl(state)),
         "list_composer_draft_summaries" => ok(commands::list_composer_draft_summaries_impl(state)),
+        "sync_composer_draft" => {
+            ok(commands::sync_composer_draft_impl(state, req(args, "id")?).await)
+        }
+        "adopt_server_draft" => ok(commands::adopt_server_draft_impl(
+            state,
+            req(args, "folderId")?,
+            req(args, "serverUid")?,
+        )
+        .await),
         "delete_composer_draft" => {
             ok(commands::delete_composer_draft_impl(state, req(args, "id")?).await)
         }
         "send_message" => ok(commands::send_message_impl(state, req(args, "draft")?).await),
+        "save_send_snapshot" => ok(commands::save_send_snapshot_impl(
+            state,
+            req(args, "entryId")?,
+            req(args, "snapshot")?,
+        )),
+        "list_send_snapshots" => ok(commands::list_send_snapshots_impl(state)),
+        "delete_send_snapshot" => ok(commands::delete_send_snapshot_impl(
+            state,
+            req(args, "entryId")?,
+        )),
         "store_flags" => ok(commands::store_flags_impl(
             state,
             req(args, "folderId")?,
@@ -279,7 +307,13 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
             req(args, "accountId")?,
         )),
         "sync_now" => ok(commands::sync_now_impl(state, opt(args, "accountId")).await),
-        "retry_outbox" => ok(commands::retry_outbox_impl(state, req(args, "accountId")?).await),
+        "retry_outbox" => {
+            let entry_id = args.get("entryId").and_then(Value::as_i64);
+            ok(commands::retry_outbox_impl(state, req(args, "accountId")?, entry_id).await)
+        }
+        "list_outbox" => ok(commands::list_outbox_impl(state, req(args, "accountId")?)),
+        "reopen_outbox_entry" => ok(commands::reopen_outbox_entry_impl(state, req(args, "id")?)),
+        "discard_outbox_entry" => ok(commands::discard_outbox_entry_impl(state, req(args, "id")?)),
         "create_folder" => {
             ok(
                 commands::create_folder_impl(state, req(args, "accountId")?, req(args, "name")?)
@@ -309,6 +343,20 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
     }
 }
 
+fn sync_event_payload(
+    event: Result<origami_core::sync::SyncEvent, tokio::sync::broadcast::error::RecvError>,
+) -> Option<Value> {
+    match event {
+        Ok(event) => Some(json!({"event": "sync-event", "payload": event})),
+        // The renderer missed events while stdout was busy. Tell it to do a
+        // full refresh instead of silently dropping updates.
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            Some(json!({"event": "sync-event", "payload": {"type": "resync"}}))
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -323,12 +371,24 @@ async fn main() {
     tauri::async_runtime::set(tokio::runtime::Handle::current());
 
     let state = Arc::new(AppState::new().expect("failed to initialize Origami state"));
+    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    // Forward core sync/send/outbox events to the Electron shell so the
+    // renderer can refresh lists/counters and surface send failures live.
+    let mut sync_events = state.engine.subscribe();
+    let event_stdout = stdout.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(payload) = sync_event_payload(sync_events.recv().await) {
+            let line = encode_response(&payload);
+            let mut out = event_stdout.lock().await;
+            let _ = out.write_all(format!("{line}\n").as_bytes()).await;
+            let _ = out.flush().await;
+        }
+    });
     state.spawn_sync_loops();
     state.ensure_prefetch_workers();
 
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
-    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim();
         if line.is_empty() {
@@ -367,6 +427,35 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_event_line_serializes_send_finish_metadata() {
+        let event = origami_core::sync::SyncEvent::SendFinished {
+            account_id: "acc".into(),
+            entry_id: Some(7),
+            delivered: false,
+            terminal: true,
+            error: Some("Connection refused".into()),
+        };
+        let line = encode_response(&json!({"event": "sync-event", "payload": event}));
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["event"], "sync-event");
+        assert_eq!(parsed["payload"]["type"], "sendFinished");
+        assert_eq!(parsed["payload"]["entryId"], 7);
+        assert_eq!(parsed["payload"]["terminal"], true);
+        assert_eq!(parsed["payload"]["delivered"], false);
+    }
+
+    #[test]
+    fn lagged_sync_event_maps_to_resync_payload() {
+        let payload = sync_event_payload(Err(tokio::sync::broadcast::error::RecvError::Lagged(3)))
+            .expect("lagged event should emit resync");
+        assert_eq!(payload["event"], "sync-event");
+        assert_eq!(payload["payload"]["type"], "resync");
+        assert!(
+            sync_event_payload(Err(tokio::sync::broadcast::error::RecvError::Closed)).is_none()
+        );
+    }
 
     #[test]
     fn response_line_escapes_unicode_line_separators() {

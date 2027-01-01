@@ -435,6 +435,87 @@ pub async fn list_envelopes_impl(
     .map_err(err)
 }
 
+#[tauri::command]
+pub async fn get_envelopes_by_ids(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> CmdResult<Vec<Envelope>> {
+    get_envelopes_by_ids_impl(state.inner(), ids).await
+}
+
+pub async fn get_envelopes_by_ids_impl(
+    state: &AppState,
+    ids: Vec<String>,
+) -> CmdResult<Vec<Envelope>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.get_envelopes_by_ids(&ids))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvelopeCountDto {
+    total: u32,
+    unread: u32,
+}
+
+#[tauri::command]
+pub async fn count_envelopes_by_ids(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> CmdResult<EnvelopeCountDto> {
+    count_envelopes_by_ids_impl(state.inner(), ids).await
+}
+
+pub async fn count_envelopes_by_ids_impl(
+    state: &AppState,
+    ids: Vec<String>,
+) -> CmdResult<EnvelopeCountDto> {
+    let store = state.store.clone();
+    let (total, unread) =
+        tauri::async_runtime::spawn_blocking(move || store.count_envelopes_by_ids(&ids))
+            .await
+            .map_err(err)?
+            .map_err(err)?;
+    Ok(EnvelopeCountDto { total, unread })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyThreadAccountsDto {
+    thread_id: String,
+    account_db_ids: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn resolve_legacy_label_threads(
+    state: State<'_, AppState>,
+    thread_ids: Vec<String>,
+) -> CmdResult<Vec<LegacyThreadAccountsDto>> {
+    resolve_legacy_label_threads_impl(state.inner(), thread_ids).await
+}
+
+pub async fn resolve_legacy_label_threads_impl(
+    state: &AppState,
+    thread_ids: Vec<String>,
+) -> CmdResult<Vec<LegacyThreadAccountsDto>> {
+    let store = state.store.clone();
+    let rows =
+        tauri::async_runtime::spawn_blocking(move || store.thread_account_db_ids(&thread_ids))
+            .await
+            .map_err(err)?
+            .map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(thread_id, account_db_ids)| LegacyThreadAccountsDto {
+            thread_id,
+            account_db_ids,
+        })
+        .collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn list_label_envelopes_impl(
     state: &AppState,
@@ -1021,6 +1102,14 @@ pub async fn adopt_server_draft(
     folder_id: String,
     server_uid: u32,
 ) -> CmdResult<SavedComposerDraftDto> {
+    adopt_server_draft_impl(state.inner(), folder_id, server_uid).await
+}
+
+pub async fn adopt_server_draft_impl(
+    state: &AppState,
+    folder_id: String,
+    server_uid: u32,
+) -> CmdResult<SavedComposerDraftDto> {
     let (account_config_id, account_db_id, mailbox) =
         state.resolve_folder(&folder_id).map_err(err)?;
     if let Some((id, json)) = state
@@ -1050,7 +1139,7 @@ pub async fn adopt_server_draft(
         return Err("message is not a draft".into());
     }
 
-    let (hash, raw) = raw_message(&state, &folder_id, server_uid).await?;
+    let (hash, raw) = raw_message(state, &folder_id, server_uid).await?;
     let parsed = state
         .engine
         .cache_parsed_message(&folder_id, server_uid, &hash, &raw)
@@ -2277,6 +2366,10 @@ pub fn list_outbox(
     state: State<'_, AppState>,
     account_id: String,
 ) -> CmdResult<Vec<OutboxSummaryDto>> {
+    list_outbox_impl(state.inner(), account_id)
+}
+
+pub fn list_outbox_impl(state: &AppState, account_id: String) -> CmdResult<Vec<OutboxSummaryDto>> {
     let (_, account) = state.account(Some(&account_id)).map_err(err)?;
     let account_db_id = state
         .store
@@ -2348,12 +2441,20 @@ fn summarize_outbox_entry(entry: OutboxEntry) -> OutboxSummaryDto {
 /// Reopen a terminal-failed outbox op for another attempt (user action).
 #[tauri::command]
 pub fn reopen_outbox_entry(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    reopen_outbox_entry_impl(state.inner(), id)
+}
+
+pub fn reopen_outbox_entry_impl(state: &AppState, id: i64) -> CmdResult<()> {
     state.store.outbox_reopen(id).map_err(err)
 }
 
 /// Delete a terminal-failed outbox op (user action); pending ops are kept.
 #[tauri::command]
 pub fn discard_outbox_entry(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    discard_outbox_entry_impl(state.inner(), id)
+}
+
+pub fn discard_outbox_entry_impl(state: &AppState, id: i64) -> CmdResult<()> {
     state.store.outbox_discard_failed(id).map_err(err)
 }
 
@@ -2447,21 +2548,57 @@ fn dropped_file_mime(path: &Path) -> &'static str {
 }
 
 #[tauri::command]
-pub async fn retry_outbox(state: State<'_, AppState>, account_id: String) -> CmdResult<()> {
-    retry_outbox_impl(state.inner(), account_id).await
+pub async fn retry_outbox(
+    state: State<'_, AppState>,
+    account_id: String,
+    entry_id: Option<i64>,
+) -> CmdResult<()> {
+    retry_outbox_impl(state.inner(), account_id, entry_id).await
 }
 
-pub async fn retry_outbox_impl(state: &AppState, account_id: String) -> CmdResult<()> {
-    let (_, account) = state.account(Some(&account_id)).map_err(err)?;
+pub async fn retry_outbox_impl(
+    state: &AppState,
+    account_id: String,
+    entry_id: Option<i64>,
+) -> CmdResult<()> {
+    let (account_config_id, account) = state.account(Some(&account_id)).map_err(err)?;
     // "Retry now" only flushes the queue; a full convergence sync would rescan
     // every folder before replaying the same ops. Per-op failures are persisted
     // on the outbox rows, so the list reload reflects them.
-    let backend = state.backend(&account_id).await.map_err(err)?;
-    state
+    let backend = state.backend(&account_config_id).await.map_err(err)?;
+    if let Some(id) = entry_id {
+        let _ = state
+            .store
+            .upsert_account(&account_config_id, &account.name, &account.email)
+            .map_err(err)?;
+        // Reopen only after the account backend exists, and only when the row
+        // belongs to this account; a connection/config error must leave the row
+        // in its failed state so the UI keeps showing it.
+        let reopened = state
+            .store
+            .outbox_reopen_for_account(id, &account_config_id)
+            .map_err(err)?;
+        if !reopened {
+            return Err(format!(
+                "outbox entry {id} does not belong to account `{account_config_id}`"
+            ));
+        }
+    }
+    if let Err(error) = state
         .engine
-        .replay_outbox_now(&backend, &account_id, &account)
+        .replay_outbox_now(&backend, &account_config_id, &account)
         .await
-        .map_err(err)?;
+    {
+        if let Some(id) = entry_id {
+            let message = error.to_string();
+            if origami_core::sync::outbox_failure_is_terminal(&error, 1) {
+                let _ = state.store.outbox_fail_permanent(id, &message);
+            } else {
+                let _ = state.store.outbox_mark_failed(id, &message);
+            }
+        }
+        return Err(err(error));
+    }
     Ok(())
 }
 
@@ -3455,6 +3592,83 @@ pub fn save_composer_draft_impl(
         .map_err(err)
 }
 
+/// Persist a composer snapshot for a queued send entry so a terminal failure
+/// can restore the draft/attachments after a renderer or app restart.
+#[tauri::command]
+pub fn save_send_snapshot(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    snapshot: serde_json::Value,
+) -> CmdResult<()> {
+    save_send_snapshot_impl(state.inner(), entry_id, snapshot)
+}
+
+pub fn save_send_snapshot_impl(
+    state: &AppState,
+    entry_id: i64,
+    snapshot: serde_json::Value,
+) -> CmdResult<()> {
+    state
+        .store
+        .save_send_snapshot(entry_id, &serde_json::to_string(&snapshot).map_err(err)?)
+        .map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendSnapshotDto {
+    entry_id: i64,
+    snapshot: serde_json::Value,
+}
+
+#[tauri::command]
+pub fn list_send_snapshots(state: State<'_, AppState>) -> CmdResult<Vec<SendSnapshotDto>> {
+    list_send_snapshots_impl(state.inner())
+}
+
+pub fn list_send_snapshots_impl(state: &AppState) -> CmdResult<Vec<SendSnapshotDto>> {
+    // Keep snapshot lifecycle authoritative in Rust, then apply a privacy age
+    // bound to snapshots that hold plaintext attachments/password fields.
+    let _ = state.store.delete_orphan_send_snapshots();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    const SNAPSHOT_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+    let _ = state
+        .store
+        .prune_send_snapshots_before(now.saturating_sub(SNAPSHOT_RETENTION_SECS));
+    let rows = state.store.list_send_snapshots().map_err(err)?;
+    let mut snapshots = Vec::new();
+    for (entry_id, json) in rows {
+        match serde_json::from_str::<serde_json::Value>(&json) {
+            Ok(snapshot)
+                if snapshot
+                    .get("message")
+                    .map(|message| message.is_object())
+                    .unwrap_or(false) =>
+            {
+                snapshots.push(SendSnapshotDto { entry_id, snapshot })
+            }
+            _ => {
+                // A corrupt/wrong-shaped row can never be restored; prune it
+                // instead of leaving un-cleanable attachment/password data.
+                let _ = state.store.delete_send_snapshot(entry_id);
+            }
+        }
+    }
+    Ok(snapshots)
+}
+
+#[tauri::command]
+pub fn delete_send_snapshot(state: State<'_, AppState>, entry_id: i64) -> CmdResult<()> {
+    delete_send_snapshot_impl(state.inner(), entry_id)
+}
+
+pub fn delete_send_snapshot_impl(state: &AppState, entry_id: i64) -> CmdResult<()> {
+    state.store.delete_send_snapshot(entry_id).map_err(err)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedComposerDraftDto {
@@ -3639,6 +3853,12 @@ fn draft_recipients(value: &str) -> Vec<String> {
 
 #[tauri::command]
 pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    sync_composer_draft_impl(state.inner(), id).await
+}
+
+pub async fn sync_composer_draft_impl(state: &AppState, id: String) -> CmdResult<()> {
+    let lock = state.draft_sync_lock(&id);
+    let _guard = lock.lock().await;
     let Some(json) = state.store.load_draft(&id).map_err(err)? else {
         return Ok(());
     };
@@ -3652,11 +3872,23 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
     {
         return Ok(());
     }
-    let (account_id, account) = state.account(saved.account_id.as_deref()).map_err(err)?;
+    let (account_id, account) = match state.account(saved.account_id.as_deref()) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let Some(raw) = saved.account_id.as_deref() else {
+                return Err("account not found".into());
+            };
+            let Some(config_id) = state.store.account_config_id(raw).map_err(err)? else {
+                return Err(format!("account `{raw}` not found"));
+            };
+            state.account(Some(&config_id)).map_err(err)?
+        }
+    };
     let remote_hash = origami_core::blob::hex_sha256(json.as_bytes());
     // Content-addressed Message-ID: retries after a failed reconciliation
     // find the already-appended copy instead of appending another one.
     let draft_message_id = format!("origami-draft-{id}-{remote_hash}@origami.local");
+    let is_plain = saved.draft.compose_mode.as_deref() == Some("plain");
     let raw = origami_core::compose::build_draft_message_with_id(
         &Draft {
             from_name: Some(account.name.clone()),
@@ -3665,8 +3897,16 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
             cc: draft_recipients(&saved.draft.cc),
             bcc: draft_recipients(&saved.draft.bcc),
             subject: saved.draft.subject,
-            html: saved.draft.html,
-            text: None,
+            html: if is_plain {
+                String::new()
+            } else {
+                saved.draft.html.clone()
+            },
+            text: if is_plain {
+                Some(saved.draft.html)
+            } else {
+                None
+            },
             in_reply_to: saved.threading.in_reply_to,
             references: saved.threading.references,
             attachments: saved
@@ -3684,16 +3924,18 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
     )
     .map_err(err)?;
     let backend = state.backend(&account_id).await.map_err(err)?;
-    let mailboxes = backend.list_mailboxes().await.map_err(err)?;
+    let mailboxes = origami_core::sync::with_network_timeout(backend.list_mailboxes())
+        .await
+        .map_err(err)?;
     let drafts = mailboxes
         .iter()
         .find(|mailbox| mailbox.role == MailboxRole::Drafts)
         .ok_or("Drafts mailbox not found")?;
-    let new_uid_validity = backend
-        .select_folder(&drafts.name, false)
-        .await
-        .map_err(err)?
-        .uid_validity;
+    let new_uid_validity =
+        origami_core::sync::with_network_timeout(backend.select_folder(&drafts.name, false))
+            .await
+            .map_err(err)?
+            .uid_validity;
     let old_remote = state.store.draft_remote(&id).map_err(err)?;
     let existing_uid = origami_core::sync::with_network_timeout(
         backend.search_message_id(&drafts.name, &format!("<{draft_message_id}>")),
@@ -3767,6 +4009,16 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
         }
     };
 
+    // The composer may delete the draft while the upload is in flight. Never
+    // link (and thereby resurrect) a row that vanished; remove the copy we
+    // just found/appended instead.
+    if state.store.load_draft(&id).map_err(err)?.is_none() {
+        let _ = origami_core::sync::with_network_timeout(
+            backend.delete_messages(&drafts.name, &[new_uid]),
+        )
+        .await;
+        return Ok(());
+    }
     // Point the row at the new copy before deleting the old one: a concurrent
     // Drafts sync that sees the old UID vanish must not reconcile this row.
     state
@@ -3780,17 +4032,25 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
             new_uid_validity,
         )
         .map_err(err)?;
+    if state.store.load_draft(&id).map_err(err)?.is_none() {
+        let _ = origami_core::sync::with_network_timeout(
+            backend.delete_messages(&drafts.name, &[new_uid]),
+        )
+        .await;
+        return Ok(());
+    }
     if let Some(old) = old_remote {
         if old.uid != new_uid {
             let current_validity = if old.account_id == account_id && old.mailbox == drafts.name {
                 new_uid_validity
             } else {
                 match state.backend(&old.account_id).await {
-                    Ok(old_backend) => old_backend
-                        .select_folder(&old.mailbox, false)
-                        .await
-                        .ok()
-                        .and_then(|info| info.uid_validity),
+                    Ok(old_backend) => origami_core::sync::with_network_timeout(
+                        old_backend.select_folder(&old.mailbox, false),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|info| info.uid_validity),
                     Err(_) => None,
                 }
             };
@@ -3798,7 +4058,10 @@ pub async fn sync_composer_draft(state: State<'_, AppState>, id: String) -> CmdR
             // leave the old copy on the server instead of deleting it.
             if same_uid_generation(old.uid_validity, current_validity) {
                 if let Ok(old_backend) = state.backend(&old.account_id).await {
-                    let _ = old_backend.delete_messages(&old.mailbox, &[old.uid]).await;
+                    let _ = origami_core::sync::with_network_timeout(
+                        old_backend.delete_messages(&old.mailbox, &[old.uid]),
+                    )
+                    .await;
                 }
             }
         }
@@ -3817,23 +4080,45 @@ pub async fn delete_composer_draft(
 }
 
 pub async fn delete_composer_draft_impl(state: &AppState, id: String) -> CmdResult<()> {
-    let remote = state.store.draft_remote(&id).map_err(err)?;
-    // Local delete commits immediately; the remote copy is best-effort and
-    // must not block the send-click path.
-    state.store.delete_draft(&id).map_err(err)?;
+    // Atomic read-and-delete prevents an upload that links between these two
+    // steps from leaving an orphaned remote draft with no cleanup target.
+    let remote = state
+        .store
+        .delete_draft_returning_remote(&id)
+        .map_err(err)?;
+    // Local delete commits immediately and does not wait for an in-flight
+    // upload: the send-click path must stay responsive even on slow IMAP.
+    let lock = state.draft_sync_lock(&id);
     if let Some(remote) = remote {
-        if let Ok(backend) = state.backend(&remote.account_id).await {
+        let config = state.read_config();
+        let imap = config
+            .accounts
+            .get(&remote.account_id)
+            .and_then(|account| account.imap.clone());
+        if let Some(imap) = imap {
             tauri::async_runtime::spawn(async move {
-                let current = backend
-                    .select_folder(&remote.mailbox, false)
-                    .await
-                    .ok()
-                    .and_then(|info| info.uid_validity);
+                // Wait for any upload that started before the local delete;
+                // that upload re-checks the row and removes its new copy.
+                let _guard = lock.lock().await;
+                let Ok(backend) = origami_core::sync::with_network_timeout(
+                    origami_core::imap::ImapBackend::connect(&remote.account_id, &imap),
+                )
+                .await
+                else {
+                    return;
+                };
+                let current = origami_core::sync::with_network_timeout(
+                    backend.select_folder(&remote.mailbox, false),
+                )
+                .await
+                .ok()
+                .and_then(|info| info.uid_validity);
                 // Never delete a UID whose mailbox has been renumbered.
                 if same_uid_generation(remote.uid_validity, current) {
-                    let _ = backend
-                        .delete_messages(&remote.mailbox, &[remote.uid])
-                        .await;
+                    let _ = origami_core::sync::with_network_timeout(
+                        backend.delete_messages(&remote.mailbox, &[remote.uid]),
+                    )
+                    .await;
                 }
             });
         }
@@ -3895,6 +4180,7 @@ pub fn storage_usage_impl() -> StorageUsageDto {
 #[serde(rename_all = "camelCase")]
 pub struct SendResultDto {
     pub accepted: bool,
+    pub entry_id: i64,
 }
 
 /// Build a draft and hand it to the background send queue. Returns as soon as
@@ -3930,12 +4216,15 @@ pub async fn send_message_impl(state: &AppState, draft: Draft) -> CmdResult<Send
         .store
         .upsert_account(&account_id, &account.name, &account.email)
         .map_err(err)?;
-    state
+    let entry_id = state
         .engine
         .queue_send_message(&account_db_id, &raw)
         .map_err(err)?;
     state.engine.spawn_send_flush(account_id, account);
-    Ok(SendResultDto { accepted: true })
+    Ok(SendResultDto {
+        accepted: true,
+        entry_id,
+    })
 }
 
 #[derive(Serialize)]
