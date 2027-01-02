@@ -49,6 +49,7 @@ import {
     origamiInvoke,
     PROTON_THEMES,
     resolveOrigamiTheme,
+    retryOrigamiDownload,
     setOrigamiThemeSlot,
     setOrigamiThemeSync,
     setStorageLimitGb,
@@ -136,6 +137,24 @@ const StorageSettingsSection = () => {
                 }
             />
             <p className="color-weak text-sm m-0">Used for the sidebar storage meter. Default 10 GB.</p>
+            <QuickSettingsSectionRow
+                label="Offline mail"
+                isNgc={isNgc}
+                action={
+                    <ButtonLike
+                        as="button"
+                        shape="outline"
+                        color="weak"
+                        onClick={() => retryOrigamiDownload()}
+                    >
+                        Download for offline use
+                    </ButtonLike>
+                }
+            />
+            <p className="color-weak text-sm m-0">
+                Caches Inbox, Sent, and Drafts message bodies for offline reading and search.
+                Spam, Trash, Archive, and custom folders stay on-demand.
+            </p>
         </DrawerAppSection>
     );
 };

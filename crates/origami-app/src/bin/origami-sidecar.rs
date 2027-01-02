@@ -249,6 +249,7 @@ async fn dispatch(state: &AppState, cmd: &str, args: &Value) -> DispatchResult {
         }
         "download_progress" => ok(commands::download_progress_impl(state).await),
         "prefetch_history" => ok(commands::prefetch_history_impl(state, opt(args, "limit")).await),
+        "clear_prefetch_failures" => ok(commands::clear_prefetch_failures_impl(state)),
         "proxy_remote_image" => ok(commands::proxy_remote_image_impl(
             req(args, "url")?,
             opt(args, "dryRun").unwrap_or(false),

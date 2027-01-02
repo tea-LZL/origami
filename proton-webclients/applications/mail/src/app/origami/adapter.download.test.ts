@@ -68,6 +68,35 @@ describe('Origami offline download loop', () => {
         delete (window as any).__TAURI_INTERNALS__;
     });
 
+    it('clears prefetch failure backoff when retrying explicitly', async () => {
+        let cleared = 0;
+        let prefetches = 0;
+        (window as any).__TAURI_INTERNALS__ = {
+            invoke: async (cmd: string) => {
+                if (cmd === 'clear_prefetch_failures') {
+                    cleared += 1;
+                    return 2;
+                }
+                if (cmd === 'download_progress') {
+                    return { total: 1, downloaded: prefetches, remaining: prefetches ? 0 : 1 };
+                }
+                if (cmd === 'prefetch_history') {
+                    prefetches += 1;
+                    return { cached: 1, failed: false, total: 1, downloaded: 1, remaining: 0 };
+                }
+                return null;
+            },
+        };
+        vi.resetModules();
+        const adapter = await import('./adapter');
+        adapter.retryOrigamiDownload();
+        await vi.advanceTimersByTimeAsync(2500 + 100);
+        expect(cleared).toBe(1);
+        expect(prefetches).toBe(1);
+        adapter.stopOrigamiDownload();
+        delete (window as any).__TAURI_INTERNALS__;
+    });
+
     it('restarts cleanly after stopping during the initial delay', async () => {
         let prefetches = 0;
         (window as any).__TAURI_INTERNALS__ = {

@@ -287,7 +287,7 @@ async fn body_fetch_blobs_and_indexes() {
 }
 
 #[tokio::test]
-async fn recent_prefetch_caches_display_data_without_a_blob() {
+async fn recent_prefetch_skips_custom_folders() {
     if !enabled() {
         return;
     }
@@ -345,22 +345,16 @@ async fn recent_prefetch_caches_display_data_without_a_blob() {
         .unwrap()
         .is_none());
 
-    assert!(
+    // Custom folders are on-demand only; recent prefetch must not touch them.
+    assert_eq!(
         engine
             .prefetch_recent("harness", &config, None)
             .await
-            .unwrap()
-            >= 1
+            .unwrap(),
+        0
     );
-    let parsed = engine
-        .store()
-        .parsed_message(&folder, uid)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        parsed.text.as_deref(),
-        Some("This body should be warm before opening.")
-    );
+    let parsed = engine.store().parsed_message(&folder, uid).unwrap();
+    assert!(parsed.is_none());
     assert!(engine.store().blob_hash(&folder, uid).unwrap().is_none());
 
     backend.delete_mailbox(&mailbox).await.unwrap();

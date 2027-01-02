@@ -380,6 +380,7 @@ pub fn run() {
             commands::prefetch_messages,
             commands::prefetch_selected_folder,
             commands::prefetch_history,
+            commands::clear_prefetch_failures,
             commands::download_progress,
             commands::trim_display_cache,
             commands::search,

@@ -3,7 +3,6 @@ import { useEffect, useState } from 'react';
 import {
     getOrigamiDownloadProgress,
     retryOrigamiDownload,
-    startOrigamiDownload,
     stopOrigamiDownload,
     subscribeOrigamiDownloadProgress,
     type OrigamiDownloadProgress,
@@ -18,7 +17,6 @@ const OrigamiDownloadToaster = () => {
     useEffect(() => {
         const sync = () => setProgress(getOrigamiDownloadProgress());
         const unsubscribe = subscribeOrigamiDownloadProgress(sync);
-        startOrigamiDownload();
         return unsubscribe;
     }, []);
 

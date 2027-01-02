@@ -41,11 +41,11 @@ describe('OrigamiDownloadToaster', () => {
         vi.clearAllMocks();
     });
 
-    it('shows downloaded count, total and fractional percentage', () => {
+    it('shows downloaded count, total and fractional percentage without auto-starting', () => {
         mocks.state.current = { total: 400, downloaded: 50, remaining: 350, done: false };
         render(<OrigamiDownloadToaster />);
 
-        expect(mocks.start).toHaveBeenCalledTimes(1);
+        expect(mocks.start).not.toHaveBeenCalled();
         expect(screen.getByTestId('origami-download-toast')).toHaveTextContent('Downloading messages');
         expect(screen.getByTestId('origami-download-count')).toHaveTextContent('50 / 400 (12.5%)');
         expect(screen.getByTestId('origami-download-progress')).toHaveAttribute('aria-valuenow', '50');

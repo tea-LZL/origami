@@ -932,7 +932,7 @@ function toDownloadProgress(status: any, fallbackTotal = 0, done = false): Origa
 
 /** Progressively cache message bodies for offline use and local content
  *  search. Shows live progress through the Origami download toaster. */
-export function startOrigamiDownload() {
+export function startOrigamiDownload(resetFailures = false) {
     if (downloadLoopStarted) return;
     if (typeof window !== 'undefined' && (window as any).__ORIGAMI_E2E__) return;
     downloadCancelled = false;
@@ -942,6 +942,10 @@ export function startOrigamiDownload() {
     const run = async () => {
         try {
             if (!isActive()) return;
+            if (resetFailures) {
+                await origamiInvoke('clear_prefetch_failures').catch(() => {});
+                if (!isActive()) return;
+            }
             const status = await invoke('download_progress').catch(() => null);
             if (!isActive()) return;
             const initial = toDownloadProgress(status);
@@ -1043,7 +1047,7 @@ export function stopOrigamiDownload() {
 
 export function retryOrigamiDownload() {
     stopOrigamiDownload();
-    startOrigamiDownload();
+    startOrigamiDownload(true);
 }
 
 export type OrigamiUpdateStatus =

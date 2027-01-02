@@ -136,6 +136,10 @@ const LOGICAL_KEY_SQL: &str = r#"CASE
     ELSE 'physical:' || m.id
 END"#;
 
+/// Folders whose message bodies are eligible for background/offline caching.
+/// Spam, Trash, Archive/All Mail, and custom folders stay on-demand only.
+const OFFLINE_CACHE_ROLES_SQL: &str = "f.role IN ('inbox', 'sent', 'drafts')";
+
 /// A locally known message that is eligible for background body prefetch.
 #[derive(Debug, Clone)]
 pub struct PrefetchCandidate {
@@ -144,7 +148,7 @@ pub struct PrefetchCandidate {
 }
 
 /// Current `PRAGMA user_version` written by the last migration.
-const SCHEMA_VERSION: u32 = 22;
+const SCHEMA_VERSION: u32 = 23;
 
 /// A composer draft's link to its server copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -907,6 +911,27 @@ impl Store {
                      ON messages(thread_id);",
             )?;
             conn.pragma_update(None, "user_version", 22)?;
+        }
+        if version < 23 {
+            // Failed background prefetch attempts are backed off per message so
+            // one permanently bad message cannot block later candidates. Also
+            // drop any previously cached bodies for folders that are now
+            // on-demand only (Spam, Trash, Archive/All Mail, custom).
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS prefetch_failures (
+                     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                     attempts   INTEGER NOT NULL DEFAULT 1,
+                     retry_at   INTEGER NOT NULL,
+                     last_error TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_prefetch_failures_retry_at
+                     ON prefetch_failures(retry_at);
+                 DELETE FROM message_cache WHERE message_id IN (
+                     SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+                      WHERE f.role NOT IN ('inbox', 'sent', 'drafts')
+                 );",
+            )?;
+            conn.pragma_update(None, "user_version", 23)?;
         }
         Ok(())
     }
@@ -2592,6 +2617,56 @@ impl Store {
     /// The received timestamp is populated from the normalized message date
     /// during envelope sync and persisted separately so this query stays
     /// indexed and does not need to parse RFC 822 dates on every sync cycle.
+    /// Record a background prefetch failure and back off this message with
+    /// exponential delays (5m, 30m, 2h, 12h, then 24h).
+    pub fn record_prefetch_failure(&self, message_id: &str, error: &str) -> Result<()> {
+        let conn = self.conn()?;
+        let attempts: i64 = conn
+            .query_row(
+                "SELECT attempts FROM prefetch_failures WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            + 1;
+        let delay_secs: i64 = match attempts {
+            1 => 5 * 60,
+            2 => 30 * 60,
+            3 => 2 * 60 * 60,
+            4 => 12 * 60 * 60,
+            _ => 24 * 60 * 60,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let redacted = crate::redact::redact_secrets(error);
+        conn.execute(
+            "INSERT INTO prefetch_failures (message_id, attempts, retry_at, last_error)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(message_id) DO UPDATE SET
+                 attempts = excluded.attempts,
+                 retry_at = excluded.retry_at,
+                 last_error = excluded.last_error",
+            params![message_id, attempts, now + delay_secs, redacted],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_prefetch_failure(&self, message_id: &str) -> Result<()> {
+        self.conn()?.execute(
+            "DELETE FROM prefetch_failures WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_prefetch_failures(&self) -> Result<usize> {
+        let removed = self.conn()?.execute("DELETE FROM prefetch_failures", [])?;
+        Ok(removed)
+    }
+
     pub fn recent_uncached_messages(
         &self,
         account_id: &str,
@@ -2630,6 +2705,11 @@ impl Store {
                     AND m.received_at >= ?2
                     AND m.server_uid IS NOT NULL
                     AND m.size <= ?5
+                    AND {OFFLINE_CACHE_ROLES_SQL}
+                    AND NOT EXISTS (
+                        SELECT 1 FROM prefetch_failures pf
+                         WHERE pf.message_id = m.id AND pf.retry_at > unixepoch()
+                    )
              ),
              ranked AS (
                  SELECT *,
@@ -4441,6 +4521,7 @@ impl Store {
                     AND m.received_at >= 0
                     AND m.server_uid IS NOT NULL
                     AND m.size <= ?2
+                    AND {OFFLINE_CACHE_ROLES_SQL}
                   GROUP BY f.account_id, {LOGICAL_KEY_SQL}
                )"
         );
@@ -6356,6 +6437,62 @@ mod tests {
             store.uncached_display_count(&account, 0, max_size).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn prefetch_failure_backoff_escalates_and_expires() {
+        let (store, account, folder) = fixture();
+        store
+            .conn()
+            .unwrap()
+            .execute("UPDATE messages SET received_at = 1000", [])
+            .unwrap();
+        let message_id = store.list_envelopes(&folder, 1, 10).unwrap()[0].id.clone();
+        store.record_prefetch_failure(&message_id, "boom").unwrap();
+        let (attempts, retry_at): (i64, i64) = store
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT attempts, retry_at FROM prefetch_failures WHERE message_id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(retry_at > 0);
+        assert!(store
+            .recent_uncached_messages(&account, 0, 20, None)
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate.envelope.id != message_id));
+
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE prefetch_failures SET retry_at = 0 WHERE message_id = ?1",
+                params![message_id],
+            )
+            .unwrap();
+        assert!(store
+            .recent_uncached_messages(&account, 0, 20, None)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.envelope.id == message_id));
+
+        store
+            .record_prefetch_failure(&message_id, "boom again")
+            .unwrap();
+        let attempts: i64 = store
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT attempts FROM prefetch_failures WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 2);
     }
 
     #[test]

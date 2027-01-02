@@ -1109,21 +1109,34 @@ impl SyncEngine {
                 }
                 match with_network_timeout(backend.fetch_display_messages(&mailbox, &uids)).await {
                     Ok(displays) => {
+                        let mut responded = HashSet::new();
                         for (server_uid, display) in displays {
+                            responded.insert(server_uid);
                             let Some(candidate) = chunk.iter().find(|candidate| {
                                 candidate.envelope.server_uid == Some(server_uid)
                             }) else {
                                 continue;
                             };
-                            if self.cache_prefetched_display(candidate, &display) {
+                            if self.cache_prefetched_display_or_record(candidate, &display) {
                                 cached += 1;
+                            }
+                        }
+                        for candidate in chunk {
+                            if let Some(server_uid) = candidate.envelope.server_uid {
+                                if !responded.contains(&server_uid) {
+                                    self.record_prefetch_failure(
+                                        candidate,
+                                        "display FETCH returned no data",
+                                    );
+                                }
                             }
                         }
                     }
                     Err(error) => {
                         // One bad message must not poison the other 24 in the
                         // chunk: fall back to per-UID fetches, cache the
-                        // successes, and retry the rest next pass.
+                        // successes, and back off the failures so they cannot
+                        // block later candidates.
                         tracing::debug!(
                             account = %account_config_id,
                             mailbox = %mailbox,
@@ -1135,23 +1148,28 @@ impl SyncEngine {
                             let Some(server_uid) = candidate.envelope.server_uid else {
                                 continue;
                             };
-                            match with_network_timeout(
+                            match with_network_timeout_in(
+                                Duration::from_secs(15),
                                 backend.fetch_display_message(&mailbox, server_uid),
                             )
                             .await
                             {
                                 Ok(display) => {
-                                    if self.cache_prefetched_display(candidate, &display) {
+                                    if self.cache_prefetched_display_or_record(candidate, &display)
+                                    {
                                         cached += 1;
                                     }
                                 }
-                                Err(error) => tracing::debug!(
-                                    account = %account_config_id,
-                                    mailbox = %mailbox,
-                                    server_uid,
-                                    %error,
-                                    "display prefetch failed"
-                                ),
+                                Err(error) => {
+                                    tracing::debug!(
+                                        account = %account_config_id,
+                                        mailbox = %mailbox,
+                                        server_uid,
+                                        %error,
+                                        "display prefetch failed"
+                                    );
+                                    self.record_prefetch_failure(candidate, &error.to_string());
+                                }
                             }
                         }
                     }
@@ -1159,6 +1177,26 @@ impl SyncEngine {
             }
         }
         cached
+    }
+
+    fn record_prefetch_failure(&self, candidate: &PrefetchCandidate, error: &str) {
+        let _ = self
+            .store
+            .record_prefetch_failure(&candidate.envelope.id, error);
+    }
+
+    fn cache_prefetched_display_or_record(
+        &self,
+        candidate: &PrefetchCandidate,
+        display: &DisplayMessage,
+    ) -> bool {
+        if self.cache_prefetched_display(candidate, display) {
+            let _ = self.store.clear_prefetch_failure(&candidate.envelope.id);
+            true
+        } else {
+            self.record_prefetch_failure(candidate, "display cache write failed");
+            false
+        }
     }
 
     /// Cache one prefetched display payload for every retained physical source.

@@ -365,6 +365,56 @@ fn migration_v21_creates_send_snapshots_without_touching_outbox() {
 }
 
 #[test]
+fn migration_v23_adds_prefetch_failures_and_prunes_excluded_folder_cache() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db.sqlite3");
+    let (inbox_id, archive_id, inbox_id_folder, archive_id_folder) = {
+        let store = Store::open(&path).unwrap();
+        let account = store
+            .upsert_account("test", "Test", "t@example.org")
+            .unwrap();
+        let inbox = store
+            .upsert_folder(&account, "INBOX", MailboxRole::Inbox)
+            .unwrap();
+        let archive = store
+            .upsert_folder(&account, "Archive", MailboxRole::Archive)
+            .unwrap();
+        let mut inbox_msg = envelope(1, "inbox");
+        inbox_msg.mailbox_id = inbox.clone();
+        let mut archive_msg = envelope(2, "archive");
+        archive_msg.mailbox_id = archive.clone();
+        let (inbox_id, _) = store.upsert_envelope(&inbox, &inbox_msg).unwrap();
+        let (archive_id, _) = store.upsert_envelope(&archive, &archive_msg).unwrap();
+        store
+            .set_parsed_message(&inbox, 1, &ParsedMessage::default())
+            .unwrap();
+        store
+            .set_parsed_message(&archive, 2, &ParsedMessage::default())
+            .unwrap();
+        (inbox_id, archive_id, inbox, archive)
+    };
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE prefetch_failures;").unwrap();
+        conn.pragma_update(None, "user_version", 22_i64).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert!(store.parsed_message(&inbox_id_folder, 1).unwrap().is_some());
+    assert!(store
+        .parsed_message(&archive_id_folder, 2)
+        .unwrap()
+        .is_none());
+    store
+        .record_prefetch_failure(&inbox_id, "temporary failure")
+        .unwrap();
+    assert!(store
+        .recent_uncached_messages("missing-account", 0, 10, None)
+        .unwrap()
+        .is_empty());
+    let _ = archive_id;
+}
+
+#[test]
 fn envelopes_page_newest_first() {
     let (store, _account, folder) = setup();
     for uid in 1..=5 {
@@ -1042,7 +1092,88 @@ fn recent_uncached_messages_prefer_selected_folder_then_inbox() {
             .iter()
             .map(|candidate| candidate.mailbox.as_str())
             .collect::<Vec<_>>(),
-        vec!["Lists", "INBOX", "Archive"]
+        vec!["INBOX"]
+    );
+}
+
+#[test]
+fn prefetch_candidates_and_counts_skip_archive_spam_trash_and_custom_folders() {
+    let (store, account, inbox) = setup();
+    for uid in 1..=3 {
+        let mut fixture = envelope(uid, &format!("inbox-{uid}"));
+        fixture.mailbox_id = inbox.clone();
+        fixture.received_at = Some(1000 + uid as i64);
+        store.upsert_envelope(&inbox, &fixture).unwrap();
+    }
+    let sent = store
+        .upsert_folder(&account, "Sent", MailboxRole::Sent)
+        .unwrap();
+    let drafts = store
+        .upsert_folder(&account, "Drafts", MailboxRole::Drafts)
+        .unwrap();
+    let archive = store
+        .upsert_folder(&account, "Archive", MailboxRole::Archive)
+        .unwrap();
+    let junk = store
+        .upsert_folder(&account, "Junk", MailboxRole::Junk)
+        .unwrap();
+    let trash = store
+        .upsert_folder(&account, "Trash", MailboxRole::Trash)
+        .unwrap();
+    let custom = store
+        .upsert_folder(&account, "Projects", MailboxRole::Other)
+        .unwrap();
+    for (index, (folder_name, folder)) in [
+        ("Sent", &sent),
+        ("Drafts", &drafts),
+        ("Archive", &archive),
+        ("Junk", &junk),
+        ("Trash", &trash),
+        ("Projects", &custom),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut message = envelope(10 + index as u32, &format!("m{index}"));
+        message.mailbox_id = folder.clone();
+        message.received_at = Some(2000 + index as i64);
+        store.upsert_envelope(folder, &message).unwrap();
+        let _ = folder_name;
+    }
+
+    let max_size = origami_core::sync::PREFETCH_MAX_MESSAGE_SIZE;
+    let (total, remaining) = store.downloadable_counts(&account, max_size).unwrap();
+    // Three fixture INBOX rows plus Sent and Drafts; Archive/Junk/Trash/custom skipped.
+    assert_eq!((total, remaining), (5, 5));
+    let candidates = store
+        .recent_uncached_messages(&account, 0, 50, None)
+        .unwrap();
+    assert_eq!(candidates.len(), 5);
+    assert!(candidates
+        .iter()
+        .all(|candidate| candidate.mailbox == "INBOX"
+            || candidate.mailbox == "Sent"
+            || candidate.mailbox == "Drafts"));
+}
+
+#[test]
+fn prefetch_failure_backoff_skips_candidate_and_clear_restores_it() {
+    let (store, account, folder) = setup();
+    let mut message = envelope(77, "fails to prefetch");
+    message.received_at = Some(1000);
+    let (id, _) = store.upsert_envelope(&folder, &message).unwrap();
+    store.record_prefetch_failure(&id, "fetch failed").unwrap();
+    assert!(store
+        .recent_uncached_messages(&account, 0, 20, None)
+        .unwrap()
+        .is_empty());
+    store.clear_prefetch_failure(&id).unwrap();
+    assert_eq!(
+        store
+            .recent_uncached_messages(&account, 0, 20, None)
+            .unwrap()
+            .len(),
+        1
     );
 }
 

@@ -3159,6 +3159,16 @@ pub async fn download_progress_impl(state: &AppState) -> CmdResult<DownloadProgr
     })
 }
 
+/// Clear per-message prefetch backoff (explicit Retry from the UI).
+#[tauri::command]
+pub fn clear_prefetch_failures(state: State<'_, AppState>) -> CmdResult<usize> {
+    clear_prefetch_failures_impl(state.inner())
+}
+
+pub fn clear_prefetch_failures_impl(state: &AppState) -> CmdResult<usize> {
+    state.store.clear_prefetch_failures().map_err(err)
+}
+
 /// Cache one batch of display data for every account that still has gaps.
 /// The UI drives this while the offline-cache preference is on; counts are
 /// checked before connecting, so an idle call is a few indexed queries.
