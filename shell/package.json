@@ -1,7 +1,7 @@
 {
   "name": "origami-shell",
   "productName": "Origami",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "private": true,
   "description": "Chromium (Electron) shell for Origami: lifted Proton Mail frontend + Rust core sidecar",
   "main": "main.cjs",
